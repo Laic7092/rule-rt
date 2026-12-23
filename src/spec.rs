@@ -406,7 +406,9 @@ pub struct ExploreEntry {
     #[serde(rename = "type")]
     pub entry_type: Option<String>,
     pub action: Option<String>,
+    pub chars: Option<Vec<Option<String>>>,
     pub default: Option<String>,
+    pub view_name: Option<String>,
     pub style: Option<Value>,
 }
 

@@ -11,8 +11,6 @@ use crate::request::{encode_url_query, UrlSpec};
 use crate::rule::{render_url_rule, RulePlan};
 use crate::spec::{ExploreEntry, RssArticle, RssFeed};
 
-const MAX_CONTENT_PAGES: usize = 10;
-
 impl CompiledRssSource {
     /// RSS source-scoped cancellation token.
     pub fn cancellation(&self) -> crate::CancelToken {
@@ -138,6 +136,7 @@ impl CompiledRssSource {
             chapter: None,
             rss_article: article.cloned(),
             cancel: self.cancel.clone(),
+            js: self.js.clone(),
         }
         .enter()
     }
@@ -613,7 +612,7 @@ impl CompiledRssSource {
                 let mut current = next_urls[0].clone();
                 while !current.is_empty() && visited.insert(current.clone()) {
                     crate::cancel::check()?;
-                    if texts.len() >= MAX_CONTENT_PAGES {
+                    if texts.len() >= self.max_content_pages {
                         break;
                     }
                     let fetched = self.fetch_url(&current, &self.source_base, &vars)?;
@@ -638,7 +637,7 @@ impl CompiledRssSource {
             } else {
                 for next in next_urls {
                     crate::cancel::check()?;
-                    if texts.len() >= MAX_CONTENT_PAGES {
+                    if texts.len() >= self.max_content_pages {
                         break;
                     }
                     let fetched = self.fetch_url(&next, &self.source_base, &vars)?;

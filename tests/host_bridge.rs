@@ -428,3 +428,61 @@ fn media_semantics_for_audio_image_video_and_file_sources() {
     assert_eq!(resources[0].url, "http://example.test/file.epub");
     assert_eq!(resources[1].url, "http://example.test/file.txt");
 }
+
+#[test]
+fn explore_lenient_json_fields_and_info_map_binding() {
+    let transport = MockTransport::new();
+    let host = HostBridge::new().with_transport(Arc::new(transport.clone()));
+    let engine = Engine::new(Config::default().with_host(host)).unwrap();
+    let raw = json!({
+        "bookSourceName": "explore-lenient",
+        "bookSourceUrl": "http://example.test",
+        "searchUrl": "/search?q={{key}}",
+        "ruleSearch": {
+            "bookList": "div.book",
+            "name": "a.name@text",
+            "bookUrl": "a.name@href"
+        },
+        "exploreUrl": "[{'title':'分类A','url':'/explore/a','type':'url','action':'act','chars':['x','y'],'viewName':'book?.name','style':{layout_flexGrow:1}}]",
+        "ruleExplore": { "bookList": "" }
+    })
+    .to_string();
+    let source = engine.compile_json(&raw).unwrap();
+    let entries = source.explore_entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].title, "分类A");
+    assert_eq!(entries[0].url.as_deref(), Some("/explore/a"));
+    assert_eq!(entries[0].action.as_deref(), Some("act"));
+    assert_eq!(
+        entries[0].chars,
+        Some(vec![Some("x".to_string()), Some("y".to_string())])
+    );
+    assert_eq!(entries[0].view_name.as_deref(), Some("book?.name"));
+    assert_eq!(entries[0].style.as_ref().unwrap()["layout_flexGrow"], 1);
+
+    // Empty ruleExplore.bookList falls back to ruleSearch like upstream.
+    let books = source.explore(&entries[0], 3).unwrap();
+    assert_eq!(books[0].name, "Explore Book");
+    assert_eq!(books[0].book_url, "http://example.test/book/2");
+
+    let js_raw = json!({
+        "bookSourceName": "explore-infomap",
+        "bookSourceUrl": "http://example.test",
+        "searchUrl": "/search?q={{key}}",
+        "ruleSearch": { "bookList": "div.book", "name": "a.name@text", "bookUrl": "a.name@href" },
+        "exploreUrl": "@js:var n=Number(infoMap['count']||0)+1;infoMap['count']=n;infoMap.save();return JSON.stringify([{title:'第'+n+'次',url:'/explore/a'}]);",
+        "ruleExplore": {
+            "bookList": "div.book",
+            "name": "@js:infoMap['count'] + ':' + result.select('a.name').first().text()",
+            "bookUrl": "a.name@href"
+        }
+    })
+    .to_string();
+    let js_source = engine.compile_json(&js_raw).unwrap();
+    let first = js_source.explore_entries().unwrap();
+    assert_eq!(first[0].title, "第1次");
+    let second = js_source.explore_entries().unwrap();
+    assert_eq!(second[0].title, "第2次");
+    let books = js_source.explore(&second[0], 1).unwrap();
+    assert_eq!(books[0].name, "2:Explore Book");
+}

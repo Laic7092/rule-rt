@@ -71,6 +71,9 @@ These are durable engine behaviors, not sample-specific results:
 - JSONPath: embedded `{$.rule}` templates and JSON-array JS lists
 - templates and variables: `{{...}}`, `@put:` / `@get:`, `@@` default CSS
   prefix, dynamic `header` JS, and JS URL/query templates
+- TOC formatting: `ruleToc.formatJs` runs per chapter after parsing with the
+  upstream bindings (`index`, `title`, `chapter`, `gInt`); per-chapter failures
+  surface as `toc` warnings
 - regex: `@regex:` / `:pattern`, `##` / `###` replacements, dynamic
   `##{{...}}` patterns/replacements, empty-core regex rules, Java-style
   escaped fullwidth punctuation, negative-lookahead and last-occurrence
@@ -98,6 +101,16 @@ These are durable engine behaviors, not sample-specific results:
 - `ContentOutcome.media` descriptors for audio/image/video and `download_resources()` for file sources
 - `media_config()` exposes image style/decode/pay/cover-decode hints to the host
 - RSS source compilation, default RSS/Atom XML parsing, category/feed rules, and content pagination
+- explore parsing: lenient Gson-style JSON arrays (single quotes, unquoted
+  keys, comments, trailing commas), upstream `ExploreKind` fields
+  (`type`/`action`/`chars`/`default`/`viewName`/`style`), `title::url` text
+  split semantics, `ruleExplore.bookList` fallback to `ruleSearch`, and
+  persistent JS `infoMap` accessed from `exploreUrl` and rules
+- JS packages/helpers: `Packages.*` (`okhttp3`, `java.lang`, `java.util`,
+  `java.nio.charset`, `java.net`, `javax.crypto`, `javax.xml.bind`,
+  `com.jayway.jsonpath`, `android.util.Base64`, `android.text.TextUtils`),
+  `JavaImporter`, digest/HMAC and legacy AES/DES/3DES helpers, byte-array
+  `SymmetricCrypto` and `javax.crypto.Cipher`
 - `ruleReview` summary/detail/reply parsing with the JSON content protocol and per-rule warnings
 
 ## Known remaining gaps

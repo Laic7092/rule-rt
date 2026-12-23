@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "js"), allow(dead_code))]
+
 //! Native Legado-compatible book-source engine.
 //!
 //! Scope of this crate: compile Legado source rules into native plans and run
@@ -14,6 +16,7 @@ mod event;
 mod host;
 mod http;
 mod js;
+mod json_lenient;
 mod rate_limit;
 mod request;
 mod review;
@@ -37,6 +40,7 @@ pub use host::{
     HttpTransport,
 };
 pub use http::FetchedBytes;
+pub use js::JsConfig;
 pub use spec::{
     Book, BookInfoRule, BookSource, Chapter, ContentOutcome, ContentRule, ExploreEntry,
     MediaConfig, MediaKind, MediaResource, ReviewDetailPage, ReviewItem, ReviewPageLocals,

@@ -722,3 +722,71 @@ fn js_time_chapter_and_symmetric_crypto_helpers() {
     assert_eq!(books[0].last_chapter, "测试文本");
     assert_eq!(books[0].update_time, "1970-01-01 08:00:00");
 }
+
+#[test]
+fn js_java_helpers_okhttp_and_packages_compat() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (port, _handle) = serve(captured);
+    let script = r##"(function(){
+      var out = [];
+      out.push(java.digestHex('abc','MD5') === java.md5Encode('abc'));
+      out.push(java.digestBase64Str('abc','SHA-256') === 'ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=');
+      out.push(java.HMacHex('data','HmacSHA256','key').length === 64);
+      out.push(java.HMacBase64('data','HmacSHA256','key').length === 44);
+      var key64 = 'MTIzNDU2Nzg5MDEyMzQ1Ng==';
+      var rawKey = Packages.android.util.Base64.decode(key64);
+      var enc = java.createSymmetricCrypto('AES/ECB/PKCS5Padding', rawKey, '').encryptBase64('hello');
+      out.push(java.aesDecodeArgsBase64Str(enc, key64, 'ECB', 'PKCS5Padding', '') === 'hello');
+      var cipher = Packages.javax.crypto.Cipher.getInstance('AES/ECB/PKCS5Padding');
+      cipher.init(Packages.javax.crypto.Cipher.ENCRYPT_MODE, new Packages.javax.crypto.spec.SecretKeySpec(rawKey, 'AES'));
+      var cipherText = cipher.doFinal('secret');
+      var dec = Packages.javax.crypto.Cipher.getInstance('AES/ECB/PKCS5Padding');
+      dec.init(Packages.javax.crypto.Cipher.DECRYPT_MODE, new Packages.javax.crypto.spec.SecretKeySpec(rawKey, 'AES'));
+      out.push(java.bytesToStr(dec.doFinal(cipherText), 'UTF-8') === 'secret');
+      out.push(new Packages.java.lang.StringBuilder('a').append('b').insert(1, 'x').reverse().toString() === 'bxa');
+      var dc = Packages.javax.xml.bind.DatatypeConverter;
+      out.push(dc.printBase64Binary(dc.parseHexBinary('6869')) === 'aGk=');
+      out.push(dc.printHexBinary(dc.parseBase64Binary('aGk=')) === '6869');
+      out.push(Packages.com.jayway.jsonpath.JsonPath.read('{"a":{"b":[1,2]}}', '$.a.b[1]') === 2);
+      out.push(Packages.java.util.Arrays.asList('a', 'b').size() === 2);
+      out.push(Packages.java.nio.charset.Charset.forName('UTF-8') === 'UTF-8');
+      out.push(Packages.java.net.URLDecoder.decode('a%20b+c') === 'a b c');
+      var imp = new JavaImporter(Packages.java.net.URLEncoder, Packages.java.lang.String);
+      out.push(imp.URLEncoder.encode('a b') === 'a+b');
+      out.push(imp.String(123) === '123');
+      var client = new Packages.okhttp3.OkHttpClient.Builder().connectTimeout(5, Packages.java.util.concurrent.TimeUnit.SECONDS).build();
+      var req = new Packages.okhttp3.Request.Builder()
+        .url(String(source.getKey()) + '/okhttp')
+        .header('X-Test', 'yes')
+        .post(Packages.okhttp3.RequestBody.create(Packages.okhttp3.MediaType.parse('text/plain; charset=utf-8'), 'payload'))
+        .build();
+      var resp = client.newCall(req).execute();
+      out.push(resp.body().string() === 'okhttp-ok');
+      out.push(resp.header('content-type') === 'text/plain; charset=utf-8');
+      out.push(resp.request().method() === 'POST');
+      out.push(resp.headers().get('content-type') === 'text/plain; charset=utf-8');
+      return out.join('|');
+    })()"##;
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "js-compat",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/ex",
+        "ruleSearch": {{
+            "bookList": "div.book",
+            "name": {json_str},
+            "bookUrl": "#book@href"
+        }}
+    }}"##,
+        json_str = serde_json::to_string(&format!("@js:{script}")).unwrap()
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let books = source.search("x", 1).unwrap();
+    assert_eq!(
+        books[0].name,
+        "true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true"
+    );
+}

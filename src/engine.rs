@@ -10,21 +10,27 @@ use crate::error::{Error, Result};
 use crate::host::BrowserRequest;
 use crate::host::HostBridge;
 use crate::http::{Fetched, FetchedBytes, RequestOptions};
-use crate::js::JsInput;
+use crate::js::{JsConfig, JsInput};
 use crate::request::{encode_form_body_for_charset, encode_url_query, UrlSpec};
 use crate::rule::{render_url_rule, RulePlan};
 use crate::spec::{
     Book, Chapter, ContentOutcome, ExploreEntry, MediaKind, MediaResource, SearchBook, TocOutcome,
 };
 
-const MAX_TOC_PAGES: usize = 40;
-const MAX_CONTENT_PAGES: usize = 10;
+const DEFAULT_MAX_TOC_PAGES: usize = 40;
+const DEFAULT_MAX_CONTENT_PAGES: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub timeout: Duration,
     pub proxy: Option<String>,
     pub host: HostBridge,
+    /// Maximum TOC pages fetched before reporting truncation.
+    pub max_toc_pages: usize,
+    /// Maximum content pages fetched before reporting truncation.
+    pub max_content_pages: usize,
+    /// Resource limits for the embedded JavaScript runtime.
+    pub js: JsConfig,
 }
 
 impl Default for Config {
@@ -33,6 +39,9 @@ impl Default for Config {
             timeout: Duration::from_secs(15),
             proxy: None,
             host: HostBridge::default(),
+            max_toc_pages: DEFAULT_MAX_TOC_PAGES,
+            max_content_pages: DEFAULT_MAX_CONTENT_PAGES,
+            js: JsConfig::default(),
         }
     }
 }
@@ -40,6 +49,17 @@ impl Default for Config {
 impl Config {
     pub fn with_host(mut self, host: HostBridge) -> Self {
         self.host = host;
+        self
+    }
+
+    pub fn with_page_caps(mut self, max_toc_pages: usize, max_content_pages: usize) -> Self {
+        self.max_toc_pages = max_toc_pages;
+        self.max_content_pages = max_content_pages;
+        self
+    }
+
+    pub fn with_js_config(mut self, js: JsConfig) -> Self {
+        self.js = js;
         self
     }
 
@@ -122,6 +142,9 @@ impl Engine {
             self.config.timeout,
             self.config.proxy.as_deref(),
             self.config.host.clone(),
+            self.config.max_toc_pages,
+            self.config.max_content_pages,
+            self.config.js.clone(),
         )
     }
 
@@ -139,6 +162,8 @@ impl Engine {
             self.config.timeout,
             self.config.proxy.as_deref(),
             self.config.host.clone(),
+            self.config.max_content_pages,
+            self.config.js.clone(),
         )
     }
 }
@@ -163,6 +188,7 @@ impl CompiledSource {
             chapter: chapter.cloned(),
             rss_article: None,
             cancel: self.cancel.clone(),
+            js: self.js.clone(),
         }
         .enter()
     }
@@ -347,7 +373,7 @@ impl CompiledSource {
             return Ok(Vec::new());
         }
         if text.starts_with('[') {
-            let value: serde_json::Value = serde_json::from_str(text)?;
+            let value = crate::json_lenient::parse_lenient_json(text)?;
             return serde_json::from_value(value).map_err(Error::from);
         }
         let mut entries = Vec::new();
@@ -357,13 +383,13 @@ impl CompiledSource {
                 if line.is_empty() {
                     continue;
                 }
-                let (title, url) = match line.split_once("::") {
-                    Some((title, url)) => (
-                        title.trim().to_string(),
-                        Some(url.trim().to_string()).filter(|value| !value.is_empty()),
-                    ),
-                    None => (line.to_string(), None),
-                };
+                let mut parts = line.split("::");
+                let title = parts.next().unwrap_or("").trim().to_string();
+                let url = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
                 if title.is_empty() {
                     continue;
                 }
@@ -583,7 +609,7 @@ impl CompiledSource {
         let mut warnings = Vec::new();
         let mut vars = self.operation_vars(None, 1, Some(book), None);
 
-        for page in 0..MAX_TOC_PAGES {
+        for page in 0..self.max_toc_pages {
             crate::cancel::check()?;
             if current_url.is_empty() || !visited.insert(current_url.clone()) {
                 break;
@@ -680,14 +706,51 @@ impl CompiledSource {
             if next_url.is_empty() || next_url == current_url {
                 break;
             }
-            if page + 1 >= MAX_TOC_PAGES {
+            if page + 1 >= self.max_toc_pages {
                 truncated = true;
                 warnings.push(format!(
-                    "toc stopped after {MAX_TOC_PAGES} pages; nextUrl={next_url}"
+                    "toc stopped after {} pages; nextUrl={next_url}",
+                    self.max_toc_pages
                 ));
                 break;
             }
             current_url = next_url;
+        }
+
+        if let Some(format_js) = self
+            .source
+            .rule_toc
+            .as_ref()
+            .and_then(|rule| rule.format_js.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            for (index, chapter) in chapters.iter_mut().enumerate() {
+                crate::cancel::check()?;
+                let current = chapter.clone();
+                let _chapter_runtime = self.runtime(None, 1, Some(book), Some(&current));
+                let vars = self.operation_vars(None, 1, Some(book), Some(&current));
+                let bindings = [
+                    ("gInt", serde_json::json!(0)),
+                    ("index", serde_json::json!(index + 1)),
+                    ("title", serde_json::json!(current.title)),
+                ];
+                match crate::js::eval_js_with_bindings(
+                    format_js,
+                    &JsInput::Text(current.title.clone()),
+                    &self.source.book_source_url,
+                    &vars,
+                    &bindings,
+                ) {
+                    Ok(output) if !output.is_empty() => {
+                        chapter.title = output;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warnings.push(format!("toc.formatJs index={}: {error}", index + 1));
+                    }
+                }
+            }
         }
 
         crate::event::warnings(&self.host, "toc", &self.source.book_source_url, &warnings);
@@ -729,7 +792,7 @@ impl CompiledSource {
         let mut visited = std::collections::HashSet::new();
         let mut vars = self.operation_vars(None, 1, Some(book), Some(chapter));
 
-        for page in 0..MAX_CONTENT_PAGES {
+        for page in 0..self.max_content_pages {
             crate::cancel::check()?;
             if !visited.insert(current_url.clone()) {
                 break;
@@ -829,11 +892,12 @@ impl CompiledSource {
                 next_url.clear();
                 break;
             }
-            if page + 1 >= MAX_CONTENT_PAGES {
+            if page + 1 >= self.max_content_pages {
                 truncated = true;
                 next_url = candidate;
                 warnings.push(format!(
-                    "content stopped after {MAX_CONTENT_PAGES} pages; nextUrl={next_url}"
+                    "content stopped after {} pages; nextUrl={next_url}",
+                    self.max_content_pages
                 ));
                 break;
             }

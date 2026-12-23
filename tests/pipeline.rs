@@ -332,3 +332,102 @@ fn js_lib_java_network_and_url_connection_helpers() {
     assert_eq!(books[0].intro, "Json Book");
     assert_eq!(books[0].book_url, format!("http://127.0.0.1:{port}/book/1"));
 }
+
+fn toc_format_source(port: u16, format_js: &str) -> String {
+    let format_js = serde_json::to_string(format_js).unwrap();
+    format!(
+        r##"{{
+        "bookSourceName": "local-format",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/search?q={{{{key}}}}&page={{{{page}}}}",
+        "ruleToc": {{
+            "chapterList": "#list li",
+            "chapterName": "a@text",
+            "chapterUrl": "a@href",
+            "nextTocUrl": "#next@href",
+            "formatJs": {format_js}
+        }}
+    }}"##
+    )
+}
+
+#[test]
+fn toc_format_js_renames_titles_with_upstream_bindings() {
+    let (port, _handle) = serve();
+    let engine = Engine::new(Config::default()).unwrap();
+    let script = "if (index === 2) return (index + 1) + ':' + title + ':' + chapter.url.split('/').pop() + ':' + gInt;";
+    let source = engine
+        .compile_json(&toc_format_source(port, script))
+        .unwrap();
+    assert_eq!(source.report().mode, RunMode::NeedsJs);
+    let book = rule_rt::Book {
+        book_url: format!("http://127.0.0.1:{port}/book/1"),
+        toc_url: format!("http://127.0.0.1:{port}/toc/1"),
+        ..Default::default()
+    };
+    let toc = source.toc_outcome(&book).unwrap();
+    assert_eq!(toc.chapters.len(), 4);
+    assert_eq!(toc.chapters[0].title, "Chapter 1");
+    assert_eq!(toc.chapters[1].title, "3:Chapter 2:2:0");
+    assert_eq!(toc.chapters[2].title, "Chapter 3");
+    assert_eq!(toc.chapters[3].title, "Chapter 4");
+
+    let broken = engine
+        .compile_json(&toc_format_source(port, "throw new Error('boom')"))
+        .unwrap();
+    let toc = broken.toc_outcome(&book).unwrap();
+    assert_eq!(toc.chapters.len(), 4);
+    assert!(toc.warnings.iter().any(|w| w.contains("formatJs")));
+}
+
+#[test]
+fn page_caps_are_configurable() {
+    let (port, _handle) = serve();
+    let config = Config::default().with_page_caps(1, 1);
+    let source = Engine::new(config)
+        .unwrap()
+        .compile_json(&html_source(port))
+        .unwrap();
+    let book = source
+        .info(&format!("http://127.0.0.1:{port}/book/1"))
+        .unwrap();
+    let toc = source.toc_outcome(&book).unwrap();
+    assert_eq!(toc.chapters.len(), 2);
+    assert!(toc.truncated);
+    assert!(toc.warnings.iter().any(|w| w.contains("after 1 pages")));
+    let content = source.content_outcome(&book, &toc.chapters[0]).unwrap();
+    assert_eq!(content.text, "Hello chapter one.");
+    assert!(content.truncated);
+    assert_eq!(
+        content.next_url,
+        format!("http://127.0.0.1:{port}/content/2")
+    );
+}
+
+#[test]
+fn js_timeout_is_configurable() {
+    let (port, _handle) = serve();
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "local-js-timeout",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/search?q={{{{key}}}}",
+        "ruleSearch": {{
+            "bookList": "@js:while (true) {{}}",
+            "name": "a.name@text"
+        }}
+    }}"##
+    );
+    let js = rule_rt::JsConfig {
+        timeout: std::time::Duration::from_millis(50),
+        ..Default::default()
+    };
+    let source = Engine::new(Config::default().with_js_config(js))
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let started = std::time::Instant::now();
+    let result = source.search("x", 1);
+    assert!(result.is_err(), "{result:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}

@@ -59,6 +59,8 @@ pub struct CompiledRssSource {
     pub(crate) variables: SharedVariableStore,
     pub(crate) cache: SharedCacheStore,
     pub(crate) cancel: CancelToken,
+    pub(crate) max_content_pages: usize,
+    pub(crate) js: crate::js::JsConfig,
     pub(crate) plan: RssPlan,
 }
 
@@ -91,6 +93,9 @@ pub struct CompiledSource {
     pub(crate) toc: Option<TocPlan>,
     pub(crate) content: Option<ContentPlan>,
     pub(crate) review: Option<ReviewPlan>,
+    pub(crate) max_toc_pages: usize,
+    pub(crate) max_content_pages: usize,
+    pub(crate) js: crate::js::JsConfig,
 }
 
 #[derive(Clone)]
@@ -174,6 +179,9 @@ pub(crate) fn compile_source(
     timeout: Duration,
     proxy: Option<&str>,
     host: HostBridge,
+    max_toc_pages: usize,
+    max_content_pages: usize,
+    js: crate::js::JsConfig,
 ) -> Result<CompiledSource> {
     let source_url = source.book_source_url.trim().to_string();
     let mut issues = Vec::new();
@@ -248,7 +256,15 @@ pub(crate) fn compile_source(
         .map(str::trim)
         .is_some_and(|value| !value.is_empty())
     {
-        if let Some(rule) = source.rule_explore.clone() {
+        // Upstream falls back to the search list rule when ruleExplore has no
+        // non-blank bookList.
+        let explore_rule = source.rule_explore.clone().filter(|rule| {
+            rule.book_list
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty())
+        });
+        if let Some(rule) = explore_rule {
             Some(compile_search_plan(
                 &rule,
                 None,
@@ -330,6 +346,16 @@ pub(crate) fn compile_source(
             capabilities.insert(Capability::Js);
         }
     }
+    if source
+        .rule_toc
+        .as_ref()
+        .and_then(|r| r.format_js.as_deref())
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        // formatJs is raw JavaScript in upstream Legado (no `js:` prefix).
+        capabilities.insert(Capability::Js);
+    }
 
     let mode = if issues.iter().any(|issue| {
         matches!(
@@ -387,6 +413,9 @@ pub(crate) fn compile_source(
         toc,
         content,
         review,
+        max_toc_pages,
+        max_content_pages,
+        js,
     })
 }
 
@@ -584,6 +613,8 @@ pub(crate) fn compile_rss_source(
     timeout: Duration,
     proxy: Option<&str>,
     host: HostBridge,
+    max_content_pages: usize,
+    js: crate::js::JsConfig,
 ) -> Result<CompiledRssSource> {
     let source_url = source.source_url.trim().to_string();
     let mut issues = Vec::new();
@@ -771,6 +802,8 @@ pub(crate) fn compile_rss_source(
         variables,
         cache,
         cancel: CancelToken::new(),
+        max_content_pages,
+        js,
         plan,
     })
 }

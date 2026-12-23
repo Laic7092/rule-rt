@@ -554,6 +554,7 @@ impl CompiledSource {
             chapter: Some(chapter.clone()),
             rss_article: None,
             cancel: self.cancel.clone(),
+            js: self.js.clone(),
         }
         .enter()
     }

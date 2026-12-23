@@ -5,6 +5,12 @@ plugged in through `HostBridge`, attached to `Config`:
 
 ```rust
 let config = Config::default()
+    .with_page_caps(40, 10)
+    .with_js_config(JsConfig {
+        timeout: Duration::from_secs(8),
+        memory_limit: 64 * 1024 * 1024,
+        max_stack_size: 1024 * 1024,
+    })
     .with_transport(Arc::new(MyTransport))
     .with_browser(Arc::new(MyBrowser))
     .with_variable_store(Arc::new(MyVariableStore))
@@ -161,6 +167,27 @@ downloads it:
 - `CompiledSource::fetch_bytes(url)`: fetches raw bytes through the active
   transport (including source headers/cookies) when the host wants the engine to
   perform the request
+
+## Pagination and JavaScript governance
+
+- `Config::with_page_caps(max_toc_pages, max_content_pages)` overrides the
+  default 40 TOC / 10 content page caps used by the book and RSS pipelines;
+  hitting a cap still sets `truncated` and returns a warning.
+- `Config::with_js_config(JsConfig)` sets the per-evaluation wall-clock
+  timeout, QuickJS memory limit, and native stack size. Cancellation remains
+  an independent interrupt source.
+- `ruleToc.formatJs` runs per chapter after TOC parsing with upstream
+  bindings (`index` 1-based, `title`, `chapter`, `gInt`); returned strings
+  replace chapter titles, while failures become `toc` warnings without
+  aborting the list.
+
+## Cargo features
+
+- `http` (default): built-in `reqwest` transport. Disable it for hosts that
+  always inject an `HttpTransport`; requests without one return an explicit
+  unsupported error.
+- `js` (default): embedded QuickJS sandbox. Disable it for native-only builds;
+  JavaScript-dependent rules return an explicit unsupported error.
 
 ## RSS pipeline
 

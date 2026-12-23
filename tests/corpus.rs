@@ -18,6 +18,7 @@ fn shuyuan_corpus_compiles_and_reports_gaps() {
     let mut audio = 0usize;
     let mut unsupported_non_audio = Vec::new();
     let mut compile_errors = Vec::new();
+    let mut explore_errors = Vec::new();
     let mut native = 0usize;
     let mut needs_js = 0usize;
 
@@ -50,6 +51,22 @@ fn shuyuan_corpus_compiles_and_reports_gaps() {
                 .to_string();
             match engine.compile_json(&source.to_string()) {
                 Ok(compiled) => {
+                    if let Some(explore) = source
+                        .get("exploreUrl")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        let lower = explore.to_ascii_lowercase();
+                        if !lower.starts_with("@js:") && !lower.starts_with("<js>") {
+                            if let Err(error) = compiled.explore_entries() {
+                                explore_errors.push(format!(
+                                    "{name}: {error} ({})",
+                                    &explore[..explore.len().min(80)]
+                                ));
+                            }
+                        }
+                    }
                     let report = compiled.report();
                     match report.mode {
                         RunMode::Native => native += 1,
@@ -74,6 +91,10 @@ fn shuyuan_corpus_compiles_and_reports_gaps() {
     assert!(
         compile_errors.is_empty(),
         "corpus compile errors: {compile_errors:#?}"
+    );
+    assert!(
+        explore_errors.is_empty(),
+        "corpus exploreUrl parse errors: {explore_errors:#?}"
     );
     assert!(
         unsupported_non_audio.is_empty(),

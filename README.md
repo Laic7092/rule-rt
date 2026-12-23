@@ -114,7 +114,11 @@ search / info / toc / content
 - `search`, `info`, `toc` (40-page cap with `truncated` report), `content`
   (10-page cap with `nextUrl` and `truncated` report)
 - `explore_entries()` / `explore(entry, page)` for JSON and `title::url`
-  explore categories, including `{{page}}` and URL options
+  explore categories, including `{{page}}` and URL options; JSON parsing is
+  lenient like upstream Gson (single quotes, unquoted keys, comments, trailing
+  commas); entries expose `type` / `action` / `chars` / `default` / `viewName` /
+  `style`; empty `ruleExplore.bookList` falls back to `ruleSearch`; JS
+  `infoMap` bindings persist through the source CacheStore
 - `CancelToken` cooperative cancellation: source-scoped `cancellation()`,
   per-call `with_cancel()`, cancellation-aware retry/rate-limit waits, QuickJS
   loop interruption, and `HttpRequest.cancel` / `BrowserRequest.cancel` for
@@ -146,8 +150,8 @@ search / info / toc / content
     for the host renderer/action handler
   - `bookSourceType=3` file sources expose `downloadUrls` through
     `download_resources(book)`
-- `ruleBookInfo.init`, `ruleToc.init`, `ruleToc.preUpdateJs`, `ruleContent.webJs`,
-  `ruleContent.sourceRegex`
+- `ruleBookInfo.init`, `ruleToc.init`, `ruleToc.preUpdateJs`, `ruleToc.formatJs`,
+  `ruleContent.webJs`, `ruleContent.sourceRegex`
 - JavaScript rules (`@js:`, `js:`, `<js>`) and `jsLib`, executed in a small
   sandbox:
   - DOM/Jsoup-like wrappers over the same native selector core
@@ -169,12 +173,29 @@ search / info / toc / content
     `source.putLoginInfo/getLoginInfo/getLoginInfoMap/removeLoginInfo`
   - persistent `book.getVariable/putVariable` and
     `chapter.getVariable/putVariable`
-  - minimal `Packages.okhttp3` builder shim and `Packages.android.util.Base64`
+  - minimal `Packages.okhttp3` shim and `Packages.android.util.Base64`
+  - broader `Packages.*` compatibility: `okhttp3` client/request/response
+    builders, `MediaType`, `Headers`, `HttpUrl`, `RequestBody` / `ResponseBody`,
+    timeouts, headers and `enqueue`; `java.lang` StringBuilder/numeric/Math/
+    System helpers; `java.util` collections/Arrays/Collections/Objects/Date/
+    UUID; `java.nio.charset.Charset`/`StandardCharsets`; `java.net.URLDecoder`;
+    `javax.crypto.Cipher` + `IvParameterSpec`, `javax.xml.bind.DatatypeConverter`,
+    `com.jayway.jsonpath.JsonPath`, `JavaImporter`
+  - digest/HMAC helpers (`digestHex`, `digestBase64Str`, `HMacHex`,
+    `HMacBase64`), AES/DES/3DES legacy helper variants (`*ArgsBase64*`,
+    `*ToBase64ByteArray`, byte-array crypto methods) and `SymmetricCrypto`
+    byte-array `encrypt`/`decrypt`
   - `Packages.org.jsoup.Jsoup`, `org.jsoup.Jsoup`, `Packages.java.*` common stubs
   - browser APIs (`java.webView`, `java.startBrowser*`, verification code)
     route through `BrowserCapability` when configured, and fail explicitly
     when no browser capability is present
 - Compile report with per-field issues and `native` / `needs_js` / `unsupported`
+
+- configurable pagination caps (`Config::with_page_caps`) and QuickJS resource
+  governance (`JsConfig`: timeout, memory limit, stack size; `Config::with_js_config`)
+- Cargo features: `http` (built-in `reqwest` transport) and `js` (QuickJS
+  sandbox); both are enabled by default and disabling one yields explicit
+  unsupported errors when a capability is needed
 
 ## What is explicitly not supported in the engine
 
@@ -186,7 +207,8 @@ search / info / toc / content
 - `loginCheckJs` and `loginUrl` are host-owned and reported as ignored;
   `coverDecodeJs` is exposed through `media_config()` for the host
 - arbitrary Java reflection / `Packages.*` outside the compact bridge
-- `okhttp3` is only a partial JS shim
+- `okhttp3` is only a partial JS shim (no real interceptors, TLS/proxy
+  configuration, or full OkHttp API surface)
 
 No invalid/unsupported rule is silently swallowed: compile issues are returned
 in `CompileReport.issues`, runtime failures return typed errors, and pagination

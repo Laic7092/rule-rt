@@ -2,9 +2,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "http")]
 use reqwest::blocking::Client;
+#[cfg(feature = "http")]
 use reqwest::cookie::{CookieStore, Jar};
+#[cfg(feature = "http")]
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+#[cfg(feature = "http")]
 use reqwest::redirect::Policy;
 
 use crate::error::{Error, Result};
@@ -18,12 +22,15 @@ pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 13) AppleWebKi
 
 #[derive(Clone)]
 enum Backend {
+    #[cfg(feature = "http")]
     Reqwest {
         client: Client,
         no_redirect_client: Client,
         jar: Option<Arc<Jar>>,
     },
     Host(Arc<dyn HttpTransport>),
+    #[cfg(not(feature = "http"))]
+    Unavailable,
 }
 
 #[derive(Clone)]
@@ -114,45 +121,54 @@ impl HttpSession {
         let backend = if let Some(transport) = host.transport() {
             Backend::Host(transport)
         } else {
-            let cookie_enabled = enabled_cookie_jar.unwrap_or(true);
-            let jar = (cookie_store.is_none() && cookie_enabled).then(|| Arc::new(Jar::default()));
-            let proxy = proxy.map(str::to_string);
-            let mut headers = HeaderMap::new();
-            for (name, value) in &default_headers {
-                if let (Ok(name), Ok(value)) = (
-                    HeaderName::from_bytes(name.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) {
-                    headers.insert(name, value);
+            #[cfg(feature = "http")]
+            {
+                let cookie_enabled = enabled_cookie_jar.unwrap_or(true);
+                let jar =
+                    (cookie_store.is_none() && cookie_enabled).then(|| Arc::new(Jar::default()));
+                let proxy = proxy.map(str::to_string);
+                let mut headers = HeaderMap::new();
+                for (name, value) in &default_headers {
+                    if let (Ok(name), Ok(value)) = (
+                        HeaderName::from_bytes(name.as_bytes()),
+                        HeaderValue::from_str(value),
+                    ) {
+                        headers.insert(name, value);
+                    }
+                }
+                let build_client = |headers: HeaderMap, redirect: Policy| -> Result<Client> {
+                    let mut builder = Client::builder()
+                        .timeout(timeout)
+                        .connect_timeout(Duration::from_secs(10))
+                        .redirect(redirect)
+                        .danger_accept_invalid_certs(true)
+                        .danger_accept_invalid_hostnames(true)
+                        .default_headers(headers);
+                    if let Some(shared) = &jar {
+                        builder = builder.cookie_provider(shared.clone());
+                    }
+                    if let Some(proxy) = proxy.as_deref().filter(|value| !value.trim().is_empty()) {
+                        let proxy = reqwest::Proxy::all(proxy).map_err(|error| {
+                            Error::Http(format!("invalid proxy `{proxy}`: {error}"))
+                        })?;
+                        builder = builder.proxy(proxy);
+                    }
+                    builder
+                        .build()
+                        .map_err(|error| Error::Http(format!("build http client: {error}")))
+                };
+                let client = build_client(headers.clone(), Policy::limited(10))?;
+                let no_redirect_client = build_client(headers, Policy::none())?;
+                Backend::Reqwest {
+                    client,
+                    no_redirect_client,
+                    jar,
                 }
             }
-            let build_client = |headers: HeaderMap, redirect: Policy| -> Result<Client> {
-                let mut builder = Client::builder()
-                    .timeout(timeout)
-                    .connect_timeout(Duration::from_secs(10))
-                    .redirect(redirect)
-                    .danger_accept_invalid_certs(true)
-                    .danger_accept_invalid_hostnames(true)
-                    .default_headers(headers);
-                if let Some(shared) = &jar {
-                    builder = builder.cookie_provider(shared.clone());
-                }
-                if let Some(proxy) = proxy.as_deref().filter(|value| !value.trim().is_empty()) {
-                    let proxy = reqwest::Proxy::all(proxy).map_err(|error| {
-                        Error::Http(format!("invalid proxy `{proxy}`: {error}"))
-                    })?;
-                    builder = builder.proxy(proxy);
-                }
-                builder
-                    .build()
-                    .map_err(|error| Error::Http(format!("build http client: {error}")))
-            };
-            let client = build_client(headers.clone(), Policy::limited(10))?;
-            let no_redirect_client = build_client(headers, Policy::none())?;
-            Backend::Reqwest {
-                client,
-                no_redirect_client,
-                jar,
+            #[cfg(not(feature = "http"))]
+            {
+                let _ = (enabled_cookie_jar, proxy);
+                Backend::Unavailable
             }
         };
 
@@ -255,12 +271,11 @@ impl HttpSession {
             follow_redirects,
             ..
         } = options;
-        let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
-            .map_err(|error| Error::Http(format!("invalid method `{method}`: {error}")))?;
         let retries = retry
             .map(|value| value.min(10) as usize)
             .unwrap_or_else(|| {
-                if method_parsed == reqwest::Method::GET || method_parsed == reqwest::Method::HEAD {
+                let method = method.trim().to_ascii_uppercase();
+                if method == "GET" || method == "HEAD" {
                     2
                 } else {
                     0
@@ -291,11 +306,14 @@ impl HttpSession {
             .unwrap_or(self.default_timeout);
 
         match &self.backend {
+            #[cfg(feature = "http")]
             Backend::Reqwest {
                 client,
                 no_redirect_client,
                 ..
             } => {
+                let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
+                    .map_err(|error| Error::Http(format!("invalid method `{method}`: {error}")))?;
                 let client = if follow_redirects == Some(false) {
                     no_redirect_client
                 } else {
@@ -436,6 +454,12 @@ impl HttpSession {
                     last_error.unwrap_or_else(|| "unknown error".to_string())
                 )))
             }
+            #[cfg(not(feature = "http"))]
+            Backend::Unavailable => Err(Error::UnsupportedRule {
+                rule: "http".to_string(),
+                reason: "no host HttpTransport configured and the `http` feature is disabled"
+                    .to_string(),
+            }),
         }
     }
 
@@ -460,6 +484,7 @@ impl HttpSession {
             return store.cookie_header(url);
         }
         match &self.backend {
+            #[cfg(feature = "http")]
             Backend::Reqwest { jar, .. } => {
                 let Some(jar) = jar else {
                     return String::new();
@@ -472,6 +497,8 @@ impl HttpSession {
                     .unwrap_or_default()
             }
             Backend::Host(transport) => transport.cookie_header(url),
+            #[cfg(not(feature = "http"))]
+            Backend::Unavailable => String::new(),
         }
     }
 
@@ -481,8 +508,11 @@ impl HttpSession {
             return true;
         }
         match &self.backend {
+            #[cfg(feature = "http")]
             Backend::Reqwest { .. } => false,
             Backend::Host(transport) => transport.clear_cookies(url),
+            #[cfg(not(feature = "http"))]
+            Backend::Unavailable => false,
         }
     }
 
@@ -492,6 +522,7 @@ impl HttpSession {
             return true;
         }
         match &self.backend {
+            #[cfg(feature = "http")]
             Backend::Reqwest { jar, .. } => {
                 let Some(jar) = jar else {
                     return false;
@@ -503,6 +534,8 @@ impl HttpSession {
                 true
             }
             Backend::Host(transport) => transport.set_cookie(url, cookie),
+            #[cfg(not(feature = "http"))]
+            Backend::Unavailable => false,
         }
     }
 }
@@ -533,8 +566,16 @@ fn parse_source_headers(header: Option<&str>) -> HashMap<String, String> {
         };
         // Some imported sources contain malformed header entries (for example
         // newlines inside a value). Skip them instead of failing compilation.
-        if HeaderName::from_bytes(key.as_bytes()).is_err() || HeaderValue::from_str(&value).is_err()
-        {
+        #[cfg(feature = "http")]
+        let invalid = HeaderName::from_bytes(key.as_bytes()).is_err()
+            || HeaderValue::from_str(&value).is_err();
+        #[cfg(not(feature = "http"))]
+        let invalid = key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?={}".contains(&b))
+            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+        if invalid {
             continue;
         }
         map.insert(key, value);
