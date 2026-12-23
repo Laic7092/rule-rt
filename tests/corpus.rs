@@ -9,6 +9,10 @@ fn shuyuan_corpus_compiles_and_reports_gaps() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("corpus")
         .join("shuyuan");
+    if !dir.exists() {
+        eprintln!("corpus/shuyuan is not present; skipping local corpus scan");
+        return;
+    }
     let engine = Engine::new(Config::default()).unwrap();
     let mut total = 0usize;
     let mut audio = 0usize;
@@ -62,6 +66,10 @@ fn shuyuan_corpus_compiles_and_reports_gaps() {
         }
     }
 
+    if total == 0 {
+        eprintln!("corpus/shuyuan is empty; skipping local corpus scan");
+        return;
+    }
     assert!(total >= 25, "corpus unexpectedly small: {total}");
     assert!(
         compile_errors.is_empty(),
