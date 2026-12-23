@@ -1,0 +1,1919 @@
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
+
+use regex::Regex;
+use scraper::{ElementRef, Html};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::dom::{self, CssSelector, Item, ParsedBody};
+use crate::error::{Error, Result};
+use crate::js::{self, JsInput};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Capability {
+    Http,
+    Css,
+    XPath,
+    JsonPath,
+    Regex,
+    Template,
+    Js,
+    Browser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleIssueKind {
+    InvalidRule,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleIssue {
+    pub kind: RuleIssueKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RulePlan {
+    pub raw: String,
+    pub expr: Expr,
+    pub transform: Option<RegexReplace>,
+    pub issues: Vec<RuleIssue>,
+    pub capabilities: BTreeSet<Capability>,
+    pub puts: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Expr {
+    Empty,
+    Leaf(Leaf),
+    Js {
+        prefix: Option<Box<RulePlan>>,
+        script: String,
+    },
+    Chain {
+        op: ChainOp,
+        parts: Vec<RulePlan>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainOp {
+    And,
+    Or,
+    Zip,
+}
+
+#[derive(Debug, Clone)]
+pub enum Leaf {
+    Css(CssRule),
+    XPath {
+        path: String,
+        extractor: Option<String>,
+    },
+    Json {
+        path: String,
+    },
+    Flexible {
+        css: std::result::Result<CssRule, String>,
+        json: String,
+    },
+    Template(String),
+    Regex {
+        pattern: String,
+    },
+    Identity,
+    Error {
+        rule: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CssRule {
+    pub steps: Vec<CssSelector>,
+    pub extractor: String,
+    pub explicit_extractor: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegexReplace {
+    pub pattern: String,
+    pub replacement: String,
+    pub first_only: bool,
+    pub compiled: Option<Regex>,
+    pub negative_lookahead: Option<Regex>,
+    pub last_occurrence: Option<Regex>,
+}
+
+impl RulePlan {
+    pub fn empty() -> Self {
+        Self {
+            raw: String::new(),
+            expr: Expr::Empty,
+            transform: None,
+            issues: Vec::new(),
+            capabilities: BTreeSet::new(),
+            puts: Vec::new(),
+        }
+    }
+
+    pub fn compile(input: &str) -> Self {
+        let (stripped, puts) = extract_put_rules(input);
+        let mut plan = Self::compile_without_puts(&stripped);
+        plan.raw = input.trim().to_string();
+        plan.puts = puts;
+        plan
+    }
+
+    fn compile_without_puts(input: &str) -> Self {
+        let raw = input.trim();
+        if raw.is_empty() {
+            return Self::empty();
+        }
+        if let Some((prefix, script)) = split_js_rule(raw) {
+            let mut capabilities = BTreeSet::new();
+            capabilities.insert(Capability::Js);
+            let mut issues = Vec::new();
+            let prefix_plan = prefix
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| {
+                    let plan = RulePlan::compile(&value);
+                    capabilities.extend(plan.capabilities.iter().copied());
+                    issues.extend(plan.issues.clone());
+                    Box::new(plan)
+                });
+            return Self {
+                raw: raw.to_string(),
+                expr: Expr::Js {
+                    prefix: prefix_plan,
+                    script,
+                },
+                transform: None,
+                issues,
+                capabilities,
+                puts: Vec::new(),
+            };
+        }
+
+        let (core, transform, mut issues, mut capabilities) = split_regex(raw);
+        let (parts, delimiter) = split_top_level(core, &["&&", "||", "%%", "&"]);
+        if let Some(delimiter) = delimiter {
+            let op = match delimiter {
+                "&&" | "&" => ChainOp::And,
+                "||" => ChainOp::Or,
+                _ => ChainOp::Zip,
+            };
+            let children: Vec<RulePlan> =
+                parts.iter().map(|part| RulePlan::compile(part)).collect();
+            for child in &children {
+                issues.extend(child.issues.clone());
+                capabilities.extend(child.capabilities.iter().copied());
+            }
+            return Self {
+                raw: raw.to_string(),
+                expr: Expr::Chain {
+                    op,
+                    parts: children,
+                },
+                transform,
+                issues,
+                capabilities,
+                puts: Vec::new(),
+            };
+        }
+
+        let leaf = if core.trim().is_empty() && transform.is_some() {
+            Leaf::Identity
+        } else {
+            parse_leaf(core, &mut issues, &mut capabilities)
+        };
+        Self {
+            raw: raw.to_string(),
+            expr: Expr::Leaf(leaf),
+            transform,
+            issues,
+            capabilities,
+            puts: Vec::new(),
+        }
+    }
+
+    pub fn eval_string(
+        &self,
+        item: &Item<'_>,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        let mut value = match &self.expr {
+            Expr::Empty => None,
+            Expr::Leaf(leaf) => eval_leaf_string(leaf, item, base_url, vars)?,
+            Expr::Js { prefix, script } => {
+                eval_js_leaf(prefix.as_deref(), script, item, base_url, vars)?
+            }
+            Expr::Chain { op, parts } => eval_chain_string(*op, parts, item, base_url, vars)?,
+        };
+        if let Some(transform) = &self.transform {
+            if let Some(text) = value.take() {
+                value = Some(transform.apply_in(&text, item, base_url, vars)?);
+            }
+        }
+        value = value.map(|text| unescape_html_entities(&text));
+        Ok(value.filter(|text| !text.is_empty()))
+    }
+
+    pub fn select_list<'a>(
+        &self,
+        body: &'a ParsedBody,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<Vec<Item<'a>>> {
+        match &self.expr {
+            Expr::Empty => Ok(Vec::new()),
+            Expr::Leaf(leaf) => select_leaf_list(leaf, body, base_url, vars),
+            Expr::Js { prefix, script } => {
+                eval_js_list(prefix.as_deref(), script, body, base_url, vars)
+            }
+            Expr::Chain { op, parts } => match op {
+                ChainOp::Or => {
+                    for part in parts {
+                        let items = part.select_list(body, base_url, vars)?;
+                        if !items.is_empty() {
+                            return Ok(items);
+                        }
+                    }
+                    Ok(Vec::new())
+                }
+                ChainOp::And => {
+                    let mut out = Vec::new();
+                    for part in parts {
+                        out.extend(part.select_list(body, base_url, vars)?);
+                    }
+                    Ok(out)
+                }
+                ChainOp::Zip => {
+                    let mut lists: Vec<Vec<Item<'a>>> = Vec::new();
+                    for part in parts {
+                        lists.push(part.select_list(body, base_url, vars)?);
+                    }
+                    let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
+                    let mut zipped = Vec::new();
+                    for idx in 0..max_len {
+                        for list in &lists {
+                            if let Some(item) = list.get(idx) {
+                                zipped.push(item.clone());
+                            }
+                        }
+                    }
+                    Ok(zipped)
+                }
+            },
+        }
+    }
+}
+
+impl RegexReplace {
+    pub(crate) fn apply_in(
+        &self,
+        text: &str,
+        item: &Item<'_>,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<String> {
+        let dynamic_pattern = self.pattern.contains("{{") || contains_put_get(&self.pattern);
+        let dynamic_replacement =
+            self.replacement.contains("{{") || contains_put_get(&self.replacement);
+        if !dynamic_pattern && !dynamic_replacement {
+            return self.apply_with(text, None, None);
+        }
+        let pattern = if dynamic_pattern {
+            eval_template(&self.pattern, item, base_url, vars)?
+        } else {
+            self.pattern.clone()
+        };
+        let replacement = if dynamic_replacement {
+            eval_template(&self.replacement, item, base_url, vars)?
+        } else {
+            self.replacement.clone()
+        };
+        self.apply_with(text, Some(&pattern), Some(&replacement))
+    }
+
+    fn apply_with(
+        &self,
+        text: &str,
+        pattern: Option<&str>,
+        replacement: Option<&str>,
+    ) -> Result<String> {
+        let replacement = replacement.unwrap_or(&self.replacement);
+        if pattern.is_none() {
+            if let Some(inner) = &self.negative_lookahead {
+                if inner.is_match(text) {
+                    return Ok(text.to_string());
+                }
+                return Ok(replacement.to_string());
+            }
+            if let Some(regex) = &self.compiled {
+                let out = if self.first_only {
+                    regex.replacen(text, 1, replacement).into_owned()
+                } else {
+                    regex.replace_all(text, replacement).into_owned()
+                };
+                let out = if self.last_occurrence.is_some() && out == text {
+                    self.apply_regex(text, regex, replacement, self.first_only)?
+                } else {
+                    out
+                };
+                return Ok(out);
+            }
+        }
+        let raw_pattern = pattern.unwrap_or(&self.pattern);
+        let normalized = normalize_regex_pattern(raw_pattern);
+        if let Some(regex) = parse_last_occurrence(&normalized) {
+            let matches: Vec<_> = regex.find_iter(text).collect();
+            let Some(last) = matches.last() else {
+                return Ok(text.to_string());
+            };
+            let tail = regex.replacen(&text[last.start()..], 1, replacement);
+            let mut out = String::with_capacity(text.len() + tail.len());
+            out.push_str(&text[..last.start()]);
+            out.push_str(&tail);
+            return Ok(out);
+        }
+        let regex = Regex::new(&normalized).map_err(|error| Error::InvalidRule {
+            rule: raw_pattern.to_string(),
+            reason: format!("invalid regex: {error}"),
+        })?;
+        if let Some(inner) = parse_negative_lookahead(&normalized) {
+            if inner.is_match(text) {
+                return Ok(text.to_string());
+            }
+            return Ok(replacement.to_string());
+        }
+        self.apply_regex(text, &regex, replacement, self.first_only)
+    }
+
+    fn apply_regex(
+        &self,
+        text: &str,
+        regex: &Regex,
+        replacement: &str,
+        first_only: bool,
+    ) -> Result<String> {
+        Ok(if first_only {
+            regex.replacen(text, 1, replacement).into_owned()
+        } else {
+            regex.replace_all(text, replacement).into_owned()
+        })
+    }
+}
+
+fn eval_chain_string(
+    op: ChainOp,
+    parts: &[RulePlan],
+    item: &Item<'_>,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<Option<String>> {
+    match op {
+        ChainOp::Or => {
+            for part in parts {
+                if let Some(value) = part.eval_string(item, base_url, vars)? {
+                    if !value.is_empty() {
+                        return Ok(Some(value));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        ChainOp::And => {
+            let mut values = Vec::new();
+            for part in parts {
+                if let Some(value) = part.eval_string(item, base_url, vars)? {
+                    if !value.is_empty() {
+                        values.push(value);
+                    }
+                }
+            }
+            Ok((!values.is_empty()).then(|| values.join("\n")))
+        }
+        ChainOp::Zip => {
+            let mut lists: Vec<Vec<String>> = Vec::new();
+            for part in parts {
+                let value = part.eval_string(item, base_url, vars)?.unwrap_or_default();
+                let values: Vec<String> = value
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                lists.push(values);
+            }
+            let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
+            let mut joined = Vec::new();
+            for index in 0..max_len {
+                for list in &lists {
+                    if let Some(value) = list.get(index) {
+                        joined.push(value.clone());
+                    }
+                }
+            }
+            Ok((!joined.is_empty()).then(|| joined.join("\n")))
+        }
+    }
+}
+
+fn eval_leaf_string(
+    leaf: &Leaf,
+    item: &Item<'_>,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<Option<String>> {
+    match leaf {
+        Leaf::Error { rule, reason } => Err(Error::InvalidRule {
+            rule: rule.clone(),
+            reason: reason.clone(),
+        }),
+        Leaf::Template(template) => {
+            let rendered = eval_template(template, item, base_url, vars)?;
+            Ok((!rendered.is_empty()).then_some(rendered))
+        }
+        Leaf::Regex { pattern } => Ok(eval_regex_string(pattern, item)),
+        Leaf::Identity => Ok(identity_string(item)),
+        Leaf::Css(css) => Ok(eval_css_string(css, item, base_url)),
+        Leaf::Flexible { css, json } => match item {
+            Item::Json(value) => Ok(json_value_string(value, json)),
+            Item::OwnedJson(value) => Ok(json_value_string(value, json)),
+            _ => match css {
+                Ok(css) => Ok(eval_css_string(css, item, base_url)),
+                Err(reason) => Err(Error::InvalidRule {
+                    rule: format!("json:{json}"),
+                    reason: format!("not valid CSS in HTML context: {reason}"),
+                }),
+            },
+        },
+        Leaf::Json { path } => match item {
+            Item::Json(value) => Ok(json_value_string(value, path)),
+            Item::OwnedJson(value) => Ok(json_value_string(value, path)),
+            _ => Ok(None),
+        },
+        Leaf::XPath { path, extractor } => eval_xpath_string(item, path, extractor.as_deref()),
+    }
+}
+
+fn eval_css_string(css: &CssRule, item: &Item<'_>, _base_url: &str) -> Option<String> {
+    match item {
+        Item::Element(element) => {
+            let selected = select_within_steps(*element, &css.steps);
+            join_values(
+                selected
+                    .into_iter()
+                    .filter_map(|el| dom::extract_element(&el, &css.extractor)),
+            )
+        }
+        Item::Markup(markup) => {
+            let doc = Html::parse_fragment(markup);
+            eval_css_on_document(&doc, css)
+        }
+        Item::Text(text) => {
+            if css.steps.is_empty() {
+                return non_empty(text.to_string());
+            }
+            let doc = Html::parse_fragment(text);
+            eval_css_on_document(&doc, css)
+        }
+        Item::Json(_) | Item::OwnedJson(_) => None,
+    }
+}
+
+fn eval_css_on_document(doc: &Html, css: &CssRule) -> Option<String> {
+    let elements = select_from_document(doc, &css.steps);
+    join_values(
+        elements
+            .into_iter()
+            .filter_map(|el| dom::extract_element(&el, &css.extractor)),
+    )
+}
+
+fn select_within_steps<'a>(element: ElementRef<'a>, steps: &[CssSelector]) -> Vec<ElementRef<'a>> {
+    let mut current = vec![element];
+    for step in steps {
+        if step.is_current() {
+            continue;
+        }
+        let mut next = Vec::new();
+        for element in current {
+            next.extend(step.select_within(element));
+        }
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+    current
+}
+
+fn select_from_document<'a>(doc: &'a Html, steps: &[CssSelector]) -> Vec<ElementRef<'a>> {
+    let Some(first) = steps.first() else {
+        return doc
+            .root_element()
+            .children()
+            .filter_map(ElementRef::wrap)
+            .collect();
+    };
+    let mut current = if first.is_current() {
+        vec![doc.root_element()]
+    } else {
+        first.select_document(doc)
+    };
+    for step in steps.iter().skip(1) {
+        if step.is_current() {
+            continue;
+        }
+        let mut next = Vec::new();
+        for element in current {
+            next.extend(step.select_within(element));
+        }
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+    current
+}
+
+fn eval_xpath_string(
+    item: &Item<'_>,
+    path: &str,
+    extractor: Option<&str>,
+) -> Result<Option<String>> {
+    let full = match extractor {
+        Some(ext) if ext.starts_with('@') => format!("{path}{ext}"),
+        Some(ext) => format!("{path}::{ext}"),
+        None => path.to_string(),
+    };
+    match item {
+        Item::Element(element) => {
+            let html = dom::outer_html(element);
+            Ok(join_values(
+                dom::select_xpath_strings(&html, &full).into_iter(),
+            ))
+        }
+        Item::Markup(markup) | Item::Text(markup) => Ok(join_values(
+            dom::select_xpath_strings(markup, &full).into_iter(),
+        )),
+        Item::Json(_) | Item::OwnedJson(_) => Ok(None),
+    }
+}
+
+fn select_leaf_list<'a>(
+    leaf: &Leaf,
+    body: &'a ParsedBody,
+    _base_url: &str,
+    _vars: &HashMap<String, String>,
+) -> Result<Vec<Item<'a>>> {
+    match leaf {
+        Leaf::Template(_) | Leaf::Identity => Ok(Vec::new()),
+        Leaf::Error { rule, reason } => Err(Error::InvalidRule {
+            rule: rule.clone(),
+            reason: reason.clone(),
+        }),
+        Leaf::Regex { pattern } => {
+            let source = match body {
+                ParsedBody::Html(doc) => dom::serialize_document(doc),
+                ParsedBody::Json(value) => value.to_string(),
+                ParsedBody::Text(text) => text.clone(),
+            };
+            let Ok(regex) = Regex::new(pattern) else {
+                return Ok(Vec::new());
+            };
+            Ok(regex
+                .captures_iter(&source)
+                .filter_map(|captures| {
+                    captures
+                        .get(1)
+                        .or_else(|| captures.get(0))
+                        .map(|m| m.as_str().to_string())
+                })
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| Item::Text(Cow::Owned(value)))
+                .collect())
+        }
+        Leaf::Css(css) => match body {
+            ParsedBody::Html(doc) => {
+                if css.steps.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let elements = select_from_document(doc, &css.steps);
+                if css.explicit_extractor {
+                    Ok(elements
+                        .into_iter()
+                        .filter_map(|el| dom::extract_element(&el, &css.extractor))
+                        .map(|value| Item::Text(Cow::Owned(value)))
+                        .collect())
+                } else {
+                    Ok(elements.into_iter().map(Item::Element).collect())
+                }
+            }
+            _ => Ok(Vec::new()),
+        },
+        Leaf::Flexible { css, json } => match body {
+            ParsedBody::Json(value) => json_rule_list(value, json),
+            ParsedBody::Html(doc) => match css {
+                Ok(css) => {
+                    if css.steps.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let elements = select_from_document(doc, &css.steps);
+                    if css.explicit_extractor {
+                        Ok(elements
+                            .into_iter()
+                            .filter_map(|el| dom::extract_element(&el, &css.extractor))
+                            .map(|value| Item::Text(Cow::Owned(value)))
+                            .collect())
+                    } else {
+                        Ok(elements.into_iter().map(Item::Element).collect())
+                    }
+                }
+                Err(reason) => Err(Error::InvalidRule {
+                    rule: json.to_string(),
+                    reason: reason.clone(),
+                }),
+            },
+            ParsedBody::Text(_) => Ok(Vec::new()),
+        },
+        Leaf::Json { path } => match body {
+            ParsedBody::Json(value) => json_rule_list(value, path),
+            _ => Ok(Vec::new()),
+        },
+        Leaf::XPath { path, extractor } => match body {
+            ParsedBody::Html(doc) => {
+                let html = dom::serialize_document(doc);
+                let full = match extractor {
+                    Some(ext) if ext.starts_with('@') => format!("{path}{ext}"),
+                    Some(ext) => format!("{path}::{ext}"),
+                    None => path.clone(),
+                };
+                let markup = dom::select_xpath_markup(&html, &full);
+                Ok(markup
+                    .into_iter()
+                    .map(|value| Item::Markup(Cow::Owned(value)))
+                    .collect())
+            }
+            _ => Ok(Vec::new()),
+        },
+    }
+}
+
+fn json_rule_list<'a>(value: &'a Value, rule: &str) -> Result<Vec<Item<'a>>> {
+    if rule.contains("{$") {
+        return Ok(json_value_string(value, rule)
+            .map(|text| vec![Item::Text(Cow::Owned(text))])
+            .unwrap_or_default());
+    }
+    Ok(json_select_list(value, rule)
+        .into_iter()
+        .map(Item::Json)
+        .collect())
+}
+
+fn json_value_string(value: &Value, path: &str) -> Option<String> {
+    if path.contains("{$") {
+        return eval_json_inner_string(value, path);
+    }
+    let normalized = normalize_json_path(path);
+    match jsonpath_lib::select(value, &normalized) {
+        Ok(items) => join_values(items.into_iter().filter_map(dom::value_to_string)),
+        Err(_) => None,
+    }
+}
+
+/// Evaluate embedded JSONPath templates like `prefix-{$.id}-{$.name}`.
+fn eval_json_inner_string(value: &Value, rule: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = rule;
+    let mut replaced = false;
+    while let Some(start) = rest.find("{$") {
+        out.push_str(&rest[..start]);
+        let candidate = &rest[start..];
+        let Some(end) = balanced_brace_end(candidate) else {
+            out.push_str(candidate);
+            rest = "";
+            break;
+        };
+        let inner = &candidate[1..end];
+        let replacement = json_value_string(value, inner).unwrap_or_default();
+        if replacement.is_empty() {
+            out.push_str(&candidate[..=end]);
+        } else {
+            out.push_str(&replacement);
+            replaced = true;
+        }
+        rest = &candidate[end + 1..];
+    }
+    out.push_str(rest);
+    if replaced {
+        (!out.is_empty()).then_some(out)
+    } else {
+        None
+    }
+}
+
+fn balanced_brace_end(input: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Matches upstream `AnalyzeRule.getString` unescaping via `StringEscapeUtils.unescapeHtml4`.
+fn unescape_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        let after = &rest[index + 1..];
+        let mut consumed = None;
+        for (offset, ch) in after.char_indices().take(32) {
+            if ch == ';' {
+                let entity = &rest[index..index + 1 + offset + 1];
+                if let Some(decoded) = dom::decode_html_entity(entity) {
+                    out.push_str(&decoded);
+                    consumed = Some(offset + 2);
+                }
+                break;
+            }
+            if !(ch.is_ascii_alphanumeric() || ch == '#') {
+                break;
+            }
+        }
+        match consumed {
+            Some(len) => rest = &after[len - 1..],
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn join_values(values: impl Iterator<Item = String>) -> Option<String> {
+    let joined = values
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!joined.is_empty()).then_some(joined)
+}
+
+fn eval_regex_string(pattern: &str, item: &Item<'_>) -> Option<String> {
+    let source = match item {
+        Item::Element(element) => dom::outer_html(element),
+        Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
+        Item::Json(value) => value.to_string(),
+        Item::OwnedJson(value) => value.to_string(),
+    };
+    let regex = Regex::new(&normalize_regex_pattern(pattern)).ok()?;
+    let captures = regex.captures(&source)?;
+    captures
+        .get(1)
+        .or_else(|| captures.get(0))
+        .map(|m| m.as_str().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn looks_like_html(value: &str) -> bool {
+    value.contains('<')
+        && value.contains('>')
+        && value.contains('<')
+        && (value.contains("</")
+            || value.starts_with('<')
+            || value.contains("<div")
+            || value.contains("<a ")
+            || value.contains("<span")
+            || value.contains("<li"))
+}
+
+fn script_uses_dom(script: &str) -> bool {
+    [
+        ".select(",
+        ".attr(",
+        ".text(",
+        ".html(",
+        ".ownText(",
+        ".get(",
+        ".size(",
+        ".outerHtml(",
+    ]
+    .iter()
+    .any(|needle| script.contains(needle))
+}
+
+fn eval_js_leaf(
+    prefix: Option<&RulePlan>,
+    script: &str,
+    item: &Item<'_>,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<Option<String>> {
+    let input = if let Some(prefix) = prefix {
+        let value = prefix
+            .eval_string(item, base_url, vars)?
+            .unwrap_or_default();
+        if looks_like_html(&value) && script_uses_dom(script) {
+            JsInput::Html(value)
+        } else {
+            JsInput::Text(value)
+        }
+    } else {
+        match item {
+            Item::Element(element) => JsInput::Html(dom::outer_html(element)),
+            Item::Markup(markup) | Item::Text(markup) => {
+                let value = markup.to_string();
+                if looks_like_html(&value) {
+                    JsInput::Html(value)
+                } else {
+                    JsInput::Text(value)
+                }
+            }
+            Item::Json(value) => JsInput::Json((**value).clone()),
+            Item::OwnedJson(value) => JsInput::Json(value.clone()),
+        }
+    };
+    let output = js::eval_js(script, &input, base_url, vars)?;
+    Ok((!output.is_empty()).then_some(output))
+}
+
+fn eval_js_list<'a>(
+    prefix: Option<&RulePlan>,
+    script: &str,
+    body: &'a ParsedBody,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<Vec<Item<'a>>> {
+    let input = if let Some(prefix) = prefix {
+        let items = prefix.select_list(body, base_url, vars)?;
+        if !items.is_empty() {
+            let html = items
+                .iter()
+                .map(|item| match item {
+                    Item::Element(element) => dom::outer_html(element),
+                    Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
+                    Item::Json(value) => (*value).to_string(),
+                    Item::OwnedJson(value) => value.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if looks_like_html(&html) {
+                JsInput::Html(html)
+            } else {
+                JsInput::Text(html)
+            }
+        } else {
+            match body {
+                ParsedBody::Html(doc) => JsInput::Html(dom::outer_html(&doc.root_element())),
+                ParsedBody::Json(value) => JsInput::Json(value.clone()),
+                ParsedBody::Text(text) => JsInput::Text(text.clone()),
+            }
+        }
+    } else {
+        match body {
+            ParsedBody::Html(doc) => JsInput::Html(dom::outer_html(&doc.root_element())),
+            ParsedBody::Json(value) => JsInput::Json(value.clone()),
+            ParsedBody::Text(text) => JsInput::Text(text.clone()),
+        }
+    };
+    let output = js::eval_js(script, &input, base_url, vars)?;
+    Ok(parse_js_list_items(&output))
+}
+
+fn parse_js_list_items(output: &str) -> Vec<Item<'static>> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return match value {
+            Value::Array(items) => items.into_iter().map(js_value_to_item).collect(),
+            Value::Object(_) => vec![Item::OwnedJson(value)],
+            other => vec![Item::Text(Cow::Owned(
+                dom::value_to_string(&other).unwrap_or_default(),
+            ))],
+        };
+    }
+    if looks_like_html(trimmed) {
+        let mut items = dom::split_top_level_elements(trimmed)
+            .into_iter()
+            .map(|html| Item::Markup(Cow::Owned(html)))
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            items.push(Item::Markup(Cow::Owned(trimmed.to_string())));
+        }
+        return items;
+    }
+    let lines: Vec<String> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.is_empty() {
+        vec![Item::Text(Cow::Owned(trimmed.to_string()))]
+    } else {
+        lines
+            .into_iter()
+            .map(|line| Item::Text(Cow::Owned(line)))
+            .collect()
+    }
+}
+
+fn js_value_to_item(value: Value) -> Item<'static> {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                if parsed.is_object() || parsed.is_array() {
+                    return Item::OwnedJson(parsed);
+                }
+            }
+            if looks_like_html(&text) {
+                Item::Markup(Cow::Owned(text))
+            } else {
+                Item::Text(Cow::Owned(text))
+            }
+        }
+        other => Item::OwnedJson(other),
+    }
+}
+
+fn split_js_rule(raw: &str) -> Option<(Option<String>, String)> {
+    let trimmed = raw.trim();
+    if let Some(idx) = find_top_level_token_ci(trimmed, "@js:") {
+        let prefix = trimmed[..idx].trim();
+        let script = trimmed[idx + 4..].to_string();
+        return Some(((!prefix.is_empty()).then(|| prefix.to_string()), script));
+    }
+    if let Some(idx) = find_top_level_token_ci(trimmed, "<js>") {
+        let prefix = trimmed[..idx].trim();
+        let rest = &trimmed[idx + 4..];
+        let script = match find_ascii_ci(rest, "</js>") {
+            Some(end) => rest[..end].to_string(),
+            None => rest.to_string(),
+        };
+        return Some(((!prefix.is_empty()).then(|| prefix.to_string()), script));
+    }
+    if let Some(rest) = strip_prefix_ci(trimmed, "js:") {
+        return Some((None, rest.to_string()));
+    }
+    None
+}
+
+fn find_top_level_token_ci(input: &str, token: &str) -> Option<usize> {
+    let mut square = 0i32;
+    let mut paren = 0i32;
+    let mut brace = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => square += 1,
+            ']' => square -= 1,
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            '{' => brace += 1,
+            '}' => brace -= 1,
+            _ => {}
+        }
+        if square == 0
+            && paren == 0
+            && brace == 0
+            && input
+                .get(idx..idx + token.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(token))
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_js_script(raw: &str) -> Option<String> {
+    split_js_rule(raw).and_then(|(prefix, script)| {
+        if prefix.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            Some(script)
+        } else {
+            None
+        }
+    })
+}
+
+fn json_select_list<'a>(value: &'a Value, path: &str) -> Vec<&'a Value> {
+    let normalized = normalize_json_path(path);
+    match jsonpath_lib::select(value, &normalized) {
+        Ok(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    Value::Array(entries) => out.extend(entries.iter()),
+                    other => out.push(other),
+                }
+            }
+            out
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn normalize_json_path(rule: &str) -> String {
+    let rule = rule.trim();
+    if rule.starts_with('$') {
+        return rule.to_string();
+    }
+    if let Some(rest) = rule.strip_prefix('.') {
+        return format!("${rest}");
+    }
+    format!("$.{rule}")
+}
+
+fn parse_leaf(
+    core: &str,
+    issues: &mut Vec<RuleIssue>,
+    capabilities: &mut BTreeSet<Capability>,
+) -> Leaf {
+    let raw = core.trim();
+    if raw.is_empty() {
+        return Leaf::Error {
+            rule: String::new(),
+            reason: "empty rule".to_string(),
+        };
+    }
+
+    if let Some(rest) = strip_prefix_ci(raw, "@regex:") {
+        capabilities.insert(Capability::Regex);
+        let pattern = rest.trim().to_string();
+        if let Err(error) = Regex::new(&normalize_regex_pattern(&pattern)) {
+            issues.push(RuleIssue {
+                kind: RuleIssueKind::InvalidRule,
+                message: format!("invalid regex `{pattern}`: {error}"),
+            });
+            return Leaf::Error {
+                rule: raw.to_string(),
+                reason: error.to_string(),
+            };
+        }
+        return Leaf::Regex { pattern };
+    }
+    if raw.starts_with(':') {
+        capabilities.insert(Capability::Regex);
+        let pattern = raw.trim_start_matches(':').trim().to_string();
+        if let Err(error) = Regex::new(&normalize_regex_pattern(&pattern)) {
+            issues.push(RuleIssue {
+                kind: RuleIssueKind::InvalidRule,
+                message: format!("invalid regex `{pattern}`: {error}"),
+            });
+            return Leaf::Error {
+                rule: raw.to_string(),
+                reason: error.to_string(),
+            };
+        }
+        return Leaf::Regex { pattern };
+    }
+
+    if let Some(rest) = strip_prefix_ci(raw, "@css:").or_else(|| raw.strip_prefix("@@")) {
+        capabilities.insert(Capability::Css);
+        return match parse_css_rule(rest) {
+            Ok(css) => Leaf::Css(css),
+            Err(reason) => {
+                issues.push(RuleIssue {
+                    kind: RuleIssueKind::InvalidRule,
+                    message: format!("invalid CSS rule `{rest}`: {reason}"),
+                });
+                Leaf::Error {
+                    rule: raw.to_string(),
+                    reason,
+                }
+            }
+        };
+    }
+
+    if let Some(rest) = strip_prefix_ci(raw, "@xpath:") {
+        return compile_xpath(rest, raw, issues, capabilities);
+    }
+
+    if let Some(rest) = strip_prefix_ci(raw, "@json:") {
+        capabilities.insert(Capability::JsonPath);
+        return Leaf::Json {
+            path: normalize_json_path(rest.trim()),
+        };
+    }
+
+    // Template rules may start with a slash (for example a JSON-derived path
+    // like `/cdn/book/{{$.id}}.html`); they are not XPath expressions.
+    if raw.contains("{{") || contains_put_get(raw) {
+        capabilities.insert(Capability::Template);
+        if template_contains_js(raw) {
+            capabilities.insert(Capability::Js);
+        }
+        return Leaf::Template(raw.to_string());
+    }
+
+    if raw.starts_with('/') || raw.starts_with("./") {
+        return compile_xpath(raw, raw, issues, capabilities);
+    }
+
+    if raw.starts_with('$') {
+        capabilities.insert(Capability::JsonPath);
+        return Leaf::Json {
+            path: normalize_json_path(raw),
+        };
+    }
+
+    if raw.contains("{$") && !raw.contains("{{") {
+        capabilities.insert(Capability::JsonPath);
+        return Leaf::Json {
+            path: raw.to_string(),
+        };
+    }
+
+    let css = parse_css_rule(raw);
+    capabilities.insert(Capability::Css);
+    capabilities.insert(Capability::JsonPath);
+    Leaf::Flexible {
+        css: css.map_err(|reason| {
+            if raw.contains('@') {
+                issues.push(RuleIssue {
+                    kind: RuleIssueKind::InvalidRule,
+                    message: format!("invalid CSS rule `{raw}`: {reason}"),
+                });
+            }
+            reason
+        }),
+        json: normalize_json_path(raw),
+    }
+}
+
+fn compile_xpath(
+    path: &str,
+    raw: &str,
+    issues: &mut Vec<RuleIssue>,
+    capabilities: &mut BTreeSet<Capability>,
+) -> Leaf {
+    capabilities.insert(Capability::XPath);
+    let (path, extractor) = dom::split_xpath_axis(path.trim());
+    if let Err(error) = sxd_xpath::Factory::new().build(&path) {
+        issues.push(RuleIssue {
+            kind: RuleIssueKind::InvalidRule,
+            message: format!("invalid XPath `{path}`: {error}"),
+        });
+        return Leaf::Error {
+            rule: raw.to_string(),
+            reason: error.to_string(),
+        };
+    }
+    Leaf::XPath { path, extractor }
+}
+
+fn parse_css_rule(raw: &str) -> std::result::Result<CssRule, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("empty CSS rule".to_string());
+    }
+    let normalized = normalize_compact_legacy_steps(raw);
+    let raw = normalized.as_str();
+    let parts = split_by_delimiter(raw, "@");
+    let parts: Vec<String> = parts
+        .into_iter()
+        .map(|part| part.trim().to_string())
+        .collect();
+
+    if parts.len() == 1 {
+        let part = &parts[0];
+        if is_bare_extractor(part) {
+            return Ok(CssRule {
+                steps: Vec::new(),
+                extractor: normalize_extractor(part),
+                explicit_extractor: true,
+            });
+        }
+        if part.is_empty() {
+            return Err("empty selector".to_string());
+        }
+        return Ok(CssRule {
+            steps: vec![CssSelector::parse(part)?],
+            extractor: "text".to_string(),
+            explicit_extractor: false,
+        });
+    }
+
+    let mut parts = parts;
+    let last = parts.pop().unwrap_or_default();
+    let mut steps = Vec::new();
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        steps.push(CssSelector::parse(&part)?);
+    }
+
+    let last_is_selector = last.is_empty()
+        || last.starts_with("tag.")
+        || last.starts_with("class.")
+        || last.starts_with("id.")
+        || (!last.starts_with("attr[")
+            && !last.starts_with('\\')
+            && !last.contains('|')
+            && last
+                .chars()
+                .any(|ch| matches!(ch, '.' | '#' | '[' | ']' | ':' | ' ' | '>' | '+' | '~')));
+    if last_is_selector {
+        if last.is_empty() {
+            return Err("empty extractor".to_string());
+        }
+        steps.push(CssSelector::parse(&last)?);
+        Ok(CssRule {
+            steps,
+            extractor: "text".to_string(),
+            explicit_extractor: false,
+        })
+    } else {
+        Ok(CssRule {
+            steps,
+            extractor: normalize_extractor(&last),
+            explicit_extractor: true,
+        })
+    }
+}
+
+fn is_bare_extractor(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "text"
+            | "owntext"
+            | "html"
+            | "outerhtml"
+            | "textnodes"
+            | "all"
+            | "node"
+            | "href"
+            | "src"
+            | "data-src"
+            | "data-original"
+            | "value"
+            | "title"
+            | "alt"
+            | "content"
+            | "datetime"
+            | "poster"
+    ) || value.starts_with("attr[")
+        || value.starts_with('@')
+}
+
+/// Convert compact legacy forms like `.block.p.4 a` into step rules
+/// `.block@p.4@a`, which our CSS/index compiler already understands.
+fn normalize_compact_legacy_steps(raw: &str) -> String {
+    static COMPACT: OnceLock<Regex> = OnceLock::new();
+    let regex = COMPACT.get_or_init(|| {
+        Regex::new(r"^(\.[A-Za-z0-9_-]+)\.([A-Za-z][A-Za-z0-9-]*)\.(-?\d+)((?:\s+[^\s@]+)*)(@.*)?$")
+            .expect("valid compact legacy regex")
+    });
+    let Some(captures) = regex.captures(raw) else {
+        return raw.to_string();
+    };
+    let class = captures.get(1).map(|m| m.as_str()).unwrap_or("");
+    let tag = captures.get(2).map(|m| m.as_str()).unwrap_or("");
+    let index = captures.get(3).map(|m| m.as_str()).unwrap_or("");
+    let rest = captures.get(4).map(|m| m.as_str()).unwrap_or("").trim();
+    let tail = captures.get(5).map(|m| m.as_str()).unwrap_or("");
+    let mut out = format!("{class}@{tag}.{index}");
+    for part in rest.split_whitespace().filter(|part| !part.is_empty()) {
+        out.push('@');
+        out.push_str(part);
+    }
+    out.push_str(tail);
+    out
+}
+
+fn normalize_extractor(extractor: &str) -> String {
+    let extractor = extractor.trim();
+    match extractor.to_ascii_lowercase().as_str() {
+        "text" => "text".to_string(),
+        "owntext" => "ownText".to_string(),
+        "html" => "html".to_string(),
+        "outerhtml" => "outerHtml".to_string(),
+        "textnodes" => "textNodes".to_string(),
+        "all" => "all".to_string(),
+        "node" => "node".to_string(),
+        _ => extractor.strip_prefix('@').unwrap_or(extractor).to_string(),
+    }
+}
+
+fn split_regex(
+    raw: &str,
+) -> (
+    &str,
+    Option<RegexReplace>,
+    Vec<RuleIssue>,
+    BTreeSet<Capability>,
+) {
+    let Some(idx) = find_top_level_pair(raw, "##") else {
+        return (raw, None, Vec::new(), BTreeSet::new());
+    };
+    let core = raw[..idx].trim();
+    let mut rest = &raw[idx + 2..];
+    let mut first_only = false;
+    if let Some(stripped) = rest.strip_suffix("###") {
+        rest = stripped;
+        first_only = true;
+    }
+    let mut segments = rest.splitn(3, "##");
+    let pattern = segments.next().unwrap_or_default();
+    let replacement = segments.next().unwrap_or("");
+    if segments.next().is_some() {
+        first_only = true;
+    }
+
+    let mut issues = Vec::new();
+    let mut capabilities = BTreeSet::new();
+    capabilities.insert(Capability::Regex);
+    let dynamic = pattern.contains("{{")
+        || contains_put_get(pattern)
+        || replacement.contains("{{")
+        || contains_put_get(replacement);
+    if dynamic {
+        capabilities.insert(Capability::Template);
+        if template_contains_js(pattern) || template_contains_js(replacement) {
+            capabilities.insert(Capability::Js);
+        }
+    }
+    let mut negative_lookahead = None;
+    let mut last_occurrence = None;
+    let normalized = normalize_regex_pattern(pattern);
+    let compiled = if pattern.is_empty() || dynamic {
+        None
+    } else {
+        match Regex::new(&normalized) {
+            Ok(regex) => Some(regex),
+            Err(error) => {
+                negative_lookahead = parse_negative_lookahead(&normalized);
+                last_occurrence = parse_last_occurrence(&normalized);
+                if negative_lookahead.is_none() && last_occurrence.is_none() {
+                    issues.push(RuleIssue {
+                        kind: RuleIssueKind::InvalidRule,
+                        message: format!("invalid regex `{pattern}`: {error}"),
+                    });
+                }
+                None
+            }
+        }
+    };
+    (
+        core,
+        Some(RegexReplace {
+            pattern: pattern.to_string(),
+            replacement: replacement.to_string(),
+            first_only,
+            compiled,
+            negative_lookahead,
+            last_occurrence,
+        }),
+        issues,
+        capabilities,
+    )
+}
+
+pub(crate) fn normalize_regex_pattern(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some(next) if !next.is_ascii() => {
+                    chars.next();
+                    out.push(next);
+                }
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                    chars.next();
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_negative_lookahead(pattern: &str) -> Option<Regex> {
+    let rest = pattern.strip_prefix("^(?!")?;
+    let end = rest.find(").*$")?;
+    Regex::new(&normalize_regex_pattern(&rest[..end])).ok()
+}
+
+/// Handles the common Java lookaround style `(X)(?!.*\1)` (last match of X).
+fn parse_last_occurrence(pattern: &str) -> Option<Regex> {
+    let rest = pattern.strip_prefix('(')?;
+    let marker = ")(?!.*\\1)";
+    let idx = rest.find(marker)?;
+    if idx + marker.len() != rest.len() {
+        return None;
+    }
+    Regex::new(&normalize_regex_pattern(&rest[..idx])).ok()
+}
+
+fn identity_string(item: &Item<'_>) -> Option<String> {
+    let text = match item {
+        Item::Element(element) => dom::outer_html(element),
+        Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
+        Item::Json(value) => value.to_string(),
+        Item::OwnedJson(value) => value.to_string(),
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+fn find_top_level_pair(input: &str, pair: &str) -> Option<usize> {
+    let mut square = 0i32;
+    let mut paren = 0i32;
+    let mut brace = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => square += 1,
+            ']' => square -= 1,
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            '{' => brace += 1,
+            '}' => brace -= 1,
+            _ if square == 0 && paren == 0 && brace == 0 && input[idx..].starts_with(pair) => {
+                return Some(idx);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level<'a>(input: &'a str, delimiters: &[&'a str]) -> (Vec<String>, Option<&'a str>) {
+    let Some((idx, delimiter)) = find_next_delimiter(input, delimiters, 0) else {
+        return (vec![input.trim().to_string()], None);
+    };
+    let parts = split_by_delimiter_from(input, delimiter, 0);
+    let _ = idx;
+    (parts, Some(delimiter))
+}
+
+fn split_by_delimiter(input: &str, delimiter: &str) -> Vec<String> {
+    split_by_delimiter_from(input, delimiter, 0)
+}
+
+fn split_by_delimiter_from(input: &str, delimiter: &str, from: usize) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut start = from;
+    let mut search = from;
+    while let Some((idx, _)) = find_next_delimiter(input, &[delimiter], search) {
+        parts.push(input[start..idx].trim().to_string());
+        start = idx + delimiter.len();
+        search = start;
+    }
+    parts.push(input[start..].trim().to_string());
+    parts
+}
+
+fn find_next_delimiter<'a>(
+    input: &'a str,
+    delimiters: &[&'a str],
+    from: usize,
+) -> Option<(usize, &'a str)> {
+    let mut square = 0i32;
+    let mut paren = 0i32;
+    let mut brace = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut in_template = 0i32;
+    let mut in_js = false;
+
+    for (idx, ch) in input.char_indices().filter(|(idx, _)| *idx >= from) {
+        if in_js {
+            if input
+                .get(idx..idx + 5)
+                .is_some_and(|head| head.eq_ignore_ascii_case("</js>"))
+            {
+                in_js = false;
+            }
+            continue;
+        }
+        if input
+            .get(idx..idx + 4)
+            .is_some_and(|head| head.eq_ignore_ascii_case("<js>"))
+        {
+            in_js = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        if in_template > 0 {
+            if input[idx..].starts_with("{{") {
+                in_template += 1;
+            } else if input[idx..].starts_with("}}") {
+                in_template -= 1;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                continue;
+            }
+            '[' => square += 1,
+            ']' => square -= 1,
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            '{' => brace += 1,
+            '}' => brace -= 1,
+            _ => {}
+        }
+        if input[idx..].starts_with("{{") {
+            in_template += 1;
+            continue;
+        }
+        if square == 0 && paren == 0 && brace == 0 {
+            for delimiter in delimiters {
+                if input[idx..].starts_with(delimiter) {
+                    return Some((idx, delimiter));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    input
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &input[prefix.len()..])
+}
+
+fn eval_template(
+    template: &str,
+    item: &Item<'_>,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = template;
+    loop {
+        let mustache = rest.find("{{");
+        let get_tok = find_ascii_ci(rest, "@get:").filter(|idx| {
+            rest.get(*idx + 5..)
+                .is_some_and(|tail| tail.starts_with('{'))
+        });
+        let next = match (mustache, get_tok) {
+            (None, None) => break,
+            (Some(a), None) => Some((a, 't')),
+            (None, Some(b)) => Some((b, 'g')),
+            (Some(a), Some(b)) => Some(if a <= b { (a, 't') } else { (b, 'g') }),
+        };
+        let Some((idx, kind)) = next else { break };
+        out.push_str(&rest[..idx]);
+        if kind == 'g' {
+            let after = &rest[idx + "@get:{".len()..];
+            let Some(end) = after.find('}') else {
+                out.push_str(&rest[idx..]);
+                rest = "";
+                break;
+            };
+            let key = after[..end].trim();
+            if let Some(value) = vars.get(key) {
+                out.push_str(value);
+            }
+            rest = &after[end + 1..];
+        } else {
+            let after = &rest[idx + 2..];
+            let Some(end) = after.find("}}") else {
+                out.push_str(&rest[idx..]);
+                rest = "";
+                break;
+            };
+            let expr = after[..end].trim();
+            let value = if let Some(value) = vars.get(expr) {
+                value.clone()
+            } else if is_rule_expression(expr) {
+                RulePlan::compile(expr)
+                    .eval_string(item, base_url, vars)?
+                    .unwrap_or_default()
+            } else {
+                let input = item_to_js_input(item);
+                js::eval_js(expr, &input, base_url, vars)?
+            };
+            out.push_str(&value);
+            rest = &after[end + 2..];
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn item_to_js_input(item: &Item<'_>) -> JsInput {
+    match item {
+        Item::Element(element) => {
+            let html = dom::outer_html(element);
+            if looks_like_html(&html) {
+                JsInput::Html(html)
+            } else {
+                JsInput::Text(html)
+            }
+        }
+        Item::Markup(markup) | Item::Text(markup) => {
+            let value = markup.to_string();
+            if looks_like_html(&value) {
+                JsInput::Html(value)
+            } else {
+                JsInput::Text(value)
+            }
+        }
+        Item::Json(value) => JsInput::Json((**value).clone()),
+        Item::OwnedJson(value) => JsInput::Json(value.clone()),
+    }
+}
+
+pub(crate) fn template_contains_js(raw: &str) -> bool {
+    let mut rest = raw;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let expr = after[..end].trim();
+        if !expr.is_empty() && !is_simple_identifier(expr) && !is_rule_expression(expr) {
+            return true;
+        }
+        rest = &after[end + 2..];
+    }
+    false
+}
+
+fn is_simple_identifier(expr: &str) -> bool {
+    let mut chars = expr.chars();
+    match chars.next() {
+        Some(ch) if ch.is_ascii_alphabetic() || ch == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn is_rule_expression(expr: &str) -> bool {
+    expr.starts_with('@')
+        || expr.starts_with("$.")
+        || expr.starts_with("$[")
+        || expr.starts_with("//")
+        || expr.starts_with("./")
+}
+
+fn contains_put_get(raw: &str) -> bool {
+    find_ascii_ci(raw, "@get:").is_some()
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay = haystack.as_bytes();
+    let ndl = needle.as_bytes();
+    if hay.len() < ndl.len() {
+        return None;
+    }
+    hay.windows(ndl.len()).position(|window| {
+        window
+            .iter()
+            .zip(ndl)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+fn extract_put_rules(input: &str) -> (String, Vec<(String, String)>) {
+    let mut out = String::with_capacity(input.len());
+    let mut puts = Vec::new();
+    let mut rest = input;
+    while let Some(idx) = find_ascii_ci(rest, "@put:") {
+        let after = &rest[idx + 5..];
+        if !after.starts_with('{') {
+            out.push_str(&rest[..idx + 5]);
+            rest = after;
+            continue;
+        }
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[..idx]);
+            rest = "";
+            break;
+        };
+        let json = &after[..=end];
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json)
+        {
+            for (key, value) in map {
+                let value = match value {
+                    serde_json::Value::String(text) => text,
+                    other => other.to_string(),
+                };
+                puts.push((key, value));
+            }
+        }
+        // Remove the directive from the rule text, like upstream splitPutRule.
+        out.push_str(&rest[..idx]);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    (out, puts)
+}
+
+pub fn render_url_rule(
+    template: &str,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<String> {
+    let expanded = expand_url_js(template, base_url, vars)?;
+    let rendered = eval_url_template_js(&expanded, base_url, vars)?;
+    Ok(render_url_template(&rendered, vars))
+}
+
+fn expand_url_js(template: &str, base_url: &str, vars: &HashMap<String, String>) -> Result<String> {
+    let mut result = template.to_string();
+    let mut rest = template;
+    loop {
+        let lt = find_ascii_ci(rest, "<js>");
+        let at = find_ascii_ci(rest, "@js:");
+        let next = match (lt, at) {
+            (None, None) => None,
+            (Some(a), None) => Some((a, false)),
+            (None, Some(b)) => Some((b, true)),
+            (Some(a), Some(b)) => Some(if a <= b { (a, false) } else { (b, true) }),
+        };
+        let Some((idx, is_at)) = next else { break };
+        let prefix = rest[..idx].trim();
+        if !prefix.is_empty() {
+            result = prefix.replace("@result", &result);
+        }
+        let (script, consumed) = if is_at {
+            (rest[idx + 4..].to_string(), rest.len())
+        } else {
+            let after = &rest[idx + 4..];
+            let Some(end) = find_ascii_ci(after, "</js>") else {
+                break;
+            };
+            (after[..end].to_string(), idx + 4 + end + 5)
+        };
+        result = js::eval_url_script(&script, base_url, vars, &result)?;
+        rest = &rest[consumed..];
+    }
+    let tail = rest.trim();
+    if !tail.is_empty() {
+        result = tail.replace("@result", &result);
+    }
+    Ok(result)
+}
+
+fn eval_url_template_js(
+    template: &str,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<String> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let expr = after[..end].trim();
+        let value = if let Some(value) = vars.get(expr) {
+            value.clone()
+        } else {
+            js::eval_url_script(expr, base_url, vars, "")?
+        };
+        out.push_str(&value);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+pub fn render_url_template(template: &str, vars: &HashMap<String, String>) -> String {
+    let mut rendered = template.to_string();
+    for (key, value) in vars {
+        rendered = rendered.replace(&format!("{{{{{key}}}}}"), value);
+        rendered = rendered.replace(&format!("{{{{ {key} }}}}"), value);
+    }
+    if let Some(page) = vars.get("page").and_then(|value| value.parse::<i32>().ok()) {
+        rendered = replace_page_placeholders(&rendered, page);
+    }
+    rendered
+}
+
+fn replace_page_placeholders(input: &str, page: i32) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('>') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let candidate = &after[..end];
+        let valid = !candidate.trim().is_empty()
+            && candidate
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || ch == ',' || ch.is_ascii_whitespace())
+            && candidate.chars().any(|ch| ch.is_ascii_digit());
+        if valid {
+            let pages: Vec<&str> = candidate.split(',').map(str::trim).collect();
+            let picked = if page >= 1 && (page as usize) <= pages.len() {
+                pages[page as usize - 1]
+            } else {
+                pages.last().copied().unwrap_or("")
+            };
+            out.push_str(picked);
+        } else {
+            out.push('<');
+            out.push_str(candidate);
+            out.push('>');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn non_empty(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}

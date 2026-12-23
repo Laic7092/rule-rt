@@ -1,0 +1,30 @@
+//! Native Legado-compatible book-source engine.
+//!
+//! Scope of this crate: compile Legado source rules into native plans and run
+//! them, using a native rule engine plus a small QuickJS sandbox for sources
+//! whose rules require JavaScript. It does not emulate a JVM, Rhino, or Android.
+
+mod compile;
+mod dom;
+mod engine;
+mod error;
+mod host;
+mod http;
+mod js;
+mod request;
+mod rule;
+mod spec;
+
+pub use compile::{Capability, CompileReport, CompiledSource, Issue, IssueKind, RunMode};
+pub use dom::{Item, ParsedBody};
+pub use engine::{Config, Engine};
+pub use error::{Error, Result};
+pub use host::{
+    BrowserCapability, BrowserRequest, BrowserResponse, HostBridge, HttpRequest, HttpResponse,
+    HttpTransport,
+};
+pub use http::FetchedBytes;
+pub use spec::{
+    Book, BookInfoRule, BookSource, Chapter, ContentOutcome, ContentRule, ExploreEntry,
+    MediaConfig, MediaKind, MediaResource, SearchBook, SearchRule, TocOutcome, TocRule,
+};

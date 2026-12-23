@@ -1,0 +1,471 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::blocking::Client;
+use reqwest::cookie::{CookieStore, Jar};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::redirect::Policy;
+
+use crate::error::{Error, Result};
+use crate::host::{HostBridge, HttpRequest, HttpTransport};
+use crate::spec::BookSource;
+
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
+
+#[derive(Clone)]
+enum Backend {
+    Reqwest {
+        client: Client,
+        no_redirect_client: Client,
+        jar: Option<Arc<Jar>>,
+    },
+    Host(Arc<dyn HttpTransport>),
+}
+
+#[derive(Clone)]
+pub(crate) struct HttpSession {
+    backend: Backend,
+    default_headers: HashMap<String, String>,
+    header_js: Option<String>,
+    source_url: String,
+    default_timeout: Duration,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RequestOptions<'a> {
+    pub retry: Option<u32>,
+    pub timeout_ms: Option<u64>,
+    pub forced_charset: Option<&'a str>,
+    pub follow_redirects: Option<bool>,
+    pub raw_hex: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Fetched {
+    pub final_url: String,
+    pub body: String,
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+}
+
+/// Raw binary response returned by [`crate::CompiledSource::fetch_bytes`].
+#[derive(Debug, Clone)]
+pub struct FetchedBytes {
+    pub final_url: String,
+    pub body: Vec<u8>,
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+}
+
+impl HttpSession {
+    pub fn new(
+        source: &BookSource,
+        timeout: Duration,
+        proxy: Option<&str>,
+        host: &HostBridge,
+    ) -> Result<Self> {
+        let header_js = source
+            .header
+            .as_deref()
+            .and_then(crate::rule::extract_js_script);
+        let mut default_headers = if header_js.is_some() {
+            HashMap::new()
+        } else {
+            parse_source_headers(source)
+        };
+        default_headers
+            .entry("User-Agent".to_string())
+            .or_insert_with(|| DEFAULT_USER_AGENT.to_string());
+        default_headers
+            .entry("Accept".to_string())
+            .or_insert_with(|| {
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string()
+            });
+        default_headers
+            .entry("Accept-Language".to_string())
+            .or_insert_with(|| "zh-CN,zh;q=0.9,en;q=0.7".to_string());
+
+        let backend = if let Some(transport) = host.transport() {
+            Backend::Host(transport)
+        } else {
+            let cookie_enabled = source.enabled_cookie_jar.unwrap_or(true);
+            let jar = cookie_enabled.then(|| Arc::new(Jar::default()));
+            let proxy = proxy.map(str::to_string);
+            let mut headers = HeaderMap::new();
+            for (name, value) in &default_headers {
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(value),
+                ) {
+                    headers.insert(name, value);
+                }
+            }
+            let build_client = |headers: HeaderMap, redirect: Policy| -> Result<Client> {
+                let mut builder = Client::builder()
+                    .timeout(timeout)
+                    .connect_timeout(Duration::from_secs(10))
+                    .redirect(redirect)
+                    .danger_accept_invalid_certs(true)
+                    .danger_accept_invalid_hostnames(true)
+                    .default_headers(headers);
+                if let Some(shared) = &jar {
+                    builder = builder.cookie_provider(shared.clone());
+                }
+                if let Some(proxy) = proxy.as_deref().filter(|value| !value.trim().is_empty()) {
+                    let proxy = reqwest::Proxy::all(proxy).map_err(|error| {
+                        Error::Http(format!("invalid proxy `{proxy}`: {error}"))
+                    })?;
+                    builder = builder.proxy(proxy);
+                }
+                builder
+                    .build()
+                    .map_err(|error| Error::Http(format!("build http client: {error}")))
+            };
+            let client = build_client(headers.clone(), Policy::limited(10))?;
+            let no_redirect_client = build_client(headers, Policy::none())?;
+            Backend::Reqwest {
+                client,
+                no_redirect_client,
+                jar,
+            }
+        };
+
+        Ok(Self {
+            backend,
+            default_headers,
+            header_js,
+            source_url: source.book_source_url.clone(),
+            default_timeout: timeout,
+        })
+    }
+
+    pub fn request_options(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &HashMap<String, String>,
+        body: Option<&str>,
+        options: RequestOptions<'_>,
+    ) -> Result<Fetched> {
+        let raw_hex = options.raw_hex;
+        let forced_charset = options.forced_charset;
+        let response = self.request_bytes(method, url, headers, body, options)?;
+        let body = if raw_hex {
+            hex::encode(&response.body)
+        } else {
+            let content_type = header_value(&response.headers, "content-type");
+            decode_body(&response.body, content_type, forced_charset)
+        };
+        Ok(Fetched {
+            final_url: response.final_url,
+            body,
+            status: response.status,
+            headers: response.headers,
+        })
+    }
+
+    pub(crate) fn request_bytes(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &HashMap<String, String>,
+        body: Option<&str>,
+        options: RequestOptions<'_>,
+    ) -> Result<FetchedBytes> {
+        let RequestOptions {
+            retry,
+            timeout_ms,
+            follow_redirects,
+            ..
+        } = options;
+        let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|error| Error::Http(format!("invalid method `{method}`: {error}")))?;
+        let retries = retry
+            .map(|value| value.min(10) as usize)
+            .unwrap_or_else(|| {
+                if method_parsed == reqwest::Method::GET || method_parsed == reqwest::Method::HEAD {
+                    2
+                } else {
+                    0
+                }
+            });
+        let mut merged_headers = HashMap::new();
+        if matches!(self.backend, Backend::Host(_)) {
+            merged_headers.extend(self.default_headers.clone());
+        }
+        if let Some(script) = &self.header_js {
+            merged_headers.extend(crate::js::eval_source_header(script, &self.source_url));
+        }
+        merged_headers.extend(headers.clone());
+        let timeout = timeout_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| Duration::from_millis(ms.min(120_000)))
+            .unwrap_or(self.default_timeout);
+
+        match &self.backend {
+            Backend::Reqwest {
+                client,
+                no_redirect_client,
+                ..
+            } => {
+                let client = if follow_redirects == Some(false) {
+                    no_redirect_client
+                } else {
+                    client
+                };
+                let mut last_error = None;
+                for attempt in 0..=retries {
+                    let mut request = client.request(method_parsed.clone(), url);
+                    if let Some(ms) = timeout_ms.filter(|ms| *ms > 0) {
+                        request = request.timeout(Duration::from_millis(ms.min(120_000)));
+                    }
+                    for (name, value) in &merged_headers {
+                        if let (Ok(name), Ok(value)) = (
+                            HeaderName::from_bytes(name.as_bytes()),
+                            HeaderValue::from_str(value),
+                        ) {
+                            request = request.header(name, value);
+                        }
+                    }
+                    if let Some(body) = body {
+                        request = request.body(body.to_string());
+                    }
+                    match request.send() {
+                        Ok(response) => {
+                            let status = response.status();
+                            let final_url = response.url().to_string();
+                            let response_headers = response
+                                .headers()
+                                .iter()
+                                .filter_map(|(name, value)| {
+                                    value
+                                        .to_str()
+                                        .ok()
+                                        .map(|value| (name.as_str().to_string(), value.to_string()))
+                                })
+                                .collect();
+                            let bytes = response.bytes().map_err(|error| {
+                                Error::Http(format!("read body from {url}: {error}"))
+                            })?;
+                            let retryable_status =
+                                !status.is_success() && !(300..400).contains(&status.as_u16());
+                            if retryable_status && attempt < retries {
+                                std::thread::sleep(Duration::from_millis(
+                                    100 * (attempt as u64 + 1),
+                                ));
+                                continue;
+                            }
+                            return Ok(FetchedBytes {
+                                final_url,
+                                body: bytes.to_vec(),
+                                status: status.as_u16(),
+                                headers: response_headers,
+                            });
+                        }
+                        Err(error) => {
+                            last_error = Some(error.to_string());
+                            if attempt < retries {
+                                std::thread::sleep(Duration::from_millis(
+                                    100 * (attempt as u64 + 1),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(Error::Http(format!(
+                    "{method} {url} failed: {}",
+                    last_error.unwrap_or_else(|| "unknown error".to_string())
+                )))
+            }
+            Backend::Host(transport) => {
+                let mut last_error = None;
+                for attempt in 0..=retries {
+                    let request = HttpRequest {
+                        method: method.to_ascii_uppercase(),
+                        url: url.to_string(),
+                        headers: merged_headers.clone(),
+                        body: body.map(|value| value.as_bytes().to_vec()),
+                        timeout: Some(timeout),
+                        follow_redirects: follow_redirects.unwrap_or(true),
+                    };
+                    match transport.send(request) {
+                        Ok(response) => {
+                            let status = response.status;
+                            let retryable_status =
+                                !(200..300).contains(&status) && !(300..400).contains(&status);
+                            if retryable_status && attempt < retries {
+                                std::thread::sleep(Duration::from_millis(
+                                    100 * (attempt as u64 + 1),
+                                ));
+                                continue;
+                            }
+                            let final_url = if response.final_url.as_str().trim().is_empty() {
+                                url.to_string()
+                            } else {
+                                response.final_url
+                            };
+                            return Ok(FetchedBytes {
+                                final_url,
+                                body: response.body,
+                                status: response.status,
+                                headers: response.headers,
+                            });
+                        }
+                        Err(error) => {
+                            last_error = Some(error.to_string());
+                            if attempt < retries {
+                                std::thread::sleep(Duration::from_millis(
+                                    100 * (attempt as u64 + 1),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(Error::Http(format!(
+                    "{method} {url} failed: {}",
+                    last_error.unwrap_or_else(|| "unknown error".to_string())
+                )))
+            }
+        }
+    }
+
+    pub fn request_headers_for(&self, url: &str) -> HashMap<String, String> {
+        let mut headers = self.default_headers.clone();
+        if let Some(script) = &self.header_js {
+            headers.extend(crate::js::eval_source_header(script, &self.source_url));
+        }
+        let cookie = self.cookie_get(url);
+        if !cookie.trim().is_empty() {
+            headers.insert("Cookie".to_string(), cookie);
+        }
+        headers
+    }
+
+    pub fn cookie_get(&self, url: &str) -> String {
+        match &self.backend {
+            Backend::Reqwest { jar, .. } => {
+                let Some(jar) = jar else {
+                    return String::new();
+                };
+                let Ok(url) = url::Url::parse(url) else {
+                    return String::new();
+                };
+                jar.cookies(&url)
+                    .and_then(|value| value.to_str().ok().map(str::to_string))
+                    .unwrap_or_default()
+            }
+            Backend::Host(transport) => transport.cookie_header(url),
+        }
+    }
+
+    pub fn cookie_set(&self, url: &str, cookie: &str) -> bool {
+        match &self.backend {
+            Backend::Reqwest { jar, .. } => {
+                let Some(jar) = jar else {
+                    return false;
+                };
+                let Ok(url) = url::Url::parse(url) else {
+                    return false;
+                };
+                jar.add_cookie_str(cookie, &url);
+                true
+            }
+            Backend::Host(transport) => transport.set_cookie(url, cookie),
+        }
+    }
+}
+
+fn header_value<'a>(headers: &'a HashMap<String, String>, needle: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(needle))
+        .map(|(_, value)| value.as_str())
+}
+
+fn parse_source_headers(source: &BookSource) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(raw) = source
+        .header
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    else {
+        return map;
+    };
+    let value: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(value) => value,
+        Err(_) => return map,
+    };
+    let serde_json::Value::Object(entries) = value else {
+        return map;
+    };
+    for (key, value) in entries {
+        let value = match value {
+            serde_json::Value::String(text) => text,
+            other => other.to_string(),
+        };
+        // Some imported sources contain malformed header entries (for example
+        // newlines inside a value). Skip them instead of failing compilation.
+        if HeaderName::from_bytes(key.as_bytes()).is_err() || HeaderValue::from_str(&value).is_err()
+        {
+            continue;
+        }
+        map.insert(key, value);
+    }
+    map
+}
+
+fn decode_body(bytes: &[u8], content_type: Option<&str>, forced_charset: Option<&str>) -> String {
+    if let Some(label) = forced_charset.filter(|label| !label.trim().is_empty()) {
+        if let Some(encoding) = encoding_rs::Encoding::for_label(label.trim().as_bytes()) {
+            let (text, _, _) = encoding.decode(bytes);
+            return text.into_owned();
+        }
+    }
+    if let Some((encoding, _bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (text, _, _) = encoding.decode(bytes);
+        return text.into_owned();
+    }
+    if let Some(label) = content_type.and_then(content_type_charset) {
+        if let Some(encoding) = encoding_rs::Encoding::for_label(label.trim().as_bytes()) {
+            let (text, _, _) = encoding.decode(bytes);
+            return text.into_owned();
+        }
+    }
+    if let Some(label) = sniff_meta_charset(bytes) {
+        if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            let (text, _, _) = encoding.decode(bytes);
+            return text.into_owned();
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    let (text, _, _) = encoding_rs::GB18030.decode(bytes);
+    text.into_owned()
+}
+
+fn content_type_charset(content_type: &str) -> Option<&str> {
+    content_type.split(';').find_map(|part| {
+        let part = part.trim();
+        let value = part
+            .strip_prefix("charset=")
+            .or_else(|| part.strip_prefix("CHARSET="))?;
+        Some(value.trim_matches(['"', '\'']))
+    })
+}
+
+fn sniff_meta_charset(bytes: &[u8]) -> Option<String> {
+    let head_len = bytes.len().min(4096);
+    let head = String::from_utf8_lossy(&bytes[..head_len]);
+    let lower = head.to_ascii_lowercase();
+    let idx = lower.find("charset=")?;
+    let rest = &head[idx + "charset=".len()..];
+    let rest = rest.trim_start_matches([' ', '"', '\'']);
+    let charset: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .collect();
+    (!charset.is_empty()).then_some(charset)
+}

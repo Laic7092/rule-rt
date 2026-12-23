@@ -1,0 +1,332 @@
+use std::collections::HashMap;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BookSource {
+    pub book_source_name: String,
+    pub book_source_group: Option<String>,
+    pub book_source_url: String,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    pub book_source_type: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub enabled_explore: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub enabled_cookie_jar: Option<bool>,
+    pub header: Option<String>,
+    pub js_lib: Option<String>,
+    pub concurrent_rate: Option<String>,
+    pub login_url: Option<String>,
+    pub login_ui: Option<String>,
+    pub login_check_js: Option<String>,
+    pub cover_decode_js: Option<String>,
+    pub explore_url: Option<String>,
+    pub explore_screen: Option<String>,
+    pub search_url: Option<String>,
+    #[serde(deserialize_with = "deserialize_rule_option")]
+    pub rule_search: Option<SearchRule>,
+    #[serde(deserialize_with = "deserialize_rule_option")]
+    pub rule_book_info: Option<BookInfoRule>,
+    #[serde(deserialize_with = "deserialize_rule_option")]
+    pub rule_toc: Option<TocRule>,
+    #[serde(deserialize_with = "deserialize_rule_option")]
+    pub rule_content: Option<ContentRule>,
+    #[serde(deserialize_with = "deserialize_rule_option")]
+    pub rule_explore: Option<SearchRule>,
+    #[serde(deserialize_with = "deserialize_rule_option")]
+    pub rule_review: Option<Value>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub load_with_base_url: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub single_url: Option<bool>,
+    pub book_url_pattern: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    pub custom_order: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    pub weight: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub last_update_time: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub respond_time: Option<i64>,
+    pub book_source_comment: Option<String>,
+    pub variable_comment: Option<String>,
+}
+
+impl BookSource {
+    pub fn source_type(&self) -> i32 {
+        self.book_source_type.unwrap_or(0)
+    }
+
+    pub fn base_url(&self) -> Result<url::Url, url::ParseError> {
+        url::Url::parse(self.book_source_url.trim())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SearchRule {
+    pub check_key_word: Option<String>,
+    pub book_list: Option<String>,
+    pub name: Option<String>,
+    pub author: Option<String>,
+    pub intro: Option<String>,
+    pub kind: Option<String>,
+    pub last_chapter: Option<String>,
+    pub update_time: Option<String>,
+    pub book_url: Option<String>,
+    pub cover_url: Option<String>,
+    pub word_count: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BookInfoRule {
+    pub init: Option<String>,
+    pub name: Option<String>,
+    pub author: Option<String>,
+    pub intro: Option<String>,
+    pub kind: Option<String>,
+    pub last_chapter: Option<String>,
+    pub update_time: Option<String>,
+    pub cover_url: Option<String>,
+    pub word_count: Option<String>,
+    pub toc_url: Option<String>,
+    pub can_re_name: Option<String>,
+    pub download_urls: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TocRule {
+    pub pre_update_js: Option<String>,
+    pub init: Option<String>,
+    pub chapter_list: Option<String>,
+    pub chapter_name: Option<String>,
+    pub chapter_url: Option<String>,
+    pub format_js: Option<String>,
+    pub is_volume: Option<String>,
+    pub is_vip: Option<String>,
+    pub is_pay: Option<String>,
+    pub update_time: Option<String>,
+    pub next_toc_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ContentRule {
+    pub content: Option<String>,
+    pub title: Option<String>,
+    pub next_content_url: Option<String>,
+    pub web_js: Option<String>,
+    pub source_regex: Option<String>,
+    pub replace_regex: Option<String>,
+    pub image_style: Option<String>,
+    pub image_decode: Option<String>,
+    pub pay_action: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SearchBook {
+    pub name: String,
+    pub author: String,
+    pub book_url: String,
+    pub cover_url: String,
+    pub intro: String,
+    pub kind: String,
+    pub last_chapter: String,
+    pub update_time: String,
+    pub word_count: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Book {
+    pub name: String,
+    pub author: String,
+    pub book_url: String,
+    pub toc_url: String,
+    pub intro: String,
+    pub kind: String,
+    pub last_chapter: String,
+    pub update_time: String,
+    pub cover_url: String,
+    pub word_count: String,
+    pub download_urls: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Chapter {
+    pub title: String,
+    pub url: String,
+    pub update_time: String,
+    pub is_volume: bool,
+    pub is_vip: bool,
+    pub is_pay: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TocOutcome {
+    pub chapters: Vec<Chapter>,
+    pub truncated: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ContentOutcome {
+    pub text: String,
+    pub title: Option<String>,
+    pub next_url: String,
+    pub truncated: bool,
+    pub warnings: Vec<String>,
+    /// Media resources extracted for audio/image/video sources.
+    pub media: Vec<MediaResource>,
+    /// Raw ruleContent.imageStyle hint for the host renderer.
+    pub image_style: Option<String>,
+    /// Host-owned image byte decode script (ruleContent.imageDecode).
+    pub image_decode_js: Option<String>,
+    /// Host-owned pay action (ruleContent.payAction).
+    pub pay_action: Option<String>,
+}
+
+/// A parsed explore category entry from exploreUrl.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExploreEntry {
+    pub title: String,
+    pub url: Option<String>,
+    #[serde(rename = "type")]
+    pub entry_type: Option<String>,
+    pub action: Option<String>,
+    pub default: Option<String>,
+    pub style: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Image,
+    Audio,
+    Video,
+    File,
+    #[default]
+    Other,
+}
+
+impl MediaKind {
+    pub fn from_source_type(source_type: i32) -> Self {
+        match source_type {
+            1 => Self::Audio,
+            2 => Self::Image,
+            3 => Self::File,
+            4 => Self::Video,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Transport-neutral media descriptor for hosts to fetch/render/play.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MediaResource {
+    pub url: String,
+    pub kind: MediaKind,
+    pub title: Option<String>,
+    pub mime_type: Option<String>,
+    /// Request headers needed by the host to fetch the resource.
+    pub headers: HashMap<String, String>,
+    pub referer: Option<String>,
+}
+
+/// Source-level media configuration exposed to the host.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MediaConfig {
+    pub source_type: i32,
+    pub image_style: Option<String>,
+    pub image_decode_js: Option<String>,
+    pub pay_action: Option<String>,
+    pub cover_decode_js: Option<String>,
+}
+
+fn de_opt_bool<'de, D>(deserializer: D) -> std::result::Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(flag)) => Some(flag),
+        Some(Value::Number(number)) => Some(number.as_i64().unwrap_or(0) != 0),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn de_opt_i64<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(flag)) => Some(if flag { 1 } else { 0 }),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|value| value as i64)),
+        Some(Value::String(text)) => text.trim().parse::<i64>().ok().or_else(|| {
+            text.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .map(|value| value as i64)
+        }),
+        _ => None,
+    })
+}
+
+fn de_opt_i32<'de, D>(deserializer: D) -> std::result::Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(de_opt_i64(deserializer)?.and_then(|value| i32::try_from(value).ok()))
+}
+
+fn deserialize_rule_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::String(raw) => {
+            let raw = raw.trim();
+            if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+                Ok(None)
+            } else {
+                serde_json::from_str(raw)
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+        other => serde_json::from_value(other)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}

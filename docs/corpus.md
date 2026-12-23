@@ -1,0 +1,105 @@
+# Shuyuan corpus notes
+
+Source: <https://shuyuan.yiove.com/> (API base `https://shuyuan-api.yiove.com`).
+
+Docs in this repository intentionally do not record volatile corpus counts,
+sample sizes, page numbers, or benchmark snapshots. The corpus directory and
+index are the source of truth; rerun the commands below to inspect the current
+sample.
+
+## Fetching a sample
+
+`scripts/fetch-shuyuan.mjs` replaces the previous sample with a random sample
+from the catalog:
+
+```sh
+node scripts/fetch-shuyuan.mjs <target> <pageSize>
+# example: node scripts/fetch-shuyuan.mjs 30 50
+```
+
+It removes previous source JSON files in `corpus/shuyuan/`, probes the catalog
+total, picks random list pages, shuffles candidates, and fetches detail records
+until the target is reached or the detail endpoint stops responding. Raw source
+JSON is stored in `corpus/shuyuan/`; sample metadata (selected pages, candidate
+count, target, saved count, fetch time) is stored in
+`corpus/shuyuan/index.json`.
+
+## Compile scan
+
+```sh
+cargo run --example corpus_scan -- corpus/shuyuan
+cargo test --test corpus
+```
+
+`corpus_scan` prints the current report as JSON: total, compiled, run modes,
+capability usage, issue fields, parse/compile errors, and unsupported examples.
+`tests/corpus.rs` asserts that the saved corpus compiles without errors and
+without unexpected unsupported sources.
+
+## Live smoke checks
+
+`examples/corpus_smoke.rs` runs `search -> info -> toc -> content` against live
+sites with a per-request timeout. Pick source files from the current
+`corpus/shuyuan/` directory:
+
+```sh
+cargo run --example corpus_smoke -- <search-key> \
+  corpus/shuyuan/<source-a>.json \
+  corpus/shuyuan/<source-b>.json
+```
+
+Live site behavior varies with network and anti-bot protection. Failures are
+reported as typed errors or captured source issues; they are not silently
+treated as successful parsing.
+
+## Compatibility semantics validated by corpus work
+
+These are durable engine behaviors, not sample-specific results:
+
+- tolerant metadata deserialization (numeric strings, `1`/`0` booleans,
+  unknown fields)
+- tolerant header parsing: invalid names/values are skipped, malformed
+  embedded newlines do not fail compilation
+- invalid or relative `bookSourceUrl` compiles with an ignored-field
+  diagnostic and placeholder base URL; runtime requests still fail honestly
+- CSS selection: `:contains`, inline `:eq/:lt/:gt/:first/:last`, attributes
+  containing `:`, legacy `tag.`/`class.`/`id.`, compact legacy steps such as
+  `.block.p.4 a`, legacy `!N` exclusion and `!0:1:2` index lists, trailing
+  `!`/`.`, root self selection, and list rules with leading `+`/`-`
+- XPath: trailing `/` and `@attr()` attribute forms; slash-prefixed templates
+  such as `/cdn/{{$.id}}.html` are templates, not XPath
+- JSONPath: embedded `{$.rule}` templates and JSON-array JS lists
+- templates and variables: `{{...}}`, `@put:` / `@get:`, `@@` default CSS
+  prefix, dynamic `header` JS, and JS URL/query templates
+- regex: `@regex:` / `:pattern`, `##` / `###` replacements, dynamic
+  `##{{...}}` patterns/replacements, empty-core regex rules, Java-style
+  escaped fullwidth punctuation, negative-lookahead and last-occurrence
+  compatibility rewrites
+- chains: `&&`, single `&`, `||`, `%%` with newline/zip semantics
+- URL options: `method` / `body` / `charset` / `headers` / `retry` /
+  `timeout` / `bodyJs` / `type` / `js` / `followRedirects`; charset-aware
+  encoding and `<1,2,3>` page templates; HTTP 4xx/5xx returned with body
+- QuickJS sandbox for `@js:` / `<js>` / `jsLib` / `init` / `preUpdateJs` /
+  `webJs`: `java.*`, `Packages.*` shims, DOM/Jsoup methods, http helpers,
+  cookies, source/book/chapter variables, cache, crypto/encoding helpers
+- multi-match CSS/XPath/JSONPath string rules join with newline like upstream;
+  final string results unescape HTML4 entities
+
+### Host bridge and media pipeline
+
+- replaceable `HttpTransport` (default is still `reqwest`) with `HostBridge` / `Config::with_transport`
+- injectable `BrowserCapability` for `webView`, `java.webView`, `startBrowser*`, and verification codes
+- `explore_entries()` / `explore()` category parsing and execution
+- raw byte fetch through `fetch_bytes()`
+- `ContentOutcome.media` descriptors for audio/image/video and `download_resources()` for file sources
+- `media_config()` exposes image style/decode/pay/cover-decode hints to the host
+
+## Known remaining gaps
+
+- media playback/rendering and downloads (engine emits media descriptors; host owns players/renderers/downloaders)
+- browser/WebView login and verification flows without a configured `BrowserCapability`
+- host-side execution of `coverDecodeJs`, `imageDecode`, and `payAction` (exposed as descriptors/hints)
+- arbitrary `Packages.*` Java reflection and full `okhttp3` builders
+- live sites protected by browser challenges or dynamically injected content
+- `loginCheckJs` / `loginUrl` are host-owned and reported as ignored; they are
+  not executed by the engine

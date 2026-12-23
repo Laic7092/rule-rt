@@ -1,0 +1,1223 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rquickjs::{Context, Ctx, Function, Object, Runtime, Value as JsValue};
+use serde_json::json;
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+
+use crate::dom::{self, Item, ParsedBody};
+use crate::error::{Error, Result};
+use crate::host::{BrowserRequest, HostBridge};
+use crate::http::HttpSession;
+use crate::rule::RulePlan;
+use crate::spec::{Book, BookSource, Chapter};
+
+#[derive(Clone)]
+pub struct RuntimeState {
+    pub http: HttpSession,
+    pub host: HostBridge,
+    pub source: BookSource,
+    pub variables: Arc<Mutex<HashMap<String, String>>>,
+    pub cache: Arc<Mutex<HashMap<String, String>>>,
+    pub key: Option<String>,
+    pub page: i32,
+    pub book: Option<Book>,
+    pub chapter: Option<Chapter>,
+}
+
+pub struct RuntimeGuard {
+    previous: Option<RuntimeState>,
+}
+
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        ACTIVE_RUNTIME.with(|cell| *cell.borrow_mut() = self.previous.take());
+    }
+}
+
+impl RuntimeState {
+    pub fn enter(self) -> RuntimeGuard {
+        let previous = ACTIVE_RUNTIME.with(|cell| cell.borrow_mut().replace(self));
+        RuntimeGuard { previous }
+    }
+}
+
+thread_local! {
+    static ACTIVE_RUNTIME: RefCell<Option<RuntimeState>> = const { RefCell::new(None) };
+    static ACTIVE_CONTENT: RefCell<Option<ContentScope>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone)]
+struct ContentScope {
+    html: String,
+    base_url: String,
+    vars: HashMap<String, String>,
+}
+
+struct ContentGuard {
+    previous: Option<ContentScope>,
+}
+
+impl Drop for ContentGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONTENT.with(|cell| *cell.borrow_mut() = self.previous.take());
+    }
+}
+
+fn content_scope(html: &str, base_url: &str, vars: &HashMap<String, String>) -> ContentGuard {
+    let current = ContentScope {
+        html: html.to_string(),
+        base_url: base_url.to_string(),
+        vars: vars.clone(),
+    };
+    let previous = ACTIVE_CONTENT.with(|cell| cell.borrow_mut().replace(current));
+    ContentGuard { previous }
+}
+
+fn active_runtime() -> Option<RuntimeState> {
+    ACTIVE_RUNTIME.with(|cell| cell.borrow().clone())
+}
+
+fn active_content() -> Option<ContentScope> {
+    ACTIVE_CONTENT.with(|cell| cell.borrow().clone())
+}
+
+#[derive(Debug, Clone)]
+pub enum JsInput {
+    Text(String),
+    Html(String),
+    Json(serde_json::Value),
+}
+
+const JS_TIMEOUT: Duration = Duration::from_secs(8);
+
+thread_local! {
+    static HEADER_EVAL_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn eval_source_header(script: &str, source_url: &str) -> HashMap<String, String> {
+    if HEADER_EVAL_ACTIVE.with(|active| active.replace(true)) {
+        return HashMap::new();
+    }
+    let result = eval_js(
+        script,
+        &JsInput::Text(String::new()),
+        source_url,
+        &HashMap::new(),
+    );
+    HEADER_EVAL_ACTIVE.with(|active| active.set(false));
+    let Ok(text) = result else {
+        return HashMap::new();
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text)
+    else {
+        return HashMap::new();
+    };
+    map.into_iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, value)| {
+            let value = match value {
+                serde_json::Value::String(text) => text,
+                other => other.to_string(),
+            };
+            (key, value)
+        })
+        .collect()
+}
+
+pub fn eval_js(
+    script: &str,
+    input: &JsInput,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<String> {
+    let runtime_state = active_runtime();
+    let context_html = match input {
+        JsInput::Text(text) => text.clone(),
+        JsInput::Html(html) => html.clone(),
+        JsInput::Json(value) => value.to_string(),
+    };
+    let _content = content_scope(&context_html, base_url, vars);
+
+    let runtime = Runtime::new().map_err(|error| Error::Js(error.to_string()))?;
+    runtime.set_max_stack_size(1024 * 1024);
+    runtime.set_memory_limit(64 * 1024 * 1024);
+    let deadline = Instant::now() + JS_TIMEOUT;
+    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
+
+    context.with(|ctx| {
+        install_host(&ctx, runtime_state.as_ref())?;
+        eval_raw(&ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
+        let source = runtime_state.as_ref();
+        if let Some(source) = source {
+            if let Some(lib) = source
+                .source
+                .js_lib
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if let Err(error) = eval_raw(&ctx, lib) {
+                    return Err(Error::Js(format!("jsLib failed: {error}")));
+                }
+            }
+        }
+        set_input(&ctx, input, base_url, vars, runtime_state.as_ref())?;
+        run_script(&ctx, script)
+    })
+}
+
+pub fn eval_url_script(
+    script: &str,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+    result_input: &str,
+) -> Result<String> {
+    let runtime_state = active_runtime();
+    let _content = content_scope("", base_url, vars);
+    let runtime = Runtime::new().map_err(|error| Error::Js(error.to_string()))?;
+    runtime.set_max_stack_size(1024 * 1024);
+    runtime.set_memory_limit(64 * 1024 * 1024);
+    let deadline = Instant::now() + JS_TIMEOUT;
+    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
+    context.with(|ctx| {
+        install_host(&ctx, runtime_state.as_ref())?;
+        eval_raw(&ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
+        if let Some(source) = runtime_state.as_ref() {
+            if let Some(lib) = source
+                .source
+                .js_lib
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                eval_raw(&ctx, lib).map_err(|error| Error::Js(format!("jsLib failed: {error}")))?;
+            }
+        }
+        set_input(
+            &ctx,
+            &JsInput::Text(result_input.to_string()),
+            base_url,
+            vars,
+            runtime_state.as_ref(),
+        )?;
+        run_script(&ctx, script)
+    })
+}
+
+fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
+    let globals = ctx.globals();
+    let native = Object::new(ctx.clone()).map_err(js_err)?;
+
+    let http = state.map(|state| state.http.clone());
+    let runtime_state = state.cloned();
+    native
+        .set(
+            "http",
+            Function::new(
+                ctx.clone(),
+                move |method: String, url: String, body: String, headers_json: String| -> String {
+                    let Some(http) = http.as_ref() else {
+                        return json!({"ok": false, "error": "no active http session"}).to_string();
+                    };
+                    let spec = crate::request::UrlSpec::parse(url.trim());
+                    let mut headers: HashMap<String, String> =
+                        serde_json::from_str(&headers_json).unwrap_or_default();
+                    let mut final_headers = spec.headers.clone();
+                    final_headers.extend(headers.drain());
+                    let final_method = spec
+                        .method
+                        .clone()
+                        .unwrap_or_else(|| method.trim().to_ascii_uppercase());
+                    let mut resolved_url = spec.url.trim().to_string();
+                    if let Some(state) = runtime_state.as_ref() {
+                        if url::Url::parse(&resolved_url).is_err() {
+                            if let Ok(base) = url::Url::parse(&state.source.book_source_url) {
+                                if let Ok(joined) = base.join(&resolved_url) {
+                                    resolved_url = joined.to_string();
+                                }
+                            }
+                        }
+                        if let Some(script) = spec.js.as_deref() {
+                            let vars = state
+                                .variables
+                                .lock()
+                                .map(|v| v.clone())
+                                .unwrap_or_default();
+                            if let Ok(output) = eval_js(
+                                script,
+                                &JsInput::Text(resolved_url.clone()),
+                                &resolved_url,
+                                &vars,
+                            ) {
+                                let output = output.trim();
+                                if !output.is_empty() {
+                                    resolved_url = output.to_string();
+                                    if url::Url::parse(&resolved_url).is_err() {
+                                        if let Ok(base) =
+                                            url::Url::parse(&state.source.book_source_url)
+                                        {
+                                            if let Ok(joined) = base.join(&resolved_url) {
+                                                resolved_url = joined.to_string();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let resolved_url =
+                        crate::request::encode_url_query(&resolved_url, spec.charset.as_deref());
+                    let raw_body = spec.body.clone().or_else(|| {
+                        (!body.is_empty() || final_method == "POST").then_some(body.clone())
+                    });
+                    let final_body = crate::request::encode_form_body_for_charset(
+                        &final_method,
+                        raw_body.as_deref(),
+                        &mut final_headers,
+                        spec.charset.as_deref(),
+                    );
+                    match http.request_options(
+                        &final_method,
+                        &resolved_url,
+                        &final_headers,
+                        final_body.as_deref(),
+                        crate::http::RequestOptions {
+                            retry: spec.retry,
+                            timeout_ms: spec.timeout_ms,
+                            forced_charset: spec.charset.as_deref(),
+                            follow_redirects: spec.follow_redirects,
+                            raw_hex: spec.response_type.is_some(),
+                        },
+                    ) {
+                        Ok(mut fetched) => {
+                            if let Some(body_js) = spec
+                                .body_js
+                                .as_deref()
+                                .filter(|_| spec.response_type.is_none())
+                            {
+                                let vars = runtime_state
+                                    .as_ref()
+                                    .and_then(|state| {
+                                        state.variables.lock().ok().map(|v| v.clone())
+                                    })
+                                    .unwrap_or_default();
+                                match eval_js(
+                                    body_js,
+                                    &JsInput::Text(fetched.body.clone()),
+                                    &fetched.final_url,
+                                    &vars,
+                                ) {
+                                    Ok(output) => fetched.body = output,
+                                    Err(error) => {
+                                        return json!({
+                                            "ok": false,
+                                            "error": error.to_string(),
+                                            "body": ""
+                                        })
+                                        .to_string();
+                                    }
+                                }
+                            }
+                            json!({
+                                "ok": true,
+                                "body": fetched.body,
+                                "url": fetched.final_url,
+                                "code": fetched.status,
+                                "headers": fetched.headers,
+                            })
+                            .to_string()
+                        }
+                        Err(error) => {
+                            json!({"ok": false, "error": error.to_string(), "body": ""}).to_string()
+                        }
+                    }
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+
+    let browser_state = state.cloned();
+    native
+        .set(
+            "browserRender",
+            Function::new(
+                ctx.clone(),
+                move |url: String, html: String, script: String| -> String {
+                    let Some(state) = browser_state.as_ref() else {
+                        return json!({"ok": false, "error": "browser capability is not configured"})
+                            .to_string();
+                    };
+                    let Some(browser) = state.host.browser() else {
+                        return json!({"ok": false, "error": "browser capability is not configured"})
+                            .to_string();
+                    };
+                    let request = BrowserRequest {
+                        headers: state.http.request_headers_for(&url),
+                        url: url.clone(),
+                        html: (!html.is_empty()).then_some(html),
+                        script: (!script.trim().is_empty()).then_some(script),
+                        ..Default::default()
+                    };
+                    match browser.render(request) {
+                        Ok(response) => {
+                            let final_url = if response.final_url.trim().is_empty() {
+                                url
+                            } else {
+                                response.final_url
+                            };
+                            for cookie in &response.cookies {
+                                state.http.cookie_set(&final_url, cookie);
+                            }
+                            json!({
+                                "ok": true,
+                                "body": response.html,
+                                "url": final_url,
+                                "code": if response.status == 0 { 200 } else { response.status },
+                                "headers": response.headers,
+                            })
+                            .to_string()
+                        }
+                        Err(error) => {
+                            json!({"ok": false, "error": error.to_string(), "body": ""}).to_string()
+                        }
+                    }
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let browser_state = state.cloned();
+    native
+        .set(
+            "browserOpen",
+            Function::new(
+                ctx.clone(),
+                move |url: String, title: String, html: String| -> String {
+                    let Some(state) = browser_state.as_ref() else {
+                        return json!({"ok": false, "error": "browser capability is not configured"})
+                            .to_string();
+                    };
+                    let Some(browser) = state.host.browser() else {
+                        return json!({"ok": false, "error": "browser capability is not configured"})
+                            .to_string();
+                    };
+                    let request = BrowserRequest {
+                        headers: state.http.request_headers_for(&url),
+                        url: url.clone(),
+                        html: (!html.is_empty()).then_some(html),
+                        title: (!title.is_empty()).then_some(title),
+                        wait_for_user: true,
+                        ..Default::default()
+                    };
+                    match browser.open(request) {
+                        Ok(response) => {
+                            let final_url = if response.final_url.trim().is_empty() {
+                                url
+                            } else {
+                                response.final_url
+                            };
+                            for cookie in &response.cookies {
+                                state.http.cookie_set(&final_url, cookie);
+                            }
+                            json!({
+                                "ok": true,
+                                "body": response.html,
+                                "url": final_url,
+                                "code": if response.status == 0 { 200 } else { response.status },
+                                "headers": response.headers,
+                            })
+                            .to_string()
+                        }
+                        Err(error) => {
+                            json!({"ok": false, "error": error.to_string(), "body": ""}).to_string()
+                        }
+                    }
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let browser_state = state.cloned();
+    native
+        .set(
+            "browserVerificationCode",
+            Function::new(ctx.clone(), move |image_url: String| -> String {
+                let Some(state) = browser_state.as_ref() else {
+                    return json!({"ok": false, "error": "browser capability is not configured"})
+                        .to_string();
+                };
+                let Some(browser) = state.host.browser() else {
+                    return json!({"ok": false, "error": "browser capability is not configured"})
+                        .to_string();
+                };
+                match browser.verification_code(&image_url) {
+                    Ok(code) => json!({"ok": true, "code": code}).to_string(),
+                    Err(error) => json!({"ok": false, "error": error.to_string()}).to_string(),
+                }
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+
+    native
+        .set(
+            "select",
+            Function::new(ctx.clone(), |html: String, selector: String| -> String {
+                let values = dom::select_outer_htmls(&html, &selector);
+                serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "text",
+            Function::new(ctx.clone(), |html: String| -> String {
+                dom::html_node_text(&html)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "ownText",
+            Function::new(ctx.clone(), |html: String| -> String {
+                dom::html_node_own_text(&html)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "innerHtml",
+            Function::new(ctx.clone(), |html: String| -> String {
+                dom::html_node_inner(&html)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "attr",
+            Function::new(ctx.clone(), |html: String, name: String| -> String {
+                dom::html_node_attr(&html, &name)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "tagName",
+            Function::new(ctx.clone(), |html: String| -> String {
+                dom::html_node_tag(&html)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "title",
+            Function::new(ctx.clone(), |html: String| -> String {
+                dom::html_node_title(&html)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+
+    native
+        .set(
+            "getString",
+            Function::new(ctx.clone(), |rule: String| -> String {
+                get_string_from_content(&rule).unwrap_or_default()
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "getStringList",
+            Function::new(ctx.clone(), |rule: String| -> String {
+                get_string_list_from_content(&rule)
+                    .map(|values| serde_json::to_string(&values).unwrap_or_else(|_| "[]".into()))
+                    .unwrap_or_else(|_| "[]".to_string())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "getElements",
+            Function::new(ctx.clone(), |rule: String| -> String {
+                get_elements_from_content(&rule)
+                    .map(|values| serde_json::to_string(&values).unwrap_or_else(|_| "[]".into()))
+                    .unwrap_or_else(|_| "[]".to_string())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+
+    let state_clone = state.cloned();
+    native
+        .set(
+            "sourceVarGet",
+            Function::new(ctx.clone(), move || -> String {
+                state_clone
+                    .as_ref()
+                    .and_then(|state| {
+                        state
+                            .variables
+                            .lock()
+                            .ok()?
+                            .get("__source_variable")
+                            .cloned()
+                    })
+                    .unwrap_or_default()
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "sourceVarSet",
+            Function::new(ctx.clone(), move |value: String| -> bool {
+                let Some(state) = state_clone.as_ref() else {
+                    return false;
+                };
+                let Ok(mut vars) = state.variables.lock() else {
+                    return false;
+                };
+                vars.insert("__source_variable".to_string(), value);
+                true
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "cacheGet",
+            Function::new(ctx.clone(), move |key: String| -> Option<String> {
+                state_clone
+                    .as_ref()
+                    .and_then(|state| state.cache.lock().ok()?.get(&key).cloned())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "cacheSet",
+            Function::new(ctx.clone(), move |key: String, value: String| -> bool {
+                let Some(state) = state_clone.as_ref() else {
+                    return false;
+                };
+                let Ok(mut cache) = state.cache.lock() else {
+                    return false;
+                };
+                cache.insert(key, value);
+                true
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "sourceGet",
+            Function::new(ctx.clone(), move |key: String| -> String {
+                state_clone
+                    .as_ref()
+                    .and_then(|state| {
+                        state
+                            .variables
+                            .lock()
+                            .ok()?
+                            .get(&format!("__source_kv:{key}"))
+                            .cloned()
+                    })
+                    .unwrap_or_default()
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "sourcePut",
+            Function::new(ctx.clone(), move |key: String, value: String| -> String {
+                if let Some(state) = state_clone.as_ref() {
+                    if let Ok(mut vars) = state.variables.lock() {
+                        vars.insert(format!("__source_kv:{key}"), value.clone());
+                    }
+                }
+                value
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "bookVarGet",
+            Function::new(ctx.clone(), move |key: String| -> String {
+                state_clone
+                    .as_ref()
+                    .and_then(|state| {
+                        let book = state.book.as_ref()?;
+                        state
+                            .variables
+                            .lock()
+                            .ok()?
+                            .get(&format!("__bookvar:{}:{key}", book.book_url))
+                            .cloned()
+                    })
+                    .unwrap_or_default()
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "bookVarSet",
+            Function::new(ctx.clone(), move |key: String, value: String| -> bool {
+                let Some(state) = state_clone.as_ref() else {
+                    return false;
+                };
+                let Some(book) = state.book.as_ref() else {
+                    return false;
+                };
+                if let Ok(mut vars) = state.variables.lock() {
+                    vars.insert(format!("__bookvar:{}:{key}", book.book_url), value);
+                    true
+                } else {
+                    false
+                }
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "chapterVarGet",
+            Function::new(ctx.clone(), move |key: String| -> String {
+                state_clone
+                    .as_ref()
+                    .and_then(|state| {
+                        let chapter = state.chapter.as_ref()?;
+                        state
+                            .variables
+                            .lock()
+                            .ok()?
+                            .get(&format!("__chaptervar:{}:{key}", chapter.url))
+                            .cloned()
+                    })
+                    .unwrap_or_default()
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "chapterVarSet",
+            Function::new(ctx.clone(), move |key: String, value: String| -> bool {
+                let Some(state) = state_clone.as_ref() else {
+                    return false;
+                };
+                let Some(chapter) = state.chapter.as_ref() else {
+                    return false;
+                };
+                if let Ok(mut vars) = state.variables.lock() {
+                    vars.insert(format!("__chaptervar:{}:{key}", chapter.url), value);
+                    true
+                } else {
+                    false
+                }
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "cacheDelete",
+            Function::new(ctx.clone(), move |key: String| -> bool {
+                state_clone
+                    .as_ref()
+                    .and_then(|state| {
+                        state
+                            .cache
+                            .lock()
+                            .ok()
+                            .map(|mut cache| cache.remove(&key).is_some())
+                    })
+                    .unwrap_or(false)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "cookieGet",
+            Function::new(ctx.clone(), move |url: String| -> String {
+                state_clone
+                    .as_ref()
+                    .map(|state| state.http.cookie_get(&url))
+                    .unwrap_or_default()
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    let state_clone = state.cloned();
+    native
+        .set(
+            "cookieSet",
+            Function::new(ctx.clone(), move |url: String, cookie: String| -> bool {
+                state_clone
+                    .as_ref()
+                    .map(|state| state.http.cookie_set(&url, &cookie))
+                    .unwrap_or(false)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+
+    native
+        .set(
+            "log",
+            Function::new(ctx.clone(), |_message: String| {}).map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "sleep",
+            Function::new(ctx.clone(), |ms: f64| {
+                if ms.is_finite() && ms > 0.0 {
+                    std::thread::sleep(Duration::from_millis(ms.min(10_000.0) as u64));
+                }
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "md5",
+            Function::new(ctx.clone(), |text: String| -> String {
+                let digest = md5::Md5::digest(text.as_bytes());
+                hex::encode(digest)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "md5_16",
+            Function::new(ctx.clone(), |text: String| -> String {
+                let digest = hex::encode(md5::Md5::digest(text.as_bytes()));
+                digest.get(8..24).unwrap_or_default().to_string()
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "sha1",
+            Function::new(ctx.clone(), |text: String| -> String {
+                hex::encode(Sha1::digest(text.as_bytes()))
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "sha256",
+            Function::new(ctx.clone(), |text: String| -> String {
+                hex::encode(Sha256::digest(text.as_bytes()))
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "base64Encode",
+            Function::new(ctx.clone(), |text: String| -> String {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "base64EncodeBytes",
+            Function::new(ctx.clone(), |bytes_json: String| -> String {
+                use base64::Engine as _;
+                let bytes: Vec<u8> = serde_json::from_str(&bytes_json).unwrap_or_default();
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "base64Decode",
+            Function::new(ctx.clone(), |text: String| -> String {
+                let bytes = decode_base64_bytes(&text);
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "base64DecodeBytes",
+            Function::new(ctx.clone(), |text: String| -> String {
+                serde_json::to_string(&decode_base64_bytes(&text))
+                    .unwrap_or_else(|_| "[]".to_string())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "strToBytes",
+            Function::new(ctx.clone(), |text: String, charset: String| -> String {
+                let bytes = encode_text_charset(&text, &charset);
+                serde_json::to_string(&bytes).unwrap_or_else(|_| "[]".to_string())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "bytesToStr",
+            Function::new(
+                ctx.clone(),
+                |bytes_json: String, charset: String| -> String {
+                    let bytes: Vec<u8> = serde_json::from_str(&bytes_json).unwrap_or_default();
+                    decode_text_charset(&bytes, &charset)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "digestHex",
+            Function::new(ctx.clone(), |alg: String, text: String| -> String {
+                let alg = alg.to_ascii_lowercase();
+                if alg.contains("md5") {
+                    hex::encode(md5::Md5::digest(text.as_bytes()))
+                } else if alg.contains("sha-256") || alg.contains("sha256") {
+                    hex::encode(Sha256::digest(text.as_bytes()))
+                } else if alg.contains("sha-1") || alg.contains("sha1") {
+                    hex::encode(Sha1::digest(text.as_bytes()))
+                } else {
+                    hex::encode(md5::Md5::digest(text.as_bytes()))
+                }
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "urlEncode",
+            Function::new(ctx.clone(), |text: String| -> String {
+                urlencoding::encode(&text).into_owned()
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "hmacBytes",
+            Function::new(
+                ctx.clone(),
+                |alg: String, key_json: String, msg_json: String| -> String {
+                    let key: Vec<u8> = serde_json::from_str(&key_json).unwrap_or_default();
+                    let msg: Vec<u8> = serde_json::from_str(&msg_json).unwrap_or_default();
+                    let out = hmac_bytes(&alg, &key, &msg);
+                    serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string())
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+
+    globals.set("__native", native).map_err(js_err)?;
+    if let Some(state) = state {
+        let source_info = json!({
+            "key": state.source.book_source_url,
+            "bookSourceUrl": state.source.book_source_url,
+            "name": state.source.book_source_name,
+            "comment": state.source.book_source_comment.clone().unwrap_or_default(),
+            "variableComment": state.source.variable_comment.clone().unwrap_or_default(),
+            "type": state.source.source_type(),
+        });
+        let source_json = source_info.to_string();
+        let source_value: JsValue = ctx
+            .json_parse(source_json)
+            .map_err(|error| Error::Js(error.to_string()))?;
+        globals.set("__sourceInfo", source_value).map_err(js_err)?;
+        let book_json = serde_json::to_value(state.book.clone().unwrap_or_default())
+            .unwrap_or_else(|_| json!({}));
+        let book_value: JsValue = ctx
+            .json_parse(book_json.to_string())
+            .map_err(|error| Error::Js(error.to_string()))?;
+        globals.set("__bookInfo", book_value).map_err(js_err)?;
+        let chapter_json = serde_json::to_value(state.chapter.clone().unwrap_or_default())
+            .unwrap_or_else(|_| json!({}));
+        let chapter_value: JsValue = ctx
+            .json_parse(chapter_json.to_string())
+            .map_err(|error| Error::Js(error.to_string()))?;
+        globals
+            .set("__chapterInfo", chapter_value)
+            .map_err(js_err)?;
+        globals
+            .set("__key", state.key.clone().unwrap_or_default())
+            .map_err(js_err)?;
+        globals.set("__page", state.page).map_err(js_err)?;
+    }
+    Ok(())
+}
+
+fn set_input(
+    ctx: &Ctx<'_>,
+    input: &JsInput,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+    state: Option<&RuntimeState>,
+) -> Result<()> {
+    let globals = ctx.globals();
+    let result_v: JsValue = match input {
+        JsInput::Text(text) => ctx
+            .json_parse(serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into()))
+            .map_err(js_err)?,
+        JsInput::Html(html) => {
+            globals
+                .set("__initialDomHtml", html.clone())
+                .map_err(js_err)?;
+            // `__wrapDom` is installed by the JS shim and creates a Jsoup-like
+            // element wrapper whose String() is the HTML itself.
+            eval_raw(ctx, "(__wrapDom(__initialDomHtml))").map_err(Error::Js)?
+        }
+        JsInput::Json(value) => ctx
+            .json_parse(value.to_string())
+            .map_err(|error| Error::Js(error.to_string()))?,
+    };
+    globals.set("result", result_v.clone()).map_err(js_err)?;
+    globals.set("__initialResult", result_v).map_err(js_err)?;
+    let input_text = eval_raw(ctx, "__engineConvert(__initialResult)")
+        .map_err(Error::Js)?
+        .as_string()
+        .and_then(|value| value.to_string().ok())
+        .unwrap_or_default();
+    globals.set("input", input_text).map_err(js_err)?;
+    if matches!(input, JsInput::Json(_)) {
+        eval_raw(
+            ctx,
+            "(function(){ try { if (globalThis.result && typeof globalThis.result === 'object') { \
+             globalThis.__resultJson = JSON.stringify(globalThis.result); \
+             Object.defineProperty(globalThis.result, '__toOutput', {value: function(){ return JSON.stringify(this); }, configurable: true}); \
+             Object.defineProperty(globalThis.result, 'toString', {value: function(){ return JSON.stringify(this); }, configurable: true}); \
+             Object.defineProperty(globalThis.result, Symbol.toPrimitive, {value: function(){ return JSON.stringify(this); }, configurable: true}); } } catch(e) {} })()",
+        )
+        .map_err(Error::Js)?;
+    }
+    globals.set("base_url", base_url).map_err(js_err)?;
+    globals.set("baseUrl", base_url).map_err(js_err)?;
+    globals.set("url", base_url).map_err(js_err)?;
+    globals
+        .set("key", state.and_then(|s| s.key.clone()).unwrap_or_default())
+        .map_err(js_err)?;
+    globals
+        .set("page", state.map(|s| s.page).unwrap_or(1))
+        .map_err(js_err)?;
+    for (name, value) in vars {
+        if name == "key" || name == "page" {
+            continue;
+        }
+        globals.set(name.as_str(), value.as_str()).map_err(js_err)?;
+    }
+    Ok(())
+}
+
+fn run_script(ctx: &Ctx<'_>, script: &str) -> Result<String> {
+    let mut value = match eval_raw(ctx, script) {
+        Ok(value) => value,
+        Err(error) => {
+            let wrapped = format!("(function() {{\n{script}\n}})()");
+            eval_raw(ctx, &wrapped).map_err(|second| {
+                if error.contains("return") || second.contains("return") {
+                    Error::Js(second)
+                } else {
+                    Error::Js(error)
+                }
+            })?
+        }
+    };
+    if value.is_undefined() || value.is_null() {
+        if let Ok(fallback) = eval_raw(
+            ctx,
+            "(function(){ return (result !== __initialResult) ? result : undefined; })()",
+        ) {
+            if !fallback.is_undefined() && !fallback.is_null() {
+                value = fallback;
+            }
+        }
+    }
+    ctx.globals()
+        .set("__resultForOutput", value)
+        .map_err(js_err)?;
+    let text = eval_raw(ctx, "__engineConvert(__resultForOutput)").map_err(Error::Js)?;
+    Ok(text
+        .as_string()
+        .and_then(|value| value.to_string().ok())
+        .unwrap_or_default())
+}
+
+fn eval_raw<'js>(ctx: &Ctx<'js>, code: &str) -> std::result::Result<JsValue<'js>, String> {
+    match ctx.eval::<JsValue, _>(code.to_string()) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let caught = ctx.catch();
+            if let Some(exception) = caught.as_exception() {
+                let message = exception.message().unwrap_or_default();
+                let stack = exception.stack().unwrap_or_default();
+                return Err(format!("{message}\n{stack}").trim().to_string());
+            }
+            if let Some(string) = caught.as_string() {
+                return Err(string.to_string().unwrap_or_default());
+            }
+            Err(error.to_string())
+        }
+    }
+}
+
+fn get_string_from_content(rule: &str) -> Option<String> {
+    let content = active_content()?;
+    let body = ParsedBody::parse(&content.html);
+    let item = body_item(&body);
+    let plan = RulePlan::compile(rule);
+    let _scope = content_scope(&content.html, &content.base_url, &content.vars);
+    plan.eval_string(&item, &content.base_url, &content.vars)
+        .ok()
+        .flatten()
+}
+
+fn get_string_list_from_content(rule: &str) -> Result<Vec<String>> {
+    let content = active_content().ok_or_else(|| Error::Js("no content".to_string()))?;
+    let body = ParsedBody::parse(&content.html);
+    let plan = RulePlan::compile(rule);
+    if let Some(value) = plan.eval_string(&body_item(&body), &content.base_url, &content.vars)? {
+        if !value.trim().is_empty() {
+            return Ok(value
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect());
+        }
+    }
+    let items = plan.select_list(&body, &content.base_url, &content.vars)?;
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(items.iter().filter_map(item_to_text).collect())
+}
+
+fn get_elements_from_content(rule: &str) -> Result<Vec<String>> {
+    let content = active_content().ok_or_else(|| Error::Js("no content".to_string()))?;
+    let body = ParsedBody::parse(&content.html);
+    let plan = RulePlan::compile(rule);
+    let items = plan.select_list(&body, &content.base_url, &content.vars)?;
+    Ok(items
+        .iter()
+        .map(|item| match item {
+            Item::Element(element) => dom::outer_html(element),
+            Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
+            Item::Json(value) => value.to_string(),
+            Item::OwnedJson(value) => value.to_string(),
+        })
+        .filter(|value| !value.trim().is_empty())
+        .collect())
+}
+
+fn body_item(body: &ParsedBody) -> Item<'_> {
+    match body {
+        ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+        ParsedBody::Json(value) => Item::Json(value),
+        ParsedBody::Text(text) => Item::Text(std::borrow::Cow::Borrowed(text.as_str())),
+    }
+}
+
+fn item_to_text(item: &Item<'_>) -> Option<String> {
+    match item {
+        Item::Element(element) => Some(dom::element_text(element)),
+        Item::Markup(markup) | Item::Text(markup) => Some(markup.to_string()),
+        Item::Json(value) => Some(value.to_string()),
+        Item::OwnedJson(value) => Some(value.to_string()),
+    }
+    .filter(|value| !value.trim().is_empty())
+}
+
+fn hmac_bytes(alg: &str, key: &[u8], message: &[u8]) -> Vec<u8> {
+    use hmac::Mac;
+    let alg_lower = alg.to_ascii_lowercase();
+    if alg_lower.contains("sha1") {
+        let mut mac = <hmac::Hmac<Sha1> as hmac::Mac>::new_from_slice(key)
+            .expect("hmac accepts any key length");
+        mac.update(message);
+        mac.finalize().into_bytes().to_vec()
+    } else {
+        let mut mac = <hmac::Hmac<Sha256> as hmac::Mac>::new_from_slice(key)
+            .expect("hmac accepts any key length");
+        mac.update(message);
+        mac.finalize().into_bytes().to_vec()
+    }
+}
+
+fn js_err(error: impl std::fmt::Display) -> Error {
+    Error::Js(error.to_string())
+}
+
+fn decode_base64_bytes(text: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    let trimmed = text.trim();
+    let mut padded = trimmed.to_string();
+    match trimmed.len() % 4 {
+        2 => padded.push_str("=="),
+        3 => padded.push('='),
+        _ => {}
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(padded.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed.as_bytes()))
+        .unwrap_or_default()
+}
+
+fn encode_text_charset(text: &str, charset: &str) -> Vec<u8> {
+    let encoding =
+        encoding_rs::Encoding::for_label(charset.trim().as_bytes()).unwrap_or(encoding_rs::UTF_8);
+    let (bytes, _, _) = encoding.encode(text);
+    bytes.into_owned()
+}
+
+fn decode_text_charset(bytes: &[u8], charset: &str) -> String {
+    let encoding =
+        encoding_rs::Encoding::for_label(charset.trim().as_bytes()).unwrap_or(encoding_rs::UTF_8);
+    let (text, _, _) = encoding.decode(bytes);
+    text.into_owned()
+}

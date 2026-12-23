@@ -1,0 +1,1145 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::time::Duration;
+
+use url::Url;
+
+use crate::compile::{compile_source, CompiledSource};
+use crate::dom::{Item, ParsedBody};
+use crate::error::{Error, Result};
+use crate::host::BrowserRequest;
+use crate::host::HostBridge;
+use crate::http::{Fetched, FetchedBytes, RequestOptions};
+use crate::js::JsInput;
+use crate::request::{encode_form_body_for_charset, encode_url_query, UrlSpec};
+use crate::rule::{render_url_rule, RulePlan};
+use crate::spec::{
+    Book, Chapter, ContentOutcome, ExploreEntry, MediaKind, MediaResource, SearchBook, TocOutcome,
+};
+
+const MAX_TOC_PAGES: usize = 40;
+const MAX_CONTENT_PAGES: usize = 10;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub timeout: Duration,
+    pub proxy: Option<String>,
+    pub host: HostBridge,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(15),
+            proxy: None,
+            host: HostBridge::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn with_host(mut self, host: HostBridge) -> Self {
+        self.host = host;
+        self
+    }
+
+    pub fn with_transport(
+        mut self,
+        transport: std::sync::Arc<dyn crate::host::HttpTransport>,
+    ) -> Self {
+        self.host = self.host.with_transport(transport);
+        self
+    }
+
+    pub fn with_browser(
+        mut self,
+        browser: std::sync::Arc<dyn crate::host::BrowserCapability>,
+    ) -> Self {
+        self.host = self.host.with_browser(browser);
+        self
+    }
+}
+
+pub struct Engine {
+    config: Config,
+}
+
+impl Engine {
+    pub fn new(config: Config) -> Result<Self> {
+        Ok(Self { config })
+    }
+
+    pub fn compile_json(&self, raw: &str) -> Result<CompiledSource> {
+        let source = serde_json::from_str(raw)?;
+        self.compile(source)
+    }
+
+    pub fn compile(&self, source: crate::spec::BookSource) -> Result<CompiledSource> {
+        compile_source(
+            source,
+            self.config.timeout,
+            self.config.proxy.as_deref(),
+            self.config.host.clone(),
+        )
+    }
+}
+
+impl CompiledSource {
+    fn runtime(
+        &self,
+        key: Option<&str>,
+        page: i32,
+        book: Option<&Book>,
+        chapter: Option<&Chapter>,
+    ) -> crate::js::RuntimeGuard {
+        crate::js::RuntimeState {
+            http: self.http.clone(),
+            host: self.host.clone(),
+            source: self.source.clone(),
+            variables: self.variables.clone(),
+            cache: self.cache.clone(),
+            key: key.map(str::to_string),
+            page,
+            book: book.cloned(),
+            chapter: chapter.cloned(),
+        }
+        .enter()
+    }
+
+    fn operation_vars(
+        &self,
+        key: Option<&str>,
+        page: i32,
+        book: Option<&Book>,
+        chapter: Option<&Chapter>,
+    ) -> HashMap<String, String> {
+        let mut vars = HashMap::new();
+        if let Ok(stored) = self.variables.lock() {
+            for (name, value) in stored.iter() {
+                if !name.starts_with("__") {
+                    vars.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        if let Some(key) = key {
+            vars.insert("key".to_string(), key.to_string());
+            vars.insert("searchKey".to_string(), key.to_string());
+        }
+        vars.insert("page".to_string(), page.to_string());
+        if let Some(book) = book {
+            vars.insert("bookName".to_string(), book.name.clone());
+            vars.insert("bookAuthor".to_string(), book.author.clone());
+            vars.insert("bookUrl".to_string(), book.book_url.clone());
+            vars.insert("bookKind".to_string(), book.kind.clone());
+            vars.insert("bookIntro".to_string(), book.intro.clone());
+        }
+        if let Some(chapter) = chapter {
+            vars.insert("title".to_string(), chapter.title.clone());
+            vars.insert("chapterTitle".to_string(), chapter.title.clone());
+            vars.insert("chapterUrl".to_string(), chapter.url.clone());
+        }
+        vars
+    }
+
+    fn apply_puts(
+        &self,
+        rule: &RulePlan,
+        item: &Item<'_>,
+        base_url: &str,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<()> {
+        for (key, put_rule) in &rule.puts {
+            let plan = RulePlan::compile(put_rule);
+            let value = plan.eval_string(item, base_url, vars)?.unwrap_or_default();
+            vars.insert(key.clone(), value);
+        }
+        Ok(())
+    }
+
+    fn fetch_url(
+        &self,
+        raw_url: &str,
+        base: &Url,
+        vars: &HashMap<String, String>,
+    ) -> Result<Fetched> {
+        let spec = UrlSpec::parse(raw_url.trim());
+        let mut url = self.resolve_url_string(base, &spec.url);
+        if let Some(script) = spec.js.as_deref() {
+            let output = crate::js::eval_js(script, &JsInput::Text(url.clone()), &url, vars)?;
+            let output = output.trim();
+            if !output.is_empty() {
+                url = self.resolve_url_string(base, output);
+            }
+        }
+        let url = encode_url_query(&url, spec.charset.as_deref());
+        let method = spec.method.clone().unwrap_or_else(|| "GET".to_string());
+        let mut headers = spec.headers.clone();
+        let body = encode_form_body_for_charset(
+            &method,
+            spec.body.as_deref(),
+            &mut headers,
+            spec.charset.as_deref(),
+        );
+        let raw_hex = spec.response_type.is_some();
+        let mut fetched = if spec.web_view {
+            let browser = self.host.browser().ok_or_else(|| Error::UnsupportedRule {
+                rule: "webView".to_string(),
+                reason: "webView requests require a host BrowserCapability".to_string(),
+            })?;
+            let mut browser_headers = self.http.request_headers_for(&url);
+            browser_headers.extend(headers.clone());
+            let response = browser.render(BrowserRequest {
+                url: url.clone(),
+                method: Some(method.clone()),
+                headers: browser_headers,
+                body: body.clone(),
+                script: spec.web_js.clone(),
+                timeout_ms: spec.timeout_ms,
+                ..Default::default()
+            })?;
+            let final_url = if response.final_url.trim().is_empty() {
+                url
+            } else {
+                response.final_url
+            };
+            for cookie in &response.cookies {
+                self.http.cookie_set(&final_url, cookie);
+            }
+            Fetched {
+                final_url,
+                body: response.html,
+                status: if response.status == 0 {
+                    200
+                } else {
+                    response.status
+                },
+                headers: response.headers,
+            }
+        } else {
+            self.http.request_options(
+                &method,
+                &url,
+                &headers,
+                body.as_deref(),
+                RequestOptions {
+                    retry: spec.retry,
+                    timeout_ms: spec.timeout_ms,
+                    forced_charset: spec.charset.as_deref(),
+                    follow_redirects: spec.follow_redirects,
+                    raw_hex,
+                },
+            )?
+        };
+        if let Some(script) = spec.body_js.as_deref().filter(|_| !raw_hex) {
+            let output = crate::js::eval_js(
+                script,
+                &JsInput::Text(fetched.body.clone()),
+                &fetched.final_url,
+                vars,
+            )?;
+            fetched.body = output;
+        }
+        Ok(fetched)
+    }
+
+    pub fn explore_entries(&self) -> Result<Vec<ExploreEntry>> {
+        let _runtime = self.runtime(None, 1, None, None);
+        let raw = self
+            .source
+            .explore_url
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = if let Some(script) = crate::rule::extract_js_script(raw) {
+            crate::js::eval_js(
+                &script,
+                &JsInput::Text(String::new()),
+                self.source.book_source_url.trim(),
+                &HashMap::new(),
+            )?
+        } else {
+            raw.to_string()
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        if text.starts_with('[') {
+            let value: serde_json::Value = serde_json::from_str(text)?;
+            return serde_json::from_value(value).map_err(Error::from);
+        }
+        let mut entries = Vec::new();
+        for chunk in text.split("&&") {
+            for line in chunk.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let (title, url) = match line.split_once("::") {
+                    Some((title, url)) => (
+                        title.trim().to_string(),
+                        Some(url.trim().to_string()).filter(|value| !value.is_empty()),
+                    ),
+                    None => (line.to_string(), None),
+                };
+                if title.is_empty() {
+                    continue;
+                }
+                entries.push(ExploreEntry {
+                    title,
+                    url,
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    pub fn explore(&self, entry: &ExploreEntry, page: i32) -> Result<Vec<SearchBook>> {
+        let _runtime = self.runtime(None, page, None, None);
+        let plan = self
+            .explore
+            .as_ref()
+            .ok_or(Error::MissingRule("ruleExplore"))?;
+        let template = entry
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| Error::InvalidRule {
+                rule: entry.title.clone(),
+                reason: "explore entry has no URL".to_string(),
+            })?;
+        let mut vars = self.operation_vars(None, page, None, None);
+        let rendered = render_url_rule(template, self.source.book_source_url.trim(), &vars)?;
+        let fetched = self.fetch_url(&rendered, &self.source_base, &vars)?;
+        let body = ParsedBody::parse(&fetched.body);
+        let field_base = self.field_base(&fetched.final_url);
+        self.parse_books(plan, &body, &field_base, &mut vars)
+    }
+
+    pub fn search(&self, key: &str, page: i32) -> Result<Vec<SearchBook>> {
+        let _runtime = self.runtime(Some(key), page, None, None);
+        ensure_book_source_type(&self.source, true)?;
+        let plan = self
+            .search
+            .as_ref()
+            .ok_or(Error::MissingRule("ruleSearch"))?;
+        let template = plan
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(Error::MissingRule("searchUrl"))?;
+
+        let mut vars = self.operation_vars(Some(key), page, None, None);
+
+        let rendered = render_url_rule(template, self.source.book_source_url.trim(), &vars)?;
+        let fetched = self.fetch_url(&rendered, &self.source_base, &vars)?;
+        let body = ParsedBody::parse(&fetched.body);
+        let field_base = self.field_base(&fetched.final_url);
+        self.parse_books(plan, &body, &field_base, &mut vars)
+    }
+
+    pub fn info(&self, book_url: &str) -> Result<Book> {
+        let _runtime = self.runtime(None, 1, None, None);
+        ensure_book_source_type(&self.source, true)?;
+        let book_spec = UrlSpec::parse(book_url.trim());
+        let target = self.resolve_url_string(&self.source_base, &book_spec.url);
+        if target.is_empty() {
+            return Err(Error::Url("empty bookUrl".to_string()));
+        }
+        let mut vars = self.operation_vars(None, 1, None, None);
+        let fetched = self.fetch_url(book_url, &self.source_base, &vars)?;
+        let body = ParsedBody::parse(&fetched.body);
+        let field_base = self.field_base(&fetched.final_url);
+
+        let Some(plan) = self.info.as_ref() else {
+            return Ok(Book {
+                book_url: target.clone(),
+                toc_url: target,
+                ..Default::default()
+            });
+        };
+
+        if let Some(init) = self
+            .source
+            .rule_book_info
+            .as_ref()
+            .and_then(|rule| rule.init.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let root_item = match &body {
+                ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+                ParsedBody::Json(value) => Item::Json(value),
+                ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
+            };
+            let init_plan = RulePlan::compile(init);
+            self.apply_puts(&init_plan, &root_item, field_base.as_str(), &mut vars)?;
+            let computed = init_plan
+                .eval_string(&root_item, field_base.as_str(), &vars)?
+                .map(|text| ParsedBody::parse(&text));
+            let init_body = computed;
+            return self.info_from_body(
+                plan,
+                init_body.as_ref().unwrap_or(&body),
+                &target,
+                &field_base,
+                &mut vars,
+            );
+        }
+
+        self.info_from_body(plan, &body, &target, &field_base, &mut vars)
+    }
+
+    fn info_from_body(
+        &self,
+        plan: &crate::compile::InfoPlan,
+        body: &ParsedBody,
+        target: &str,
+        field_base: &url::Url,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<Book> {
+        let name = self.eval_on_body(&plan.name, body, field_base, vars)?;
+        let author = self.eval_on_body(&plan.author, body, field_base, vars)?;
+        let intro = self.eval_on_body(&plan.intro, body, field_base, vars)?;
+        let kind = self.eval_on_body(&plan.kind, body, field_base, vars)?;
+        let last_chapter = self.eval_on_body(&plan.last_chapter, body, field_base, vars)?;
+        let update_time = self.eval_on_body(&plan.update_time, body, field_base, vars)?;
+        let cover_raw = self
+            .eval_on_body(&plan.cover_url, body, field_base, vars)?
+            .unwrap_or_default();
+        let word_count = self.eval_on_body(&plan.word_count, body, field_base, vars)?;
+        let toc_raw = self
+            .eval_on_body(&plan.toc_url, body, field_base, vars)?
+            .unwrap_or_default();
+        let download_raw = self
+            .eval_on_body(&plan.download_urls, body, field_base, vars)?
+            .unwrap_or_default();
+
+        let toc_url = if toc_raw.trim().is_empty() {
+            target.to_string()
+        } else {
+            self.resolve_url_string(field_base, &toc_raw)
+        };
+
+        Ok(Book {
+            name: name.unwrap_or_default(),
+            author: author.unwrap_or_default(),
+            book_url: target.to_string(),
+            toc_url,
+            intro: intro.unwrap_or_default(),
+            kind: kind.unwrap_or_default(),
+            last_chapter: last_chapter.unwrap_or_default(),
+            update_time: update_time.unwrap_or_default(),
+            cover_url: self.resolve_url_string(field_base, &cover_raw),
+            word_count: word_count.unwrap_or_default(),
+            download_urls: self.resolve_download_urls(field_base, &download_raw),
+        })
+    }
+
+    pub fn toc(&self, book: &Book) -> Result<Vec<Chapter>> {
+        Ok(self.toc_outcome(book)?.chapters)
+    }
+
+    pub fn toc_outcome(&self, book: &Book) -> Result<TocOutcome> {
+        let _runtime = self.runtime(None, 1, Some(book), None);
+        ensure_book_source_type(&self.source, true)?;
+        if self.source.source_type() == 3
+            && self
+                .toc
+                .as_ref()
+                .and_then(|plan| (!plan.list.raw.trim().is_empty()).then_some(()))
+                .is_none()
+        {
+            return Ok(TocOutcome {
+                chapters: Vec::new(),
+                truncated: false,
+                warnings: vec!["file source has no chapter list".to_string()],
+            });
+        }
+        let plan = self.toc.as_ref().ok_or(Error::MissingRule("ruleToc"))?;
+        if plan.list.raw.trim().is_empty() {
+            return Err(Error::MissingRule("ruleToc.chapterList"));
+        }
+        if let Some(init) = self
+            .source
+            .rule_toc
+            .as_ref()
+            .and_then(|rule| rule.init.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let _ = init;
+        }
+        let start = if book.toc_url.trim().is_empty() {
+            &book.book_url
+        } else {
+            &book.toc_url
+        };
+        let mut current_url = self.resolve_url_string(&self.source_base, start);
+        let mut chapters = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut truncated = false;
+        let mut warnings = Vec::new();
+        let mut vars = self.operation_vars(None, 1, Some(book), None);
+
+        for page in 0..MAX_TOC_PAGES {
+            if current_url.is_empty() || !visited.insert(current_url.clone()) {
+                break;
+            }
+            let fetched = self.fetch_url(&current_url, &self.source_base, &vars)?;
+            let original_body = ParsedBody::parse(&fetched.body);
+            let field_base = self.field_base(&fetched.final_url);
+            let body = if let Some(init) = self
+                .source
+                .rule_toc
+                .as_ref()
+                .and_then(|rule| rule.init.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let root_item = match &original_body {
+                    ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+                    ParsedBody::Json(value) => Item::Json(value),
+                    ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
+                };
+                let init_plan = RulePlan::compile(init);
+                self.apply_puts(&init_plan, &root_item, field_base.as_str(), &mut vars)?;
+                match init_plan.eval_string(&root_item, field_base.as_str(), &vars)? {
+                    Some(output) if !output.trim().is_empty() => Some(ParsedBody::parse(&output)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let body = body.as_ref().unwrap_or(&original_body);
+            if let Some(pre_js) = self
+                .source
+                .rule_toc
+                .as_ref()
+                .and_then(|rule| rule.pre_update_js.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let root_item = match body {
+                    ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+                    ParsedBody::Json(value) => Item::Json(value),
+                    ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
+                };
+                let pre_plan = RulePlan::compile(pre_js);
+                self.apply_puts(&pre_plan, &root_item, field_base.as_str(), &mut vars)?;
+                if let Err(error) = pre_plan.eval_string(&root_item, field_base.as_str(), &vars) {
+                    warnings.push(format!("preUpdateJs: {error}"));
+                }
+            }
+            let toc_root = body_root_item(body);
+            self.apply_puts(&plan.list, &toc_root, field_base.as_str(), &mut vars)?;
+            let items = plan.list.select_list(body, field_base.as_str(), &vars)?;
+            for item in &items {
+                let title = self
+                    .eval_field(&plan.chapter_name, item, &field_base, &mut vars)?
+                    .unwrap_or_default();
+                let raw_url = self
+                    .eval_field(&plan.chapter_url, item, &field_base, &mut vars)?
+                    .unwrap_or_default();
+                let chapter_url = self.resolve_url_string(&field_base, &raw_url);
+                let update_time = self
+                    .eval_field(&plan.update_time, item, &field_base, &mut vars)?
+                    .unwrap_or_default();
+                let is_volume = self
+                    .eval_field(&plan.is_volume, item, &field_base, &mut vars)?
+                    .is_some_and(|value| truthy(&value));
+                let is_vip = self
+                    .eval_field(&plan.is_vip, item, &field_base, &mut vars)?
+                    .is_some_and(|value| truthy(&value));
+                let is_pay = self
+                    .eval_field(&plan.is_pay, item, &field_base, &mut vars)?
+                    .is_some_and(|value| truthy(&value));
+                chapters.push(Chapter {
+                    title,
+                    url: chapter_url,
+                    update_time,
+                    is_volume,
+                    is_vip,
+                    is_pay,
+                });
+            }
+
+            let next_raw = self
+                .eval_on_body(&plan.next_toc_url, body, &field_base, &mut vars)?
+                .unwrap_or_default();
+            let next_url = self.resolve_url_string(&field_base, &next_raw);
+            if next_url.is_empty() || next_url == current_url {
+                break;
+            }
+            if page + 1 >= MAX_TOC_PAGES {
+                truncated = true;
+                warnings.push(format!(
+                    "toc stopped after {MAX_TOC_PAGES} pages; nextUrl={next_url}"
+                ));
+                break;
+            }
+            current_url = next_url;
+        }
+
+        Ok(TocOutcome {
+            chapters,
+            truncated,
+            warnings,
+        })
+    }
+
+    pub fn content(&self, book: &Book, chapter: &Chapter) -> Result<String> {
+        Ok(self.content_outcome(book, chapter)?.text)
+    }
+
+    pub fn content_outcome(&self, book: &Book, chapter: &Chapter) -> Result<ContentOutcome> {
+        let _runtime = self.runtime(None, 1, Some(book), Some(chapter));
+        ensure_book_source_type(&self.source, true)?;
+        let plan = self
+            .content
+            .as_ref()
+            .ok_or(Error::MissingRule("ruleContent"))?;
+        let content_rule = plan
+            .content
+            .as_ref()
+            .ok_or(Error::MissingRule("ruleContent.content"))?
+            .clone();
+        let content_rule = Some(content_rule);
+
+        let mut current_url = self.resolve_url_string(&self.source_base, &chapter.url);
+        if current_url.is_empty() {
+            return Err(Error::Url("empty chapterUrl".to_string()));
+        }
+        let mut texts = Vec::new();
+        let mut title: Option<String> = None;
+        let mut next_url = String::new();
+        let mut truncated = false;
+        let mut warnings = Vec::new();
+        let mut media = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut vars = self.operation_vars(None, 1, Some(book), Some(chapter));
+
+        for page in 0..MAX_CONTENT_PAGES {
+            if !visited.insert(current_url.clone()) {
+                break;
+            }
+            let fetched = self.fetch_url(&current_url, &self.source_base, &vars)?;
+            let original_body = ParsedBody::parse(&fetched.body);
+            let field_base = self.field_base(&fetched.final_url);
+            let source_body = if let Some(pattern) = plan.source_regex.as_deref() {
+                match regex::Regex::new(pattern) {
+                    Ok(regex) => {
+                        let source_text = match &original_body {
+                            ParsedBody::Html(doc) => crate::dom::serialize_document(doc),
+                            ParsedBody::Json(value) => value.to_string(),
+                            ParsedBody::Text(text) => text.clone(),
+                        };
+                        match regex.captures(&source_text) {
+                            Some(captures) => captures
+                                .get(1)
+                                .or_else(|| captures.get(0))
+                                .map(|m| ParsedBody::parse(m.as_str())),
+                            None => None,
+                        }
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let working_body = source_body.as_ref().unwrap_or(&original_body);
+            let web_body = if let Some(web_js) = self
+                .source
+                .rule_content
+                .as_ref()
+                .and_then(|rule| rule.web_js.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let root_item = match working_body {
+                    ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+                    ParsedBody::Json(value) => Item::Json(value),
+                    ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
+                };
+                let web_plan = RulePlan::compile(web_js);
+                self.apply_puts(&web_plan, &root_item, field_base.as_str(), &mut vars)?;
+                match web_plan.eval_string(&root_item, field_base.as_str(), &vars)? {
+                    Some(output) if !output.trim().is_empty() => Some(ParsedBody::parse(&output)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let body = web_body.as_ref().unwrap_or(working_body);
+            let mut text = self
+                .eval_on_body(&content_rule, body, &field_base, &mut vars)?
+                .unwrap_or_default();
+            if let Some(replace) = &plan.replace_regex {
+                let replace_item = body_root_item(body);
+                text = replace.apply_in(&text, &replace_item, field_base.as_str(), &vars)?;
+            }
+            if !text.is_empty() && self.source.source_type() != 0 {
+                let kind = MediaKind::from_source_type(self.source.source_type());
+                let referer = field_base.to_string();
+                let resources = extract_media_resources(
+                    &text,
+                    kind,
+                    &field_base,
+                    &self.http,
+                    &referer,
+                    Some(chapter.title.clone()),
+                );
+                for resource in resources {
+                    if !media
+                        .iter()
+                        .any(|existing: &MediaResource| existing.url == resource.url)
+                    {
+                        media.push(resource);
+                    }
+                }
+            }
+            if title.is_none() {
+                title = self.eval_on_body(&plan.title, body, &field_base, &mut vars)?;
+            }
+            if !text.is_empty() {
+                texts.push(text);
+            }
+            let next_raw = self
+                .eval_on_body(&plan.next_content_url, body, &field_base, &mut vars)?
+                .unwrap_or_default();
+            let candidate = self.resolve_url_string(&field_base, &next_raw);
+            if candidate.is_empty() || candidate == current_url {
+                next_url.clear();
+                break;
+            }
+            if page + 1 >= MAX_CONTENT_PAGES {
+                truncated = true;
+                next_url = candidate;
+                warnings.push(format!(
+                    "content stopped after {MAX_CONTENT_PAGES} pages; nextUrl={next_url}"
+                ));
+                break;
+            }
+            current_url = candidate;
+        }
+
+        Ok(ContentOutcome {
+            text: texts.join("\n"),
+            title,
+            next_url,
+            truncated,
+            warnings,
+            media,
+            image_style: plan.image_style.clone(),
+            image_decode_js: plan.image_decode_js.clone(),
+            pay_action: plan.pay_action.clone(),
+        })
+    }
+
+    /// Fetch raw bytes through the source transport (host transport or reqwest).
+    pub fn fetch_bytes(&self, url: &str) -> Result<FetchedBytes> {
+        let _runtime = self.runtime(None, 1, None, None);
+        let spec = UrlSpec::parse(url.trim());
+        let mut resolved = self.resolve_url_string(&self.source_base, &spec.url);
+        if let Some(rest) = resolved.strip_prefix("data:") {
+            return decode_data_uri(&resolved, rest);
+        }
+        resolved = encode_url_query(&resolved, spec.charset.as_deref());
+        let method = spec.method.clone().unwrap_or_else(|| "GET".to_string());
+        let mut headers = spec.headers.clone();
+        let body = encode_form_body_for_charset(
+            &method,
+            spec.body.as_deref(),
+            &mut headers,
+            spec.charset.as_deref(),
+        );
+        if spec.web_view {
+            let browser = self.host.browser().ok_or_else(|| Error::UnsupportedRule {
+                rule: "webView".to_string(),
+                reason: "webView requests require a host BrowserCapability".to_string(),
+            })?;
+            let mut browser_headers = self.http.request_headers_for(&resolved);
+            browser_headers.extend(headers.clone());
+            let response = browser.render(BrowserRequest {
+                url: resolved.clone(),
+                method: Some(method),
+                headers: browser_headers,
+                body,
+                script: spec.web_js.clone(),
+                timeout_ms: spec.timeout_ms,
+                ..Default::default()
+            })?;
+            let final_url = if response.final_url.trim().is_empty() {
+                resolved
+            } else {
+                response.final_url
+            };
+            for cookie in &response.cookies {
+                self.http.cookie_set(&final_url, cookie);
+            }
+            return Ok(FetchedBytes {
+                final_url,
+                body: response.html.into_bytes(),
+                status: if response.status == 0 {
+                    200
+                } else {
+                    response.status
+                },
+                headers: response.headers,
+            });
+        }
+        let resolved = resolved.trim().to_string();
+        self.http.request_bytes(
+            &method,
+            &resolved,
+            &headers,
+            body.as_deref(),
+            RequestOptions {
+                retry: spec.retry,
+                timeout_ms: spec.timeout_ms,
+                forced_charset: spec.charset.as_deref(),
+                follow_redirects: spec.follow_redirects,
+                raw_hex: false,
+            },
+        )
+    }
+
+    /// Build download descriptors from a Book's resolved downloadUrls.
+    pub fn download_resources(&self, book: &Book) -> Result<Vec<MediaResource>> {
+        let mut resources = Vec::new();
+        for raw in book.download_urls.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (title, raw_url) = match line.split_once("::") {
+                Some((name, url)) => (Some(name.trim().to_string()), url.trim()),
+                None => (None, line),
+            };
+            let url = self.resolve_url_string(&self.source_base, raw_url);
+            if url.trim().is_empty() {
+                continue;
+            }
+            resources.push(MediaResource {
+                headers: self.http.request_headers_for(&url),
+                url,
+                kind: MediaKind::File,
+                title,
+                mime_type: None,
+                referer: Some(book.book_url.clone()).filter(|value| !value.trim().is_empty()),
+            });
+        }
+        Ok(resources)
+    }
+
+    fn parse_books(
+        &self,
+        plan: &crate::compile::SearchPlan,
+        body: &ParsedBody,
+        field_base: &Url,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<Vec<SearchBook>> {
+        let root_item = body_root_item(body);
+        self.apply_puts(&plan.list, &root_item, field_base.as_str(), vars)?;
+        let items = plan.list.select_list(body, field_base.as_str(), vars)?;
+        let mut books = Vec::with_capacity(items.len());
+        for item in &items {
+            let name = self.eval_field(&plan.fields.name, item, field_base, vars)?;
+            let author = self.eval_field(&plan.fields.author, item, field_base, vars)?;
+            let intro = self.eval_field(&plan.fields.intro, item, field_base, vars)?;
+            let kind = self.eval_field(&plan.fields.kind, item, field_base, vars)?;
+            let last_chapter =
+                self.eval_field(&plan.fields.last_chapter, item, field_base, vars)?;
+            let update_time = self.eval_field(&plan.fields.update_time, item, field_base, vars)?;
+            let word_count = self.eval_field(&plan.fields.word_count, item, field_base, vars)?;
+            let raw_book_url = self
+                .eval_field(&plan.fields.book_url, item, field_base, vars)?
+                .unwrap_or_default();
+            let raw_cover_url = self
+                .eval_field(&plan.fields.cover_url, item, field_base, vars)?
+                .unwrap_or_default();
+            if name.is_none() && raw_book_url.is_empty() && author.is_none() {
+                continue;
+            }
+            books.push(SearchBook {
+                name: name.unwrap_or_default(),
+                author: author.unwrap_or_default(),
+                book_url: self.resolve_url_string(field_base, &raw_book_url),
+                cover_url: self.resolve_url_string(field_base, &raw_cover_url),
+                intro: intro.unwrap_or_default(),
+                kind: kind.unwrap_or_default(),
+                last_chapter: last_chapter.unwrap_or_default(),
+                update_time: update_time.unwrap_or_default(),
+                word_count: word_count.unwrap_or_default(),
+            });
+        }
+        Ok(books)
+    }
+
+    fn eval_field(
+        &self,
+        rule: &Option<RulePlan>,
+        item: &Item<'_>,
+        base_url: impl AsRef<str>,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        let Some(rule) = rule else {
+            return Ok(None);
+        };
+        let base_url = base_url.as_ref();
+        self.apply_puts(rule, item, base_url, vars)?;
+        Ok(rule
+            .eval_string(item, base_url, vars)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()))
+    }
+
+    fn eval_on_body(
+        &self,
+        rule: &Option<RulePlan>,
+        body: &ParsedBody,
+        base_url: impl AsRef<str>,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        let Some(rule) = rule else {
+            return Ok(None);
+        };
+        let base_url = base_url.as_ref();
+        let item = body_root_item(body);
+        self.apply_puts(rule, &item, base_url, vars)?;
+        Ok(rule
+            .eval_string(&item, base_url, vars)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()))
+    }
+
+    fn field_base(&self, final_url: &str) -> Url {
+        if self.source.load_with_base_url.unwrap_or(false) {
+            return self.source_base.clone();
+        }
+        Url::parse(final_url).unwrap_or_else(|_| self.source_base.clone())
+    }
+
+    fn resolve_url_string(&self, base: &Url, value: &str) -> String {
+        let value = value.trim();
+        if value.is_empty() {
+            return String::new();
+        }
+        if value.starts_with("data:") || value.starts_with("javascript:") {
+            return value.to_string();
+        }
+        if Url::parse(value).is_ok() {
+            return value.to_string();
+        }
+        base.join(value)
+            .map(|url| url.to_string())
+            .unwrap_or_else(|_| value.to_string())
+    }
+
+    fn resolve_download_urls(&self, base: &Url, raw: &str) -> String {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return String::new();
+        }
+        raw.lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.is_empty() {
+                    return None;
+                }
+                if let Some((name, url)) = line.split_once("::") {
+                    let resolved = self.resolve_url_string(base, url);
+                    Some(format!("{name}::{resolved}"))
+                } else {
+                    Some(line.to_string())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn ensure_book_source_type(source: &crate::spec::BookSource, _text_only: bool) -> Result<()> {
+    let _ = source;
+    Ok(())
+}
+
+fn body_root_item(body: &ParsedBody) -> Item<'_> {
+    match body {
+        ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+        ParsedBody::Json(value) => Item::Json(value),
+        ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
+    }
+}
+
+fn truthy(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "null" | "undefined"
+        )
+}
+
+fn decode_data_uri(full: &str, rest: &str) -> Result<FetchedBytes> {
+    use base64::Engine as _;
+    let Some((meta, data)) = rest.split_once(',') else {
+        return Err(Error::Url(format!("invalid data URI: {full}")));
+    };
+    let bytes = if meta.contains(";base64") {
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|error| Error::Url(format!("invalid base64 data URI: {error}")))?
+    } else {
+        urlencoding::decode(data)
+            .map(|value| value.into_owned().into_bytes())
+            .unwrap_or_else(|_| data.as_bytes().to_vec())
+    };
+    let mime = meta
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let mut headers = std::collections::HashMap::new();
+    if let Some(mime) = mime {
+        headers.insert("content-type".to_string(), mime);
+    }
+    Ok(FetchedBytes {
+        final_url: "data:".to_string(),
+        body: bytes,
+        status: 200,
+        headers,
+    })
+}
+
+fn extract_media_resources(
+    text: &str,
+    kind: MediaKind,
+    base: &Url,
+    http: &crate::http::HttpSession,
+    referer: &str,
+    title: Option<String>,
+) -> Vec<MediaResource> {
+    let mut urls = Vec::new();
+    let doc = scraper::Html::parse_fragment(text);
+    let attr_names: &[&str] = match kind {
+        MediaKind::Image => &[
+            "src",
+            "data-src",
+            "data-original",
+            "data-url",
+            "data-lazy-src",
+        ],
+        MediaKind::Audio | MediaKind::Video => &["src", "href", "data-src", "data-url"],
+        _ => &[],
+    };
+    if !attr_names.is_empty() {
+        for selector in ["img", "audio", "video", "source", "a"] {
+            let Ok(selector) = scraper::Selector::parse(selector) else {
+                continue;
+            };
+            for element in doc.select(&selector) {
+                for attr in attr_names {
+                    if let Some(value) = element.value().attr(attr) {
+                        if looks_like_media_url(value, kind) {
+                            push_media_url(&mut urls, base, value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if urls.is_empty() {
+        // URL extraction from plain text/JSON and fallback for direct URL rules.
+        let mut idx = 0usize;
+        while let Some(rel) = text[idx..].find("http") {
+            let start = idx + rel;
+            if text[start..].starts_with("http://") || text[start..].starts_with("https://") {
+                let end = text[start..]
+                    .find(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ')' | ']')
+                    })
+                    .map(|offset| start + offset)
+                    .unwrap_or(text.len());
+                push_media_url(&mut urls, base, &text[start..end]);
+                idx = end.max(start + 4);
+            } else {
+                idx = start + 4;
+            }
+        }
+        for line in text.lines() {
+            let line = line
+                .trim()
+                .trim_matches(|ch| matches!(ch, '"' | '\'' | ',' | ']' | '['));
+            if looks_like_media_url(line, kind) && !line.chars().any(char::is_whitespace) {
+                push_media_url(&mut urls, base, line);
+            }
+        }
+    }
+    urls.into_iter()
+        .map(|url| MediaResource {
+            headers: http.request_headers_for(&url),
+            referer: (!referer.trim().is_empty()).then(|| referer.to_string()),
+            url,
+            kind,
+            title: title.clone(),
+            mime_type: None,
+        })
+        .collect()
+}
+
+fn push_media_url(urls: &mut Vec<String>, base: &Url, raw: &str) {
+    if let Some(resolved) = normalize_media_url(base, raw) {
+        if !urls.contains(&resolved) {
+            urls.push(resolved);
+        }
+    }
+}
+
+fn normalize_media_url(base: &Url, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.starts_with("javascript:") {
+        return None;
+    }
+    if Url::parse(raw).is_ok() || raw.starts_with("data:") {
+        return Some(raw.to_string());
+    }
+    Some(
+        base.join(raw)
+            .map(|url| url.to_string())
+            .unwrap_or_else(|_| raw.to_string()),
+    )
+}
+
+fn looks_like_media_url(value: &str, kind: MediaKind) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.starts_with('#') || value.starts_with("javascript:") {
+        return false;
+    }
+    if value.starts_with("data:") {
+        return match kind {
+            MediaKind::Image => value.starts_with("data:image/"),
+            MediaKind::Audio => value.starts_with("data:audio/"),
+            MediaKind::Video => value.starts_with("data:video/"),
+            _ => false,
+        };
+    }
+    if value.contains(char::is_whitespace) {
+        return false;
+    }
+    if Url::parse(value).is_ok() {
+        return true;
+    }
+    if value.starts_with('/') || value.starts_with("//") || value.starts_with("./") {
+        return true;
+    }
+    matches!(kind, MediaKind::Image | MediaKind::Audio | MediaKind::Video)
+        && (value.contains('/') || value.contains('.'))
+}

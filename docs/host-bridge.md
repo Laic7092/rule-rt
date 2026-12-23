@@ -1,0 +1,68 @@
+# Host capability bridge
+
+`rule-rt` is a library, not an application. Host-owned concerns are
+plugged in through `HostBridge`, attached to `Config`:
+
+```rust
+let config = Config::default()
+    .with_transport(Arc::new(MyTransport))
+    .with_browser(Arc::new(MyBrowser));
+let engine = Engine::new(config)?;
+```
+
+## HTTP transport
+
+`HttpTransport::send(HttpRequest) -> Result<HttpResponse>` replaces the
+built-in `reqwest` transport. The request contains method, URL, merged headers,
+optional body bytes, timeout, and redirect policy. `HttpResponse` returns raw
+body bytes, status, final URL, and headers.
+
+The engine still performs source header rules, retries, charset decoding,
+URL-option handling, and JS HTTP helpers through the active transport. For
+custom transports, the transport owns network cookie handling; implement
+`cookie_header` / `set_cookie` so JS `cookie.getCookie` / `setCookie` helpers
+see the same session.
+
+The default path keeps using `reqwest` (rustls, cookie jar, gzip/brotli/deflate).
+No `reqwest` type appears in the host bridge API.
+
+## Browser capability
+
+`BrowserCapability` covers capabilities the engine must not bundle:
+
+- `render(BrowserRequest) -> Result<BrowserResponse>` for `webView` URL
+  options and `java.webView*`
+- `open(BrowserRequest)` for `java.startBrowser*` flows that may wait for user
+  interaction (login/verification)
+- `verification_code(image_url)` for `java.getVerificationCode`
+
+Requests include URL, optional inline HTML, method, headers, body, optional JS
+snippet, title, timeout, and `wait_for_user`. Responses provide rendered HTML,
+final URL, status, headers, and cookies to apply to the source session.
+
+Without a configured `BrowserCapability`, browser-dependent operations return a
+typed `UnsupportedRule` error instead of silently degrading.
+
+## Media descriptors
+
+The engine extracts and resolves media but never plays, renders, decodes, or
+downloads it:
+
+- `ContentOutcome.media`: `MediaResource { url, kind, title, headers, referer }`
+  for audio (`bookSourceType=1`), image/comic (`2`), and video (`4`)
+- `ContentOutcome.image_style`, `image_decode_js`, `pay_action`: host-renderer
+  and purchase-flow hints from `ruleContent`
+- `CompiledSource::media_config()`: source-level media hints including
+  `coverDecodeJs`
+- `CompiledSource::download_resources(book)`: file-source (`3`) descriptors from
+  resolved `downloadUrls`
+- `CompiledSource::fetch_bytes(url)`: fetches raw bytes through the active
+  transport (including source headers/cookies) when the host wants the engine to
+  perform the request
+
+## Pipeline additions
+
+`CompiledSource::explore_entries()` parses JSON-array or `title::url` explore
+categories, including JS-produced category lists. `explore(entry, page)` runs
+the explore rule with the selected category URL, page templates, and URL
+options through the same search/parse pipeline.

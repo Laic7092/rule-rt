@@ -1,0 +1,238 @@
+# RuleRT
+
+A Rust runtime library for declarative content-source rules.
+
+It compiles source rules (including the Legado source JSON format) into
+native plans, keeps one DOM/selector core, and adds a small QuickJS sandbox
+only for rules that really need JavaScript. It does **not** emulate a JVM,
+Rhino, Android, or arbitrary Java reflection.
+
+See [`ROADMAP.md`](ROADMAP.md) for planned work and milestone criteria.
+
+## Direction and scope
+
+- **North star is the official Kotlin Legado implementation.** Book-source
+  specification, rule semantics, selector/JSONPath/regex behavior, and JS/Java
+  compatibility behavior are judged against upstream Kotlin Legado.
+- **The old Rust `legado-engine` is a stepping stone, not the target.** It is a
+  reference implementation, test corpus source, and differential-testing aid;
+  it is not a feature checklist or an architectural template for this crate.
+- **This crate is a library/engine, not an app.** The library owns source
+  compilation and diagnostics, rule execution, HTTP/session/cookie/cache
+  primitives, the JS sandbox and compatibility layer, execution pipelines
+  (`search` / `info` / `toc` / `content` and future engine primitives), and
+  injectable capability abstractions such as a browser bridge. The host owns
+  the UI, bookshelf, reading progress, login/verification screens, playback,
+  rendering, storage policy, and backup/restore.
+- Browser/login capability is exposed as an injectable host capability, never
+  as a bundled UI or browser container.
+- **Current focus is compatibility breadth and depth against Kotlin Legado**,
+  not expanding app features or chasing old Rust `legado-engine` ABI parity.
+  Unsupported behavior must be reported explicitly rather than silently
+  degraded.
+
+### Upstream Kotlin reference
+
+A sparse checkout of the official Kotlin implementation lives at
+`upstream/legado/` (git-ignored; see `docs/upstream.md`).
+Fetch or recreate it with:
+
+```sh
+./scripts/fetch-legado-upstream.sh
+```
+
+The checkout keeps the rule engine, JS/Java extension helpers, models, tests,
+default source data, upstream rule docs, and Rhino reference, while excluding
+Android UI assets and unrelated frontend/build files.
+
+```text
+Legado book source JSON
+        │
+        ▼
+compile / validate ──► typed plans + compile report
+        │                native / needs_js / unsupported
+        ├── native path: HTTP + DOM + CSS/XPath/JSONPath + template + regex
+        └── JS path: QuickJS sandbox + legacy java/DOM bridge + engine HTTP
+        │
+        ▼
+search / info / toc / content
+```
+
+## What is implemented
+
+- Legado source parsing, including tolerant numbers/booleans used by real
+  sources (`"1796..."` timestamps, `1` booleans, etc.)
+- CSS selection with legacy syntax:
+  - `class.` / `id.` / `tag.` aliases
+  - trailing `.N`, `[N]`, `[!N]`, `!N`
+  - `:eq/:lt/:gt/:contains/:containsOwn/:matches/:matchesOwn/:first/:last/:empty`
+  - inline `:contains(...)` / `:eq(...)` / `:first` / `:last`
+  - unquoted attribute values with `:` such as `meta[property=og:title]`
+- XPath 1.0 via `sxd-xpath`, `::text/::html/::outerHtml/...` and `@attr`
+- JSONPath via `jsonpath_lib`, flexible `name` / `$.name` / `.name` paths
+- Rule chains `&&`, `||`, `%%`; `##` regex replacement, including a
+  fallback for negative-lookahead `^(?!...).*$` patterns
+- `@regex:` / regex rules
+- Per-source HTTP client: headers, cookie jar toggle, charset detection,
+  retries for GET/HEAD, proxy, gzip/brotli/deflate
+- Formal host capability bridge (`HostBridge`):
+  - `HttpTransport` replaces the built-in `reqwest` transport for custom
+    networking/signing/offline cache/session management
+  - `BrowserCapability` handles `webView` URLs, `java.webView`,
+    `java.startBrowser*/Await`, and `java.getVerificationCode`
+  - browser/login rendering stays in the host; the engine only exposes
+    capability requests and accepts rendered HTML/cookies/results back
+- `CompiledSource::fetch_bytes` fetches raw media/file bytes through the
+  active transport (with source headers/cookies)
+- Legado URL options after `,`: `method`, `headers`, `body`, `charset`,
+  `retry`, `timeout`, `bodyJs`; charset-aware query/form encoding; `<1,2,3>`
+  page templates; `webView: true` is reported as unsupported
+- Dynamic source `header` rules (`<js>` / `@js:`) evaluated per request
+- Rule templates: `{{...}}` rule/JS interpolation, `@put:{...}` / `@get:{key}`
+  variables, `@@` forced default CSS rule
+- Search URL JS segments (`<js>...</js>` / `@js:`) and `{{...}}` JS
+  expressions, including `{{java.encodeURI(key)}}` and `@result`
+- CSS list indexing: `[0,2]`, `![1]`, `[1:3]`, `[-1]`, legacy `.n`,
+  `!`, `tag.`, `class.`, `id.`, `children`; element selectors include
+  the current item like JSoup; `&&` / `||` / `%%` combine results
+- CSS extractor semantics aligned with upstream `AnalyzeByJSoup`: `@html` is
+  outer HTML with script/style removed, `@all` is raw outer HTML, and
+  multi-match CSS/XPath/JSONPath strings join with newline
+- `search`, `info`, `toc` (40-page cap with `truncated` report), `content`
+  (10-page cap with `nextUrl` and `truncated` report)
+- `explore_entries()` / `explore(entry, page)` for JSON and `title::url`
+  explore categories, including `{{page}}` and URL options
+- Media descriptors for host rendering/playback:
+  - `bookSourceType=1` audio, `2` image/comic, `4` video produce
+    `ContentOutcome.media` resources with resolved URLs, request headers and
+    referer
+  - `ContentOutcome` exposes `imageStyle`, `imageDecode`, and `payAction`
+    for the host renderer/action handler
+  - `bookSourceType=3` file sources expose `downloadUrls` through
+    `download_resources(book)`
+- `ruleBookInfo.init`, `ruleToc.init`, `ruleToc.preUpdateJs`, `ruleContent.webJs`,
+  `ruleContent.sourceRegex`
+- JavaScript rules (`@js:`, `js:`, `<js>`) and `jsLib`, executed in a small
+  sandbox:
+  - DOM/Jsoup-like wrappers over the same native selector core
+    (`select`, `text`, `ownText`, `html`, `outerHtml`, `attr`, `first`, `last`,
+    `get`, `eq`, `size`, `eachText`, ...)
+  - `java.ajax`, `java.get`, `java.post`, `java.connect`, `java.getString`,
+    `java.getStringList`, `java.getElement(s)`
+  - `java.net.URL` + `HttpURLConnection`-like stream flow + `BufferedReader`
+  - `java.md5Encode`, `sha1`, `sha256`, HMAC (`javax.crypto.Mac`),
+    base64, URL encode, `java.lang.String.getBytes`
+  - cookies, `cache.put/get/delete`, `java.put/get`,
+    `source.getVariable/setVariable`, `source.put/get`, `book.putVariable`
+  - `java.ajaxAll`, `java.head`, `java.connect(url[, headers])` returning
+    `StrResponse`, `java.get/post` accepting plain/JSON/JavaMap headers,
+    `java.getWebViewUA`, no-arg `java.getCookie()`, `java.toURL`,
+    charset-aware `strToBytes/bytesToStr`, base64/hex byte helpers, `JavaURL`
+    accessors
+  - `source.putLoginHeader/getLoginHeader/getLoginHeaderMap/removeLoginHeader`,
+    `source.putLoginInfo/getLoginInfo/getLoginInfoMap/removeLoginInfo`
+  - persistent `book.getVariable/putVariable` and
+    `chapter.getVariable/putVariable`
+  - minimal `Packages.okhttp3` builder shim and `Packages.android.util.Base64`
+  - `Packages.org.jsoup.Jsoup`, `org.jsoup.Jsoup`, `Packages.java.*` common stubs
+  - browser APIs (`java.webView`, `java.startBrowser*`, verification code)
+    route through `BrowserCapability` when configured, and fail explicitly
+    when no browser capability is present
+- Compile report with per-field issues and `native` / `needs_js` / `unsupported`
+
+## What is explicitly not supported in the engine
+
+- no built-in browser/WebView rendering, login UI, verification UI, media
+  player, image renderer, or downloader; hosts supply these via the capability
+  bridge and media descriptors
+- browser/WebView rules fail explicitly when no `BrowserCapability` is
+  configured
+- `ruleReview` is reported as ignored
+- `loginCheckJs` and `loginUrl` are host-owned and reported as ignored;
+  `coverDecodeJs` is exposed through `media_config()` for the host
+- arbitrary Java reflection / `Packages.*` outside the compact bridge
+- `okhttp3` is only a partial JS shim
+
+No invalid/unsupported rule is silently swallowed: compile issues are returned
+in `CompileReport.issues`, runtime failures return typed errors, and pagination
+caps return `truncated` plus warnings.
+
+## Corpus from shuyuan.yiove.com
+
+The live corpus is fetched with `scripts/fetch-shuyuan.mjs` from
+`https://shuyuan.yiove.com/` (API `https://shuyuan-api.yiove.com`). The script
+samples random catalog pages and replaces the previous sample; source JSON and
+sample metadata live under `corpus/shuyuan/` (`index.json`). Volatile counts
+and scan results are intentionally not duplicated here.
+
+Inspect the current sample and its compatibility report with:
+
+```sh
+node scripts/fetch-shuyuan.mjs 30 50
+cargo run --example corpus_scan -- corpus/shuyuan
+cargo test --test corpus
+```
+
+`docs/corpus.md` describes the fetch/scan workflow and the durable
+compatibility behaviors driven by real corpus work.
+
+## Why this MVP is better than the old engine
+
+`bench-compare/` runs the old engine and the new engine against the same local
+HTTP fixture and prints the current timings. Numbers are intentionally not
+recorded here because they depend on the machine and change as the engines
+evolve.
+
+Structural reasons:
+
+- selectors are parsed/compiled once at source compile time, not on every
+  field extraction;
+- pure-rule sources stay entirely on the native path;
+- one DOM/selector core is shared by native rules and the JS wrappers;
+- the JS layer is a compact bridge over that core, not a large Rhino/JSoup/Java
+  compatibility shim.
+
+Reproduce:
+
+```sh
+cd bench-compare
+cargo run --release
+```
+
+The benchmark prints both engines' compile reports too.
+
+## Build, test, CLI
+
+```sh
+cargo test
+cargo build --release
+```
+
+CLI:
+
+```sh
+cargo run --release -- inspect source.json
+cargo run --release -- search source.json "我的" 1
+cargo run --release -- info source.json http://127.0.0.1:8080/book/1
+cargo run --release -- toc source.json http://127.0.0.1:8080/book/1
+cargo run --release -- content source.json http://127.0.0.1:8080/book/1 http://127.0.0.1:8080/content/1
+```
+
+## Layout
+
+```text
+src/spec.rs      Legado JSON models + tolerant deserializers
+src/compile.rs   source compilation, capability/issue reporting
+src/rule.rs      rule parser/planner/evaluator
+src/dom.rs       HTML tree, CSS/XPath/text extraction
+src/js.rs        QuickJS host, native HTTP/DOM/crypto bridge
+src/js_shim.js   compact DOM/Jsoup + Java-legacy compatibility shim
+src/http.rs      HTTP client, cookies, charset decoding
+src/engine.rs    search / info / toc / content pipeline
+src/bin/         tiny CLI
+examples/        corpus_scan + corpus_smoke tools
+scripts/         shuyuan corpus fetcher
+corpus/shuyuan/  live source corpus sample
+bench-compare/   differential benchmark against the old library
+tests/           local HTTP pipeline tests + corpus compile test
+```

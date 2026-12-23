@@ -1,0 +1,706 @@
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::error::Result;
+use crate::host::HostBridge;
+use crate::http::HttpSession;
+pub use crate::rule::Capability;
+use crate::rule::{template_contains_js, RegexReplace, RuleIssueKind, RulePlan};
+use crate::spec::{BookInfoRule, BookSource, ContentRule, MediaConfig, SearchRule, TocRule};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    Native,
+    NeedsJs,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueKind {
+    UnsupportedJs,
+    InvalidRule,
+    UnsupportedRule,
+    IgnoredField,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Issue {
+    pub field: String,
+    pub kind: IssueKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompileReport {
+    pub source_name: String,
+    pub source_url: String,
+    pub mode: RunMode,
+    pub capabilities: Vec<Capability>,
+    pub issues: Vec<Issue>,
+}
+
+pub struct CompiledSource {
+    pub(crate) source: BookSource,
+    pub(crate) source_base: url::Url,
+    pub(crate) report: CompileReport,
+    pub(crate) http: HttpSession,
+    pub(crate) host: HostBridge,
+    pub(crate) variables:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub(crate) cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub(crate) search: Option<SearchPlan>,
+    pub(crate) explore: Option<SearchPlan>,
+    pub(crate) info: Option<InfoPlan>,
+    pub(crate) toc: Option<TocPlan>,
+    pub(crate) content: Option<ContentPlan>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SearchPlan {
+    pub url: Option<String>,
+    pub list: RulePlan,
+    pub fields: SearchFields,
+}
+
+#[derive(Clone)]
+pub(crate) struct SearchFields {
+    pub name: Option<RulePlan>,
+    pub author: Option<RulePlan>,
+    pub intro: Option<RulePlan>,
+    pub kind: Option<RulePlan>,
+    pub last_chapter: Option<RulePlan>,
+    pub update_time: Option<RulePlan>,
+    pub book_url: Option<RulePlan>,
+    pub cover_url: Option<RulePlan>,
+    pub word_count: Option<RulePlan>,
+}
+
+pub(crate) struct InfoPlan {
+    pub name: Option<RulePlan>,
+    pub author: Option<RulePlan>,
+    pub intro: Option<RulePlan>,
+    pub kind: Option<RulePlan>,
+    pub last_chapter: Option<RulePlan>,
+    pub update_time: Option<RulePlan>,
+    pub cover_url: Option<RulePlan>,
+    pub word_count: Option<RulePlan>,
+    pub toc_url: Option<RulePlan>,
+    pub download_urls: Option<RulePlan>,
+}
+
+pub(crate) struct TocPlan {
+    pub list: RulePlan,
+    pub chapter_name: Option<RulePlan>,
+    pub chapter_url: Option<RulePlan>,
+    pub update_time: Option<RulePlan>,
+    pub is_volume: Option<RulePlan>,
+    pub is_vip: Option<RulePlan>,
+    pub is_pay: Option<RulePlan>,
+    pub next_toc_url: Option<RulePlan>,
+}
+
+pub(crate) struct ContentPlan {
+    pub content: Option<RulePlan>,
+    pub title: Option<RulePlan>,
+    pub next_content_url: Option<RulePlan>,
+    pub replace_regex: Option<RegexReplace>,
+    pub source_regex: Option<String>,
+    pub image_style: Option<String>,
+    pub image_decode_js: Option<String>,
+    pub pay_action: Option<String>,
+}
+pub(crate) fn compile_source(
+    source: BookSource,
+    timeout: Duration,
+    proxy: Option<&str>,
+    host: HostBridge,
+) -> Result<CompiledSource> {
+    let source_url = source.book_source_url.trim().to_string();
+    let mut issues = Vec::new();
+    let mut capabilities = BTreeSet::new();
+    capabilities.insert(Capability::Http);
+    if host.has_transport() {
+        capabilities.insert(Capability::Http);
+    }
+
+    if source
+        .js_lib
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        capabilities.insert(Capability::Js);
+    }
+    if source
+        .login_check_js
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        issues.push(Issue {
+            field: "loginCheckJs".to_string(),
+            kind: IssueKind::IgnoredField,
+            message:
+                "loginCheckJs belongs to the host login flow and is not executed by the engine"
+                    .to_string(),
+        });
+    }
+    if source
+        .login_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        issues.push(Issue {
+            field: "loginUrl".to_string(),
+            kind: IssueKind::IgnoredField,
+            message: "loginUrl is a host/browser responsibility and is not executed by the engine"
+                .to_string(),
+        });
+    }
+    if source.rule_review.is_some() {
+        issues.push(Issue {
+            field: "ruleReview".to_string(),
+            kind: IssueKind::IgnoredField,
+            message: "ruleReview/comment rules are not part of the native MVP".to_string(),
+        });
+    }
+
+    let search = source.rule_search.clone().map(|rule| {
+        compile_search_plan(
+            &rule,
+            source.search_url.as_deref(),
+            &mut issues,
+            &mut capabilities,
+        )
+    });
+
+    let explore = if source
+        .explore_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        if let Some(rule) = source.rule_explore.clone() {
+            Some(compile_search_plan(
+                &rule,
+                None,
+                &mut issues,
+                &mut capabilities,
+            ))
+        } else {
+            search.clone()
+        }
+    } else {
+        None
+    };
+
+    let info = source
+        .rule_book_info
+        .clone()
+        .map(|rule| compile_info_plan(&rule, &mut issues, &mut capabilities));
+
+    let toc = source
+        .rule_toc
+        .clone()
+        .map(|rule| compile_toc_plan(&rule, &mut issues, &mut capabilities));
+
+    let content = source
+        .rule_content
+        .clone()
+        .map(|rule| compile_content_plan(&rule, &mut issues, &mut capabilities));
+
+    if let Some(plan) = &search {
+        if plan.url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            // A source may be explore-only; this is a metadata warning rather
+            // than a hard failure.
+            issues.push(Issue {
+                field: "searchUrl".to_string(),
+                kind: IssueKind::IgnoredField,
+                message: "searchUrl is empty; search() cannot run for this source".to_string(),
+            });
+        }
+    }
+
+    for (_field, value) in [
+        (
+            "ruleToc.preUpdateJs",
+            source
+                .rule_toc
+                .as_ref()
+                .and_then(|r| r.pre_update_js.as_deref()),
+        ),
+        (
+            "ruleToc.formatJs",
+            source
+                .rule_toc
+                .as_ref()
+                .and_then(|r| r.format_js.as_deref()),
+        ),
+        (
+            "ruleToc.init",
+            source.rule_toc.as_ref().and_then(|r| r.init.as_deref()),
+        ),
+        (
+            "ruleBookInfo.init",
+            source
+                .rule_book_info
+                .as_ref()
+                .and_then(|r| r.init.as_deref()),
+        ),
+        (
+            "ruleContent.webJs",
+            source
+                .rule_content
+                .as_ref()
+                .and_then(|r| r.web_js.as_deref()),
+        ),
+    ] {
+        if value.map(str::trim).is_some_and(|value| {
+            let lower = value.to_ascii_lowercase();
+            lower.starts_with("@js:") || lower.contains("<js>") || lower.starts_with("js:")
+        }) {
+            capabilities.insert(Capability::Js);
+        }
+    }
+
+    let mode = if issues.iter().any(|issue| {
+        matches!(
+            issue.kind,
+            IssueKind::UnsupportedRule | IssueKind::InvalidRule | IssueKind::UnsupportedJs
+        )
+    }) {
+        RunMode::Unsupported
+    } else if capabilities.contains(&Capability::Js) {
+        RunMode::NeedsJs
+    } else {
+        RunMode::Native
+    };
+
+    let report = CompileReport {
+        source_name: source.book_source_name.clone(),
+        source_url: source_url.clone(),
+        mode,
+        capabilities: capabilities.into_iter().collect(),
+        issues,
+    };
+
+    let http = HttpSession::new(&source, timeout, proxy, &host)?;
+    let mut issues = report.issues;
+    let source_base = match source.base_url() {
+        Ok(url) => url,
+        Err(error) => {
+            issues.push(Issue {
+                field: "bookSourceUrl".to_string(),
+                kind: IssueKind::IgnoredField,
+                message: format!("invalid bookSourceUrl ({error}); using placeholder base URL"),
+            });
+            url::Url::parse("https://invalid.local/").expect("valid placeholder URL")
+        }
+    };
+    let report = CompileReport { issues, ..report };
+    Ok(CompiledSource {
+        source,
+        source_base,
+        report,
+        http,
+        host,
+        variables: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        search,
+        explore,
+        info,
+        toc,
+        content,
+    })
+}
+
+impl CompiledSource {
+    pub fn source(&self) -> &BookSource {
+        &self.source
+    }
+
+    pub fn report(&self) -> &CompileReport {
+        &self.report
+    }
+
+    pub fn base_url(&self) -> Result<url::Url> {
+        Ok(self.source_base.clone())
+    }
+
+    pub fn source_type(&self) -> i32 {
+        self.source.source_type()
+    }
+
+    pub fn media_config(&self) -> MediaConfig {
+        let content = self.source.rule_content.as_ref();
+        MediaConfig {
+            source_type: self.source.source_type(),
+            image_style: content
+                .and_then(|rule| rule.image_style.clone())
+                .filter(|value| !value.trim().is_empty()),
+            image_decode_js: content
+                .and_then(|rule| rule.image_decode.clone())
+                .filter(|value| !value.trim().is_empty()),
+            pay_action: content
+                .and_then(|rule| rule.pay_action.clone())
+                .filter(|value| !value.trim().is_empty()),
+            cover_decode_js: self
+                .source
+                .cover_decode_js
+                .clone()
+                .filter(|value| !value.trim().is_empty()),
+        }
+    }
+}
+
+fn compile_search_plan(
+    rule: &SearchRule,
+    search_url: Option<&str>,
+    issues: &mut Vec<Issue>,
+    capabilities: &mut BTreeSet<Capability>,
+) -> SearchPlan {
+    let url = search_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(url) = &url {
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("@js:")
+            || lower.starts_with("js:")
+            || lower.contains("<js>")
+            || template_contains_js(url)
+        {
+            capabilities.insert(Capability::Js);
+        }
+        if crate::request::UrlSpec::parse(url).web_view {
+            capabilities.insert(Capability::Browser);
+        }
+        capabilities.insert(Capability::Template);
+    }
+    let list = compile_opt(
+        strip_list_prefix(rule.book_list.as_deref()),
+        "ruleSearch.bookList",
+        issues,
+        capabilities,
+    )
+    .unwrap_or_else(RulePlan::empty);
+    let fields = SearchFields {
+        name: compile_opt(
+            rule.name.as_deref(),
+            "ruleSearch.name",
+            issues,
+            capabilities,
+        ),
+        author: compile_opt(
+            rule.author.as_deref(),
+            "ruleSearch.author",
+            issues,
+            capabilities,
+        ),
+        intro: compile_opt(
+            rule.intro.as_deref(),
+            "ruleSearch.intro",
+            issues,
+            capabilities,
+        ),
+        kind: compile_opt(
+            rule.kind.as_deref(),
+            "ruleSearch.kind",
+            issues,
+            capabilities,
+        ),
+        last_chapter: compile_opt(
+            rule.last_chapter.as_deref(),
+            "ruleSearch.lastChapter",
+            issues,
+            capabilities,
+        ),
+        update_time: compile_opt(
+            rule.update_time.as_deref(),
+            "ruleSearch.updateTime",
+            issues,
+            capabilities,
+        ),
+        book_url: compile_opt(
+            rule.book_url.as_deref(),
+            "ruleSearch.bookUrl",
+            issues,
+            capabilities,
+        ),
+        cover_url: compile_opt(
+            rule.cover_url.as_deref(),
+            "ruleSearch.coverUrl",
+            issues,
+            capabilities,
+        ),
+        word_count: compile_opt(
+            rule.word_count.as_deref(),
+            "ruleSearch.wordCount",
+            issues,
+            capabilities,
+        ),
+    };
+    SearchPlan { url, list, fields }
+}
+
+fn compile_info_plan(
+    rule: &BookInfoRule,
+    issues: &mut Vec<Issue>,
+    capabilities: &mut BTreeSet<Capability>,
+) -> InfoPlan {
+    InfoPlan {
+        name: compile_opt(
+            rule.name.as_deref(),
+            "ruleBookInfo.name",
+            issues,
+            capabilities,
+        ),
+        author: compile_opt(
+            rule.author.as_deref(),
+            "ruleBookInfo.author",
+            issues,
+            capabilities,
+        ),
+        intro: compile_opt(
+            rule.intro.as_deref(),
+            "ruleBookInfo.intro",
+            issues,
+            capabilities,
+        ),
+        kind: compile_opt(
+            rule.kind.as_deref(),
+            "ruleBookInfo.kind",
+            issues,
+            capabilities,
+        ),
+        last_chapter: compile_opt(
+            rule.last_chapter.as_deref(),
+            "ruleBookInfo.lastChapter",
+            issues,
+            capabilities,
+        ),
+        update_time: compile_opt(
+            rule.update_time.as_deref(),
+            "ruleBookInfo.updateTime",
+            issues,
+            capabilities,
+        ),
+        cover_url: compile_opt(
+            rule.cover_url.as_deref(),
+            "ruleBookInfo.coverUrl",
+            issues,
+            capabilities,
+        ),
+        word_count: compile_opt(
+            rule.word_count.as_deref(),
+            "ruleBookInfo.wordCount",
+            issues,
+            capabilities,
+        ),
+        toc_url: compile_opt(
+            rule.toc_url.as_deref(),
+            "ruleBookInfo.tocUrl",
+            issues,
+            capabilities,
+        ),
+        download_urls: compile_opt(
+            rule.download_urls.as_deref(),
+            "ruleBookInfo.downloadUrls",
+            issues,
+            capabilities,
+        ),
+    }
+}
+
+fn compile_toc_plan(
+    rule: &TocRule,
+    issues: &mut Vec<Issue>,
+    capabilities: &mut BTreeSet<Capability>,
+) -> TocPlan {
+    let list = compile_opt(
+        strip_list_prefix(rule.chapter_list.as_deref()),
+        "ruleToc.chapterList",
+        issues,
+        capabilities,
+    )
+    .unwrap_or_else(RulePlan::empty);
+    TocPlan {
+        list,
+        chapter_name: compile_opt(
+            rule.chapter_name.as_deref(),
+            "ruleToc.chapterName",
+            issues,
+            capabilities,
+        ),
+        chapter_url: compile_opt(
+            rule.chapter_url.as_deref(),
+            "ruleToc.chapterUrl",
+            issues,
+            capabilities,
+        ),
+        update_time: compile_opt(
+            rule.update_time.as_deref(),
+            "ruleToc.updateTime",
+            issues,
+            capabilities,
+        ),
+        is_volume: compile_opt(
+            rule.is_volume.as_deref(),
+            "ruleToc.isVolume",
+            issues,
+            capabilities,
+        ),
+        is_vip: compile_opt(
+            rule.is_vip.as_deref(),
+            "ruleToc.isVip",
+            issues,
+            capabilities,
+        ),
+        is_pay: compile_opt(
+            rule.is_pay.as_deref(),
+            "ruleToc.isPay",
+            issues,
+            capabilities,
+        ),
+        next_toc_url: compile_opt(
+            rule.next_toc_url.as_deref(),
+            "ruleToc.nextTocUrl",
+            issues,
+            capabilities,
+        ),
+    }
+}
+
+fn compile_content_plan(
+    rule: &ContentRule,
+    issues: &mut Vec<Issue>,
+    capabilities: &mut BTreeSet<Capability>,
+) -> ContentPlan {
+    if rule
+        .source_regex
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        capabilities.insert(Capability::Regex);
+    }
+    if rule
+        .web_js
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        capabilities.insert(Capability::Js);
+    }
+
+    let replace_regex = rule
+        .replace_regex
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|pattern| {
+            capabilities.insert(Capability::Regex);
+            let plan = RulePlan::compile(&format!("content##{pattern}"));
+            for issue in &plan.issues {
+                issues.push(Issue {
+                    field: "ruleContent.replaceRegex".to_string(),
+                    kind: map_issue_kind(issue.kind),
+                    message: issue.message.clone(),
+                });
+            }
+            plan.transform
+        });
+
+    ContentPlan {
+        content: compile_opt(
+            rule.content.as_deref(),
+            "ruleContent.content",
+            issues,
+            capabilities,
+        ),
+        title: compile_opt(
+            rule.title.as_deref(),
+            "ruleContent.title",
+            issues,
+            capabilities,
+        ),
+        next_content_url: compile_opt(
+            rule.next_content_url.as_deref(),
+            "ruleContent.nextContentUrl",
+            issues,
+            capabilities,
+        ),
+        replace_regex,
+        source_regex: rule
+            .source_regex
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        image_style: rule
+            .image_style
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        image_decode_js: rule
+            .image_decode
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        pay_action: rule
+            .pay_action
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+    }
+}
+
+fn strip_list_prefix(rule: Option<&str>) -> Option<&str> {
+    let raw = rule?;
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+    {
+        return Some(rest.trim_start());
+    }
+    Some(raw)
+}
+
+fn compile_opt(
+    rule: Option<&str>,
+    field: &str,
+    issues: &mut Vec<Issue>,
+    capabilities: &mut BTreeSet<Capability>,
+) -> Option<RulePlan> {
+    let raw = rule?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let plan = RulePlan::compile(raw);
+    for issue in &plan.issues {
+        issues.push(Issue {
+            field: field.to_string(),
+            kind: map_issue_kind(issue.kind),
+            message: issue.message.clone(),
+        });
+    }
+    capabilities.extend(plan.capabilities.iter().copied());
+    Some(plan)
+}
+
+fn map_issue_kind(kind: RuleIssueKind) -> IssueKind {
+    match kind {
+        RuleIssueKind::InvalidRule => IssueKind::InvalidRule,
+    }
+}
