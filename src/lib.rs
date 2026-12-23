@@ -4,6 +4,7 @@
 //! them, using a native rule engine plus a small QuickJS sandbox for sources
 //! whose rules require JavaScript. It does not emulate a JVM, Rhino, or Android.
 
+mod browser;
 mod cancel;
 mod compile;
 mod dom;
@@ -22,6 +23,7 @@ mod spec;
 mod store;
 mod task;
 
+pub use browser::{BrowserBroker, BrowserHandshakeQueue, BrowserHandshakeRequest};
 pub use cancel::CancelToken;
 pub use compile::{
     Capability, CompileReport, CompiledRssSource, CompiledSource, Issue, IssueKind, RunMode,

@@ -381,10 +381,10 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                         return json!({"ok": false, "error": "browser capability is not configured"})
                             .to_string();
                     };
-                    let Some(browser) = state.host.browser() else {
+                    if !state.host.has_browser() {
                         return json!({"ok": false, "error": "browser capability is not configured"})
                             .to_string();
-                    };
+                    }
                     if crate::cancel::is_cancelled() {
                         return json!({"ok": false, "error": "operation cancelled", "body": ""})
                             .to_string();
@@ -398,14 +398,6 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                             .to_string();
                     }
                     let has_script = !script.trim().is_empty();
-                    let source_url = Some(state.source.book_source_url.clone());
-                    crate::event::browser_started(
-                        &state.host,
-                        source_url.clone(),
-                        &url,
-                        false,
-                        has_script,
-                    );
                     let request = BrowserRequest {
                         headers: state.http.request_headers_for(&url),
                         url: url.clone(),
@@ -414,8 +406,12 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                         cancel: crate::cancel::current(),
                         ..Default::default()
                     };
-                    let rendered = browser.render(request);
-                    crate::event::browser_finished(&state.host, source_url, &url, &rendered);
+                    let rendered = crate::browser::browser_request(
+                        &state.host,
+                        Some(state.source.book_source_url.clone()),
+                        request,
+                        false,
+                    );
                     match rendered {
                         Ok(response) => {
                             let final_url = if response.final_url.trim().is_empty() {
@@ -455,10 +451,10 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                         return json!({"ok": false, "error": "browser capability is not configured"})
                             .to_string();
                     };
-                    let Some(browser) = state.host.browser() else {
+                    if !state.host.has_browser() {
                         return json!({"ok": false, "error": "browser capability is not configured"})
                             .to_string();
-                    };
+                    }
                     if crate::cancel::is_cancelled() {
                         return json!({"ok": false, "error": "operation cancelled", "body": ""})
                             .to_string();
@@ -471,14 +467,6 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                         return json!({"ok": false, "error": "operation cancelled", "body": ""})
                             .to_string();
                     }
-                    let source_url = Some(state.source.book_source_url.clone());
-                    crate::event::browser_started(
-                        &state.host,
-                        source_url.clone(),
-                        &url,
-                        true,
-                        false,
-                    );
                     let request = BrowserRequest {
                         headers: state.http.request_headers_for(&url),
                         url: url.clone(),
@@ -488,8 +476,12 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                         cancel: crate::cancel::current(),
                         ..Default::default()
                     };
-                    let opened = browser.open(request);
-                    crate::event::browser_finished(&state.host, source_url, &url, &opened);
+                    let opened = crate::browser::browser_request(
+                        &state.host,
+                        Some(state.source.book_source_url.clone()),
+                        request,
+                        true,
+                    );
                     match opened {
                         Ok(response) => {
                             let final_url = if response.final_url.trim().is_empty() {
@@ -527,16 +519,15 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                     return json!({"ok": false, "error": "browser capability is not configured"})
                         .to_string();
                 };
-                let Some(browser) = state.host.browser() else {
+                if !state.host.has_browser() {
                     return json!({"ok": false, "error": "browser capability is not configured"})
                         .to_string();
-                };
-                crate::event::verification_requested(
+                }
+                match crate::browser::browser_verification_code(
                     &state.host,
                     Some(state.source.book_source_url.clone()),
                     &image_url,
-                );
-                match browser.verification_code(&image_url) {
+                ) {
                     Ok(code) => json!({"ok": true, "code": code}).to_string(),
                     Err(error) => json!({"ok": false, "error": error.to_string()}).to_string(),
                 }

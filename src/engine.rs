@@ -59,6 +59,22 @@ impl Config {
         self
     }
 
+    pub fn with_browser_broker(
+        mut self,
+        broker: std::sync::Arc<dyn crate::browser::BrowserBroker>,
+    ) -> Self {
+        self.host = self.host.with_browser_broker(broker);
+        self
+    }
+
+    pub fn with_browser_queue(
+        mut self,
+        queue: std::sync::Arc<crate::browser::BrowserHandshakeQueue>,
+    ) -> Self {
+        self.host = self.host.with_browser_queue(queue);
+        self
+    }
+
     pub fn with_variable_store(
         mut self,
         store: std::sync::Arc<dyn crate::store::VariableStore>,
@@ -230,33 +246,33 @@ impl CompiledSource {
         crate::cancel::check()?;
         let raw_hex = spec.response_type.is_some();
         let mut fetched = if spec.web_view {
-            let browser = self.host.browser().ok_or_else(|| Error::UnsupportedRule {
-                rule: "webView".to_string(),
-                reason: "webView requests require a host BrowserCapability".to_string(),
-            })?;
+            if !self.host.has_browser() {
+                return Err(Error::UnsupportedRule {
+                    rule: "webView".to_string(),
+                    reason: "webView requests require a host BrowserCapability or BrowserBroker"
+                        .to_string(),
+                });
+            }
             crate::cancel::check()?;
             self.http.acquire_rate_limit()?;
             crate::cancel::check()?;
             let mut browser_headers = self.http.request_headers_for(&url);
             browser_headers.extend(headers.clone());
-            let source_url = Some(self.source.book_source_url.clone());
-            let has_script = spec
-                .web_js
-                .as_deref()
-                .is_some_and(|script| !script.trim().is_empty());
-            crate::event::browser_started(&self.host, source_url.clone(), &url, false, has_script);
-            let response_result = browser.render(BrowserRequest {
-                url: url.clone(),
-                method: Some(method.clone()),
-                headers: browser_headers,
-                body: body.clone(),
-                script: spec.web_js.clone(),
-                timeout_ms: spec.timeout_ms,
-                cancel: crate::cancel::current(),
-                ..Default::default()
-            });
-            crate::event::browser_finished(&self.host, source_url, &url, &response_result);
-            let response = response_result?;
+            let response = crate::browser::browser_request(
+                &self.host,
+                Some(self.source.book_source_url.clone()),
+                BrowserRequest {
+                    url: url.clone(),
+                    method: Some(method.clone()),
+                    headers: browser_headers,
+                    body: body.clone(),
+                    script: spec.web_js.clone(),
+                    timeout_ms: spec.timeout_ms,
+                    cancel: crate::cancel::current(),
+                    ..Default::default()
+                },
+                false,
+            )?;
             crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
                 url
@@ -862,39 +878,33 @@ impl CompiledSource {
             spec.charset.as_deref(),
         );
         if spec.web_view {
-            let browser = self.host.browser().ok_or_else(|| Error::UnsupportedRule {
-                rule: "webView".to_string(),
-                reason: "webView requests require a host BrowserCapability".to_string(),
-            })?;
+            if !self.host.has_browser() {
+                return Err(Error::UnsupportedRule {
+                    rule: "webView".to_string(),
+                    reason: "webView requests require a host BrowserCapability or BrowserBroker"
+                        .to_string(),
+                });
+            }
             crate::cancel::check()?;
             self.http.acquire_rate_limit()?;
             crate::cancel::check()?;
             let mut browser_headers = self.http.request_headers_for(&resolved);
             browser_headers.extend(headers.clone());
-            let source_url = Some(self.source.book_source_url.clone());
-            let has_script = spec
-                .web_js
-                .as_deref()
-                .is_some_and(|script| !script.trim().is_empty());
-            crate::event::browser_started(
+            let response = crate::browser::browser_request(
                 &self.host,
-                source_url.clone(),
-                &resolved,
+                Some(self.source.book_source_url.clone()),
+                BrowserRequest {
+                    url: resolved.clone(),
+                    method: Some(method),
+                    headers: browser_headers,
+                    body,
+                    script: spec.web_js.clone(),
+                    timeout_ms: spec.timeout_ms,
+                    cancel: crate::cancel::current(),
+                    ..Default::default()
+                },
                 false,
-                has_script,
-            );
-            let response_result = browser.render(BrowserRequest {
-                url: resolved.clone(),
-                method: Some(method),
-                headers: browser_headers,
-                body,
-                script: spec.web_js.clone(),
-                timeout_ms: spec.timeout_ms,
-                cancel: crate::cancel::current(),
-                ..Default::default()
-            });
-            crate::event::browser_finished(&self.host, source_url, &resolved, &response_result);
-            let response = response_result?;
+            )?;
             crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
                 resolved

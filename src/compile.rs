@@ -408,6 +408,113 @@ impl CompiledSource {
         f(self)
     }
 
+    /// Current Legado source variable (source.getVariable).
+    pub fn source_variable(&self) -> Option<String> {
+        self.variables.get(
+            &crate::store::source_namespace(&self.source.book_source_url),
+            "__source_variable",
+        )
+    }
+
+    /// Set the Legado source variable (source.setVariable(value)).
+    pub fn set_source_variable(&self, value: &str) {
+        self.variables.set(
+            &crate::store::source_namespace(&self.source.book_source_url),
+            "__source_variable",
+            value,
+        );
+    }
+
+    /// Read a source key/value entry (source.get(key)).
+    pub fn source_get(&self, key: &str) -> Option<String> {
+        self.variables.get(
+            &crate::store::source_namespace(&self.source.book_source_url),
+            &format!("__source_kv:{key}"),
+        )
+    }
+
+    /// Write a source key/value entry (source.put(key, value)).
+    pub fn source_put(&self, key: &str, value: &str) {
+        self.variables.set(
+            &crate::store::source_namespace(&self.source.book_source_url),
+            &format!("__source_kv:{key}"),
+            value,
+        );
+    }
+
+    /// Remove a source key/value entry.
+    pub fn source_remove(&self, key: &str) -> bool {
+        self.variables.remove(
+            &crate::store::source_namespace(&self.source.book_source_url),
+            &format!("__source_kv:{key}"),
+        )
+    }
+
+    /// Read a book-scoped variable (book.getVariable(key)).
+    pub fn book_variable(&self, book_url: &str, key: &str) -> Option<String> {
+        self.variables.get(
+            &crate::store::book_namespace(&self.source.book_source_url, book_url),
+            key,
+        )
+    }
+
+    /// Write a book-scoped variable (book.putVariable(key, value)).
+    pub fn set_book_variable(&self, book_url: &str, key: &str, value: &str) {
+        self.variables.set(
+            &crate::store::book_namespace(&self.source.book_source_url, book_url),
+            key,
+            value,
+        );
+    }
+
+    /// Remove a book-scoped variable.
+    pub fn remove_book_variable(&self, book_url: &str, key: &str) -> bool {
+        self.variables.remove(
+            &crate::store::book_namespace(&self.source.book_source_url, book_url),
+            key,
+        )
+    }
+
+    /// Read a chapter-scoped variable (chapter.getVariable(key)).
+    pub fn chapter_variable(&self, chapter_url: &str, key: &str) -> Option<String> {
+        self.variables.get(
+            &crate::store::chapter_namespace(&self.source.book_source_url, chapter_url),
+            key,
+        )
+    }
+
+    /// Write a chapter-scoped variable (chapter.putVariable(key, value)).
+    pub fn set_chapter_variable(&self, chapter_url: &str, key: &str, value: &str) {
+        self.variables.set(
+            &crate::store::chapter_namespace(&self.source.book_source_url, chapter_url),
+            key,
+            value,
+        );
+    }
+
+    /// Remove a chapter-scoped variable.
+    pub fn remove_chapter_variable(&self, chapter_url: &str, key: &str) -> bool {
+        self.variables.remove(
+            &crate::store::chapter_namespace(&self.source.book_source_url, chapter_url),
+            key,
+        )
+    }
+
+    /// Cookie header currently stored for a URL.
+    pub fn cookie_header(&self, url: &str) -> String {
+        self.http.cookie_get(url)
+    }
+
+    /// Store a cookie for a URL in the active session/cookie store.
+    pub fn set_cookie(&self, url: &str, cookie: &str) -> bool {
+        self.http.cookie_set(url, cookie)
+    }
+
+    /// Clear cookies for a URL when the configured store/transport supports it.
+    pub fn clear_cookies(&self, url: &str) -> bool {
+        self.http.cookie_clear(url)
+    }
+
     /// Read a source-scoped cache entry from the configured CacheStore.
     pub fn cache_get(&self, key: &str) -> Option<String> {
         self.cache.get(

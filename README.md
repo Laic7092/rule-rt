@@ -78,13 +78,21 @@ search / info / toc / content
 - Formal host capability bridge (`HostBridge`):
   - `HttpTransport` replaces the built-in `reqwest` transport for custom
     networking/signing/offline cache/session management
-  - `BrowserCapability` handles `webView` URLs, `java.webView`,
+  - `BrowserCapability` handles synchronous `webView` URLs, `java.webView`,
     `java.startBrowser*/Await`, and `java.getVerificationCode`
+  - `BrowserBroker` / `BrowserHandshakeQueue` support asynchronous WebView
+    handshakes with request IDs, polling/cancellation/timeout, and host-side
+    completion from UI/WebView event loops
   - browser/login rendering stays in the host; the engine only exposes
     capability requests and accepts rendered HTML/cookies/results back
   - injectable persistence: `VariableStore` (source/book/chapter variables),
     `CacheStore` (TTL/LRU memory default), `CookieStore` (shared HTTP/browser
     session cookies)
+  - public host APIs on `CompiledSource` / `CompiledRssSource`:
+    `source_variable` / `set_source_variable`, `source_get` / `source_put` /
+    `source_remove`, book/chapter variable accessors, `cookie_header` /
+    `set_cookie` / `clear_cookies`, and `cache_get` / `cache_set` /
+    `cache_remove`
   - structured `EventSink` / `EngineEvent` stream for HTTP and browser
     start/finish, JS logs, progress, verification requests, and warnings
 - `CompiledSource::fetch_bytes` fetches raw media/file bytes through the

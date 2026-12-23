@@ -51,6 +51,21 @@ When omitted, the engine uses per-compiled-source in-memory defaults.
   `Set-Cookie` response headers, and persists sessions across compiled source
   instances. `MemoryCookieStore` is available for host use.
 
+`CompiledSource` exposes the stable host-facing APIs for these stores:
+
+- `source_variable` / `set_source_variable` (`source.getVariable/setVariable`)
+- `source_get` / `source_put` / `source_remove` (`source.get/put`)
+- `book_variable` / `set_book_variable` / `remove_book_variable`
+- `chapter_variable` / `set_chapter_variable` / `remove_chapter_variable`
+- `cookie_header` / `set_cookie` / `clear_cookies`
+- `cache_get` / `cache_set` / `cache_remove`
+
+`CompiledRssSource` exposes the source-variable, source KV, cookie, and cache
+equivalents. These methods share the exact namespace/keys used by JS rules, so
+host-side login updates and JS-side reads stay consistent. Clearing cookies
+returns `false` for the default `reqwest` jar; with a `CookieStore` or a host
+transport implementing `HttpTransport::clear_cookies`, it returns `true`.
+
 Response/offline caching remains a transport concern: a custom `HttpTransport`
 can serve cached/offline responses or combine with the engine cache.
 
@@ -86,6 +101,31 @@ final URL, status, headers, and cookies to apply to the source session.
 
 Without a configured `BrowserCapability`, browser-dependent operations return a
 typed `UnsupportedRule` error instead of silently degrading.
+
+## Asynchronous WebView handshake
+
+For UI/WebView event loops that cannot block inside `render`/`open`, configure
+a `BrowserBroker` with `HostBridge::with_browser_broker` or use the built-in
+`BrowserHandshakeQueue` via `with_browser_queue`. The engine generates a stable
+`request_id`, submits a `BrowserHandshakeRequest`, and polls for completion
+while honoring cancellation and optional `timeout_ms`.
+
+```rust
+let queue = Arc::new(BrowserHandshakeQueue::new());
+let config = Config::default().with_browser_queue(queue.clone());
+// Host side, on a UI thread or async bridge:
+if let Some(pending) = queue.next_request_timeout(Duration::from_millis(100)) {
+    queue.complete(&pending.request_id, Ok(response));
+}
+```
+
+- `BrowserBroker::submit/poll/cancel` is the low-level protocol; implement it
+  directly to plug into an existing async WebView framework.
+- `BrowserHandshakeQueue` provides `next_request` /
+  `next_request_timeout` / `complete` / `cancel` for thread-based bridges.
+- `BrowserStarted` and `BrowserFinished` events include the `request_id`.
+- `BrowserBroker::verification_code` can provide `java.getVerificationCode`
+  results; otherwise the sync `BrowserCapability` hook is used.
 
 ## Cancellation and concurrency control
 

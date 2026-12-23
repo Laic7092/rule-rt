@@ -475,6 +475,17 @@ impl HttpSession {
         }
     }
 
+    pub fn cookie_clear(&self, url: &str) -> bool {
+        if let Some(store) = &self.cookie_store {
+            store.clear_cookies(url);
+            return true;
+        }
+        match &self.backend {
+            Backend::Reqwest { .. } => false,
+            Backend::Host(transport) => transport.clear_cookies(url),
+        }
+    }
+
     pub fn cookie_set(&self, url: &str, cookie: &str) -> bool {
         if let Some(store) = &self.cookie_store {
             store.set_cookie(url, cookie);

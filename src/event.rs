@@ -31,12 +31,14 @@ pub enum EngineEvent {
     },
     BrowserStarted {
         source_url: Option<String>,
+        request_id: Option<String>,
         url: String,
         wait_for_user: bool,
         has_script: bool,
     },
     BrowserFinished {
         source_url: Option<String>,
+        request_id: Option<String>,
         url: String,
         status: Option<u16>,
         error: Option<String>,
@@ -81,12 +83,14 @@ pub(crate) fn browser_started(
     url: &str,
     wait_for_user: bool,
     has_script: bool,
+    request_id: Option<&str>,
 ) {
     let sink = host.event_sink();
     emit(
         sink.as_ref(),
         EngineEvent::BrowserStarted {
             source_url,
+            request_id: request_id.map(str::to_string),
             url: url.to_string(),
             wait_for_user,
             has_script,
@@ -99,6 +103,7 @@ pub(crate) fn browser_finished(
     source_url: Option<String>,
     url: &str,
     result: &crate::error::Result<crate::host::BrowserResponse>,
+    request_id: Option<&str>,
 ) {
     let sink = host.event_sink();
     match result {
@@ -106,6 +111,7 @@ pub(crate) fn browser_finished(
             sink.as_ref(),
             EngineEvent::BrowserFinished {
                 source_url,
+                request_id: request_id.map(str::to_string),
                 url: url.to_string(),
                 status: Some(if response.status == 0 {
                     200
@@ -119,6 +125,7 @@ pub(crate) fn browser_finished(
             sink.as_ref(),
             EngineEvent::BrowserFinished {
                 source_url,
+                request_id: request_id.map(str::to_string),
                 url: url.to_string(),
                 status: None,
                 error: Some(error.to_string()),

@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::browser::{BrowserBroker, BrowserHandshakeQueue};
 use crate::error::{Error, Result};
 use crate::event::{EventSink, SharedEventSink};
 use crate::store::{
@@ -56,6 +57,12 @@ pub trait HttpTransport: Send + Sync {
 
     /// Store a cookie for the given URL, used by JS `cookie.setCookie` helpers.
     fn set_cookie(&self, _url: &str, _cookie: &str) -> bool {
+        false
+    }
+
+    /// Clear stored cookies for a URL. Hosts without cookie storage may leave
+    /// the default false return value.
+    fn clear_cookies(&self, _url: &str) -> bool {
         false
     }
 }
@@ -118,6 +125,7 @@ pub trait BrowserCapability: Send + Sync {
 pub struct HostBridge {
     transport: Option<Arc<dyn HttpTransport>>,
     browser: Option<Arc<dyn BrowserCapability>>,
+    browser_broker: Option<Arc<dyn BrowserBroker>>,
     variable_store: Option<SharedVariableStore>,
     cache_store: Option<SharedCacheStore>,
     cookie_store: Option<SharedCookieStore>,
@@ -129,6 +137,7 @@ impl fmt::Debug for HostBridge {
         f.debug_struct("HostBridge")
             .field("has_transport", &self.transport.is_some())
             .field("has_browser", &self.browser.is_some())
+            .field("has_browser_broker", &self.browser_broker.is_some())
             .field("has_variable_store", &self.variable_store.is_some())
             .field("has_cache_store", &self.cache_store.is_some())
             .field("has_cookie_store", &self.cookie_store.is_some())
@@ -149,6 +158,18 @@ impl HostBridge {
 
     pub fn with_browser(mut self, browser: Arc<dyn BrowserCapability>) -> Self {
         self.browser = Some(browser);
+        self
+    }
+
+    /// Supply an asynchronous browser/WebView broker.
+    pub fn with_browser_broker(mut self, broker: Arc<dyn BrowserBroker>) -> Self {
+        self.browser_broker = Some(broker);
+        self
+    }
+
+    /// Supply a ready-made async queue broker.
+    pub fn with_browser_queue(mut self, queue: Arc<BrowserHandshakeQueue>) -> Self {
+        self.browser_broker = Some(queue);
         self
     }
 
@@ -184,12 +205,16 @@ impl HostBridge {
         self.browser.clone()
     }
 
+    pub fn browser_broker(&self) -> Option<Arc<dyn BrowserBroker>> {
+        self.browser_broker.clone()
+    }
+
     pub fn has_transport(&self) -> bool {
         self.transport.is_some()
     }
 
     pub fn has_browser(&self) -> bool {
-        self.browser.is_some()
+        self.browser.is_some() || self.browser_broker.is_some()
     }
 
     pub(crate) fn variable_store(&self) -> Option<SharedVariableStore> {

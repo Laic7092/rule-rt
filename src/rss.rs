@@ -30,6 +30,63 @@ impl CompiledRssSource {
         f(self)
     }
 
+    /// Current Legado RSS source variable.
+    pub fn source_variable(&self) -> Option<String> {
+        self.variables.get(
+            &crate::store::source_namespace(&self.source.source_url),
+            "__source_variable",
+        )
+    }
+
+    /// Set the Legado RSS source variable.
+    pub fn set_source_variable(&self, value: &str) {
+        self.variables.set(
+            &crate::store::source_namespace(&self.source.source_url),
+            "__source_variable",
+            value,
+        );
+    }
+
+    /// Read a source key/value entry (source.get(key)).
+    pub fn source_get(&self, key: &str) -> Option<String> {
+        self.variables.get(
+            &crate::store::source_namespace(&self.source.source_url),
+            &format!("__source_kv:{key}"),
+        )
+    }
+
+    /// Write a source key/value entry (source.put(key, value)).
+    pub fn source_put(&self, key: &str, value: &str) {
+        self.variables.set(
+            &crate::store::source_namespace(&self.source.source_url),
+            &format!("__source_kv:{key}"),
+            value,
+        );
+    }
+
+    /// Remove a source key/value entry.
+    pub fn source_remove(&self, key: &str) -> bool {
+        self.variables.remove(
+            &crate::store::source_namespace(&self.source.source_url),
+            &format!("__source_kv:{key}"),
+        )
+    }
+
+    /// Cookie header currently stored for a URL.
+    pub fn cookie_header(&self, url: &str) -> String {
+        self.http.cookie_get(url)
+    }
+
+    /// Store a cookie for a URL in the active session/cookie store.
+    pub fn set_cookie(&self, url: &str, cookie: &str) -> bool {
+        self.http.cookie_set(url, cookie)
+    }
+
+    /// Clear cookies for a URL when the configured store/transport supports it.
+    pub fn clear_cookies(&self, url: &str) -> bool {
+        self.http.cookie_clear(url)
+    }
+
     /// Read a source-scoped cache entry from the configured CacheStore.
     pub fn cache_get(&self, key: &str) -> Option<String> {
         self.cache.get(
@@ -233,33 +290,33 @@ impl CompiledRssSource {
         crate::cancel::check()?;
         let raw_hex = spec.response_type.is_some();
         let mut fetched = if spec.web_view {
-            let browser = self.host.browser().ok_or_else(|| Error::UnsupportedRule {
-                rule: "webView".to_string(),
-                reason: "webView requests require a host BrowserCapability".to_string(),
-            })?;
+            if !self.host.has_browser() {
+                return Err(Error::UnsupportedRule {
+                    rule: "webView".to_string(),
+                    reason: "webView requests require a host BrowserCapability or BrowserBroker"
+                        .to_string(),
+                });
+            }
             crate::cancel::check()?;
             self.http.acquire_rate_limit()?;
             crate::cancel::check()?;
             let mut browser_headers = self.http.request_headers_for(&url);
             browser_headers.extend(headers.clone());
-            let source_url = Some(self.source.source_url.clone());
-            let has_script = spec
-                .web_js
-                .as_deref()
-                .is_some_and(|script| !script.trim().is_empty());
-            crate::event::browser_started(&self.host, source_url.clone(), &url, false, has_script);
-            let response_result = browser.render(BrowserRequest {
-                url: url.clone(),
-                method: Some(method.clone()),
-                headers: browser_headers,
-                body: body.clone(),
-                script: spec.web_js.clone(),
-                timeout_ms: spec.timeout_ms,
-                cancel: crate::cancel::current(),
-                ..Default::default()
-            });
-            crate::event::browser_finished(&self.host, source_url, &url, &response_result);
-            let response = response_result?;
+            let response = crate::browser::browser_request(
+                &self.host,
+                Some(self.source.source_url.clone()),
+                BrowserRequest {
+                    url: url.clone(),
+                    method: Some(method.clone()),
+                    headers: browser_headers,
+                    body: body.clone(),
+                    script: spec.web_js.clone(),
+                    timeout_ms: spec.timeout_ms,
+                    cancel: crate::cancel::current(),
+                    ..Default::default()
+                },
+                false,
+            )?;
             crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
                 url
