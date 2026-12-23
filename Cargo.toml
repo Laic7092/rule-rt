@@ -47,7 +47,7 @@ urlencoding = "2"
 sxd-xpath = "0.4"
 sxd-document = "0.3"
 jsonpath_lib = "0.3"
-rquickjs = { version = "0.7", features = ["futures"], optional = true }
+rquickjs = { package = "quickjs-jit", version = "0.15.1", features = ["futures"], optional = true }
 base64 = "0.22"
 aes = { version = "0.8", optional = true }
 cbc = { version = "0.1", optional = true }
