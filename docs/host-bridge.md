@@ -71,6 +71,17 @@ core. `ruleNextPage` supports both explicit URLs and the literal `PAGE`
 marker, and `nextContentUrl` follows pagination while keeping image/video
 RSS sources on their single media URL contract.
 
+## Review pipeline
+
+When `ruleReview` is present, `CompiledSource` exposes
+`review_rule()`, `review_summary()` / `review_summary_from_body()`,
+`review_detail()` / `review_detail_from_body()`, and
+`review_replies_from_body()`. Detail parsing understands the JSON content
+protocol (`text`, `img`, `audio`, `time`, `replyToId`, `replyToName`,
+`likeCount`, `replyCount`), resolves media/avatar URLs, preserves 64-bit
+numeric IDs, and returns per-rule warnings instead of dropping failures
+silently. Vote/post/delete URLs remain host action templates.
+
 ## Pipeline additions
 
 `CompiledSource::explore_entries()` parses JSON-array or `title::url` explore

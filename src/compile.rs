@@ -9,7 +9,7 @@ use crate::http::HttpSession;
 pub use crate::rule::Capability;
 use crate::rule::{template_contains_js, RegexReplace, RuleIssueKind, RulePlan};
 use crate::spec::{
-    BookInfoRule, BookSource, ContentRule, MediaConfig, RssSource, SearchRule, TocRule,
+    BookInfoRule, BookSource, ContentRule, MediaConfig, ReviewRule, RssSource, SearchRule, TocRule,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -88,6 +88,7 @@ pub struct CompiledSource {
     pub(crate) info: Option<InfoPlan>,
     pub(crate) toc: Option<TocPlan>,
     pub(crate) content: Option<ContentPlan>,
+    pub(crate) review: Option<ReviewPlan>,
 }
 
 #[derive(Clone)]
@@ -132,6 +133,28 @@ pub(crate) struct TocPlan {
     pub is_vip: Option<RulePlan>,
     pub is_pay: Option<RulePlan>,
     pub next_toc_url: Option<RulePlan>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ReviewPlan {
+    pub rule: ReviewRule,
+    pub summary_list: Option<RulePlan>,
+    pub summary_paragraph_index: Option<RulePlan>,
+    pub summary_paragraph_data: Option<RulePlan>,
+    pub summary_count: Option<RulePlan>,
+    pub detail_list: Option<RulePlan>,
+    pub detail_id: Option<RulePlan>,
+    pub detail_avatar: Option<RulePlan>,
+    pub detail_name: Option<RulePlan>,
+    pub detail_badge: Option<RulePlan>,
+    pub detail_content: Option<RulePlan>,
+    pub detail_next_page: Option<RulePlan>,
+    pub reply_list: Option<RulePlan>,
+    pub reply_id: Option<RulePlan>,
+    pub reply_avatar: Option<RulePlan>,
+    pub reply_name: Option<RulePlan>,
+    pub reply_badge: Option<RulePlan>,
+    pub reply_content: Option<RulePlan>,
 }
 
 pub(crate) struct ContentPlan {
@@ -193,13 +216,20 @@ pub(crate) fn compile_source(
                 .to_string(),
         });
     }
-    if source.rule_review.is_some() {
-        issues.push(Issue {
-            field: "ruleReview".to_string(),
-            kind: IssueKind::IgnoredField,
-            message: "ruleReview/comment rules are not part of the native MVP".to_string(),
-        });
-    }
+    let review = match source.rule_review.as_ref() {
+        Some(value) => match parse_review_rule(value) {
+            Some(rule) => Some(compile_review_plan(&rule, &mut issues, &mut capabilities)),
+            None => {
+                issues.push(Issue {
+                    field: "ruleReview".to_string(),
+                    kind: IssueKind::InvalidRule,
+                    message: "ruleReview must be an object or JSON string object".to_string(),
+                });
+                None
+            }
+        },
+        None => None,
+    };
 
     let search = source.rule_search.clone().map(|rule| {
         compile_search_plan(
@@ -347,6 +377,7 @@ pub(crate) fn compile_source(
         info,
         toc,
         content,
+        review,
     })
 }
 
@@ -575,6 +606,53 @@ pub(crate) fn compile_rss_source(
         cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         plan,
     })
+}
+
+fn parse_review_rule(value: &serde_json::Value) -> Option<ReviewRule> {
+    match value {
+        serde_json::Value::Object(_) => serde_json::from_value(value.clone()).ok(),
+        serde_json::Value::String(text) => serde_json::from_str(text).ok(),
+        _ => None,
+    }
+}
+
+fn compile_review_plan(
+    rule: &ReviewRule,
+    issues: &mut Vec<Issue>,
+    capabilities: &mut BTreeSet<Capability>,
+) -> ReviewPlan {
+    let mut compile = |rule: Option<&str>, field: &str| {
+        compile_opt(rule, &format!("ruleReview.{field}"), issues, capabilities)
+    };
+    ReviewPlan {
+        rule: rule.clone(),
+        summary_list: compile(rule.summary_list_rule.as_deref(), "summaryListRule"),
+        summary_paragraph_index: compile(
+            rule.summary_paragraph_index_rule.as_deref(),
+            "summaryParagraphIndexRule",
+        ),
+        summary_paragraph_data: compile(
+            rule.summary_paragraph_data_rule.as_deref(),
+            "summaryParagraphDataRule",
+        ),
+        summary_count: compile(rule.summary_count_rule.as_deref(), "summaryCountRule"),
+        detail_list: compile(rule.detail_list_rule.as_deref(), "detailListRule"),
+        detail_id: compile(rule.detail_id_rule.as_deref(), "detailIdRule"),
+        detail_avatar: compile(rule.detail_avatar_rule.as_deref(), "detailAvatarRule"),
+        detail_name: compile(rule.detail_name_rule.as_deref(), "detailNameRule"),
+        detail_badge: compile(rule.detail_badge_rule.as_deref(), "detailBadgeRule"),
+        detail_content: compile(rule.detail_content_rule.as_deref(), "detailContentRule"),
+        detail_next_page: compile(
+            rule.review_detail_next_page_url.as_deref(),
+            "reviewDetailNextPageUrl",
+        ),
+        reply_list: compile(rule.reply_list_rule.as_deref(), "replyListRule"),
+        reply_id: compile(rule.reply_id_rule.as_deref(), "replyIdRule"),
+        reply_avatar: compile(rule.reply_avatar_rule.as_deref(), "replyAvatarRule"),
+        reply_name: compile(rule.reply_name_rule.as_deref(), "replyNameRule"),
+        reply_badge: compile(rule.reply_badge_rule.as_deref(), "replyBadgeRule"),
+        reply_content: compile(rule.reply_content_rule.as_deref(), "replyContentRule"),
+    }
 }
 
 fn compile_search_plan(

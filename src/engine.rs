@@ -102,7 +102,7 @@ impl Engine {
 }
 
 impl CompiledSource {
-    fn runtime(
+    pub(crate) fn runtime(
         &self,
         key: Option<&str>,
         page: i32,
@@ -124,7 +124,7 @@ impl CompiledSource {
         .enter()
     }
 
-    fn operation_vars(
+    pub(crate) fn operation_vars(
         &self,
         key: Option<&str>,
         page: i32,
@@ -159,7 +159,7 @@ impl CompiledSource {
         vars
     }
 
-    fn apply_puts(
+    pub(crate) fn apply_puts(
         &self,
         rule: &RulePlan,
         item: &Item<'_>,
@@ -174,7 +174,7 @@ impl CompiledSource {
         Ok(())
     }
 
-    fn fetch_url(
+    pub(crate) fn fetch_url(
         &self,
         raw_url: &str,
         base: &Url,
@@ -900,7 +900,7 @@ impl CompiledSource {
         Ok(books)
     }
 
-    fn eval_field(
+    pub(crate) fn eval_field(
         &self,
         rule: &Option<RulePlan>,
         item: &Item<'_>,
@@ -918,7 +918,7 @@ impl CompiledSource {
             .filter(|value| !value.is_empty()))
     }
 
-    fn eval_on_body(
+    pub(crate) fn eval_on_body(
         &self,
         rule: &Option<RulePlan>,
         body: &ParsedBody,
@@ -937,14 +937,14 @@ impl CompiledSource {
             .filter(|value| !value.is_empty()))
     }
 
-    fn field_base(&self, final_url: &str) -> Url {
+    pub(crate) fn field_base(&self, final_url: &str) -> Url {
         if self.source.load_with_base_url.unwrap_or(false) {
             return self.source_base.clone();
         }
         Url::parse(final_url).unwrap_or_else(|_| self.source_base.clone())
     }
 
-    fn resolve_url_string(&self, base: &Url, value: &str) -> String {
+    pub(crate) fn resolve_url_string(&self, base: &Url, value: &str) -> String {
         let value = value.trim();
         if value.is_empty() {
             return String::new();

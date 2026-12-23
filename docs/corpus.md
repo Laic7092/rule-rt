@@ -93,6 +93,8 @@ These are durable engine behaviors, not sample-specific results:
 - raw byte fetch through `fetch_bytes()`
 - `ContentOutcome.media` descriptors for audio/image/video and `download_resources()` for file sources
 - `media_config()` exposes image style/decode/pay/cover-decode hints to the host
+- RSS source compilation, default RSS/Atom XML parsing, category/feed rules, and content pagination
+- `ruleReview` summary/detail/reply parsing with the JSON content protocol and per-rule warnings
 
 ## Known remaining gaps
 
@@ -103,3 +105,5 @@ These are durable engine behaviors, not sample-specific results:
 - live sites protected by browser challenges or dynamically injected content
 - `loginCheckJs` / `loginUrl` are host-owned and reported as ignored; they are
   not executed by the engine
+- review vote/post/delete actions remain host-owned URL templates (review
+  parsing itself is implemented)

@@ -109,6 +109,15 @@ search / info / toc / content
   - `content(article)` with `ruleContent` and `nextContentUrl` pagination,
     preserving the single-page media contract for image/video RSS sources
   - `rssArticle` is available to RSS JavaScript rules
+- Review/comment pipeline (`ruleReview`):
+  - `review_summary()` / `review_summary_from_body()` parse paragraph summary
+    counts and keys from JSON or JS rule arrays
+  - `review_detail()` / `review_detail_from_body()` parse detail items,
+    nested replies, badges, and the JSON content protocol (text, media URLs,
+    reply target, time, counts)
+  - `review_replies_from_body()` parses standalone reply pages
+  - review rules compile into the same native/JS rule core and report issues
+    per field
 - Media descriptors for host rendering/playback:
   - `bookSourceType=1` audio, `2` image/comic, `4` video produce
     `ContentOutcome.media` resources with resolved URLs, request headers and
@@ -154,7 +163,6 @@ search / info / toc / content
   bridge and media descriptors
 - browser/WebView rules fail explicitly when no `BrowserCapability` is
   configured
-- `ruleReview` is reported as ignored
 - `loginCheckJs` and `loginUrl` are host-owned and reported as ignored;
   `coverDecodeJs` is exposed through `media_config()` for the host
 - arbitrary Java reflection / `Packages.*` outside the compact bridge

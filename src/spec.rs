@@ -240,6 +240,98 @@ pub struct RssFeed {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
+pub struct ReviewRule {
+    pub review_url: Option<String>,
+    pub avatar_rule: Option<String>,
+    pub content_rule: Option<String>,
+    pub post_time_rule: Option<String>,
+    pub review_quote_url: Option<String>,
+    pub vote_up_url: Option<String>,
+    pub vote_down_url: Option<String>,
+    pub post_review_url: Option<String>,
+    pub post_quote_url: Option<String>,
+    pub delete_url: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub enabled: Option<bool>,
+    pub review_summary_url: Option<String>,
+    pub summary_list_rule: Option<String>,
+    pub summary_paragraph_index_rule: Option<String>,
+    pub summary_paragraph_data_rule: Option<String>,
+    pub summary_count_rule: Option<String>,
+    pub review_detail_url: Option<String>,
+    pub review_detail_next_page_url: Option<String>,
+    pub detail_list_rule: Option<String>,
+    pub detail_id_rule: Option<String>,
+    pub detail_avatar_rule: Option<String>,
+    pub detail_name_rule: Option<String>,
+    pub detail_badge_rule: Option<String>,
+    pub detail_content_rule: Option<String>,
+    pub reply_list_rule: Option<String>,
+    pub reply_id_rule: Option<String>,
+    pub reply_avatar_rule: Option<String>,
+    pub reply_name_rule: Option<String>,
+    pub reply_badge_rule: Option<String>,
+    pub reply_content_rule: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReviewPageLocals {
+    pub para_index: String,
+    pub para_data: String,
+    pub page: String,
+}
+
+impl ReviewPageLocals {
+    pub fn new(
+        para_index: impl Into<String>,
+        para_data: impl Into<String>,
+        page: impl Into<String>,
+    ) -> Self {
+        Self {
+            para_index: para_index.into(),
+            para_data: para_data.into(),
+            page: page.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReviewSummary {
+    pub counts: std::collections::BTreeMap<i32, i32>,
+    pub keys: std::collections::BTreeMap<i32, String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReviewItem {
+    pub id: Option<String>,
+    pub avatar: Option<String>,
+    pub name: Option<String>,
+    pub reply_to_name: Option<String>,
+    pub badges: Vec<String>,
+    pub content: Option<String>,
+    pub image_url: Option<String>,
+    pub audio_url: Option<String>,
+    pub time: Option<String>,
+    pub like_count: Option<i32>,
+    pub reply_count: Option<i32>,
+    pub replies: Vec<ReviewItem>,
+    pub reply_to_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReviewDetailPage {
+    pub items: Vec<ReviewItem>,
+    pub next_url: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct SearchBook {
     pub name: String,
     pub author: String,

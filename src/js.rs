@@ -1067,7 +1067,8 @@ fn set_input(
         .as_string()
         .and_then(|value| value.to_string().ok())
         .unwrap_or_default();
-    globals.set("input", input_text).map_err(js_err)?;
+    globals.set("input", input_text.clone()).map_err(js_err)?;
+    globals.set("src", input_text).map_err(js_err)?;
     if matches!(input, JsInput::Json(_)) {
         eval_raw(
             ctx,
