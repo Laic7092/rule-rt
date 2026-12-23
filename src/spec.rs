@@ -130,6 +130,114 @@ pub struct ContentRule {
     pub pay_action: Option<String>,
 }
 
+fn default_rss_group() -> String {
+    "默认分组".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RssSource {
+    pub source_url: String,
+    pub source_name: String,
+    pub source_icon: String,
+    pub source_group: Option<String>,
+    pub source_comment: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub enable_read_record: Option<bool>,
+    pub variable_comment: Option<String>,
+    pub js_lib: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub enabled_cookie_jar: Option<bool>,
+    pub concurrent_rate: Option<String>,
+    pub header: Option<String>,
+    pub login_url: Option<String>,
+    pub login_ui: Option<String>,
+    pub login_check_js: Option<String>,
+    pub cover_decode_js: Option<String>,
+    pub sort_url: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub single_url: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    pub article_style: Option<i32>,
+    pub rule_articles: Option<String>,
+    pub rule_next_page: Option<String>,
+    pub rule_title: Option<String>,
+    pub rule_pub_date: Option<String>,
+    pub rule_description: Option<String>,
+    pub rule_image: Option<String>,
+    pub rule_link: Option<String>,
+    pub rule_content: Option<String>,
+    pub next_content_url: Option<String>,
+    pub content_whitelist: Option<String>,
+    pub content_blacklist: Option<String>,
+    pub should_override_url_loading: Option<String>,
+    pub style: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub enable_js: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub load_with_base_url: Option<bool>,
+    pub inject_js: Option<String>,
+    pub preload_js: Option<String>,
+    pub start_html: Option<String>,
+    pub start_style: Option<String>,
+    pub start_js: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub show_web_log: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub last_update_time: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    pub custom_order: Option<i32>,
+    #[serde(rename = "type", default, deserialize_with = "de_opt_i32")]
+    pub rss_type: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub preload: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub cache_first: Option<bool>,
+    pub search_url: Option<String>,
+}
+
+impl RssSource {
+    pub fn rss_type(&self) -> i32 {
+        self.rss_type.unwrap_or(0)
+    }
+
+    pub fn base_url(&self) -> Result<url::Url, url::ParseError> {
+        url::Url::parse(self.source_url.trim())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RssArticle {
+    pub origin: String,
+    pub sort: String,
+    pub title: String,
+    pub order: i64,
+    pub link: String,
+    pub pub_date: Option<String>,
+    pub description: Option<String>,
+    pub content: Option<String>,
+    pub image: Option<String>,
+    #[serde(default = "default_rss_group")]
+    pub group: String,
+    pub read: bool,
+    pub variable: Option<String>,
+    #[serde(rename = "type")]
+    pub article_type: i32,
+    pub dur_pos: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RssFeed {
+    pub articles: Vec<RssArticle>,
+    pub next_url: Option<String>,
+    pub truncated: bool,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SearchBook {

@@ -60,6 +60,17 @@ downloads it:
   transport (including source headers/cookies) when the host wants the engine to
   perform the request
 
+## RSS pipeline
+
+`Engine::compile_rss_json` / `compile_rss` compile an upstream `RssSource`
+into `CompiledRssSource`. It exposes `sort_entries()`, `articles()`,
+`articles_for_entry()`, and `content(article)`. When `ruleArticles` is empty,
+the built-in parser extracts RSS `item` / Atom `entry` fields from XML; when
+rules are present, list and field rules run through the same native/JS rule
+core. `ruleNextPage` supports both explicit URLs and the literal `PAGE`
+marker, and `nextContentUrl` follows pagination while keeping image/video
+RSS sources on their single media URL contract.
+
 ## Pipeline additions
 
 `CompiledSource::explore_entries()` parses JSON-array or `title::url` explore

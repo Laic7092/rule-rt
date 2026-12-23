@@ -65,14 +65,29 @@ impl HttpSession {
         proxy: Option<&str>,
         host: &HostBridge,
     ) -> Result<Self> {
-        let header_js = source
-            .header
-            .as_deref()
-            .and_then(crate::rule::extract_js_script);
+        Self::new_from_parts(
+            source.header.as_deref(),
+            source.enabled_cookie_jar,
+            &source.book_source_url,
+            timeout,
+            proxy,
+            host,
+        )
+    }
+
+    pub(crate) fn new_from_parts(
+        header: Option<&str>,
+        enabled_cookie_jar: Option<bool>,
+        source_url: &str,
+        timeout: Duration,
+        proxy: Option<&str>,
+        host: &HostBridge,
+    ) -> Result<Self> {
+        let header_js = header.and_then(crate::rule::extract_js_script);
         let mut default_headers = if header_js.is_some() {
             HashMap::new()
         } else {
-            parse_source_headers(source)
+            parse_source_headers(header)
         };
         default_headers
             .entry("User-Agent".to_string())
@@ -89,7 +104,7 @@ impl HttpSession {
         let backend = if let Some(transport) = host.transport() {
             Backend::Host(transport)
         } else {
-            let cookie_enabled = source.enabled_cookie_jar.unwrap_or(true);
+            let cookie_enabled = enabled_cookie_jar.unwrap_or(true);
             let jar = cookie_enabled.then(|| Arc::new(Jar::default()));
             let proxy = proxy.map(str::to_string);
             let mut headers = HeaderMap::new();
@@ -135,7 +150,7 @@ impl HttpSession {
             backend,
             default_headers,
             header_js,
-            source_url: source.book_source_url.clone(),
+            source_url: source_url.to_string(),
             default_timeout: timeout,
         })
     }
@@ -383,14 +398,9 @@ fn header_value<'a>(headers: &'a HashMap<String, String>, needle: &str) -> Optio
         .map(|(_, value)| value.as_str())
 }
 
-fn parse_source_headers(source: &BookSource) -> HashMap<String, String> {
+fn parse_source_headers(header: Option<&str>) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Some(raw) = source
-        .header
-        .as_deref()
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-    else {
+    let Some(raw) = header.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return map;
     };
     let value: serde_json::Value = match serde_json::from_str(raw) {

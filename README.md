@@ -86,7 +86,7 @@ search / info / toc / content
   active transport (with source headers/cookies)
 - Legado URL options after `,`: `method`, `headers`, `body`, `charset`,
   `retry`, `timeout`, `bodyJs`; charset-aware query/form encoding; `<1,2,3>`
-  page templates; `webView: true` is reported as unsupported
+  page templates; `webView: true` routes through the host `BrowserCapability`
 - Dynamic source `header` rules (`<js>` / `@js:`) evaluated per request
 - Rule templates: `{{...}}` rule/JS interpolation, `@put:{...}` / `@get:{key}`
   variables, `@@` forced default CSS rule
@@ -102,6 +102,13 @@ search / info / toc / content
   (10-page cap with `nextUrl` and `truncated` report)
 - `explore_entries()` / `explore(entry, page)` for JSON and `title::url`
   explore categories, including `{{page}}` and URL options
+- RSS source pipeline (`compile_rss_json` / `compile_rss`):
+  - `CompiledRssSource::sort_entries()` for RSS categories
+  - `articles()` / `articles_for_entry()` for rule-based feeds and the
+    built-in RSS/Atom XML parser
+  - `content(article)` with `ruleContent` and `nextContentUrl` pagination,
+    preserving the single-page media contract for image/video RSS sources
+  - `rssArticle` is available to RSS JavaScript rules
 - Media descriptors for host rendering/playback:
   - `bookSourceType=1` audio, `2` image/comic, `4` video produce
     `ContentOutcome.media` resources with resolved URLs, request headers and

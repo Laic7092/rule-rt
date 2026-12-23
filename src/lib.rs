@@ -12,10 +12,13 @@ mod host;
 mod http;
 mod js;
 mod request;
+mod rss;
 mod rule;
 mod spec;
 
-pub use compile::{Capability, CompileReport, CompiledSource, Issue, IssueKind, RunMode};
+pub use compile::{
+    Capability, CompileReport, CompiledRssSource, CompiledSource, Issue, IssueKind, RunMode,
+};
 pub use dom::{Item, ParsedBody};
 pub use engine::{Config, Engine};
 pub use error::{Error, Result};
@@ -26,5 +29,6 @@ pub use host::{
 pub use http::FetchedBytes;
 pub use spec::{
     Book, BookInfoRule, BookSource, Chapter, ContentOutcome, ContentRule, ExploreEntry,
-    MediaConfig, MediaKind, MediaResource, SearchBook, SearchRule, TocOutcome, TocRule,
+    MediaConfig, MediaKind, MediaResource, RssArticle, RssFeed, RssSource, SearchBook, SearchRule,
+    TocOutcome, TocRule,
 };

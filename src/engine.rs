@@ -82,6 +82,23 @@ impl Engine {
             self.config.host.clone(),
         )
     }
+
+    pub fn compile_rss_json(&self, raw: &str) -> Result<crate::compile::CompiledRssSource> {
+        let source = serde_json::from_str(raw)?;
+        self.compile_rss(source)
+    }
+
+    pub fn compile_rss(
+        &self,
+        source: crate::spec::RssSource,
+    ) -> Result<crate::compile::CompiledRssSource> {
+        crate::compile::compile_rss_source(
+            source,
+            self.config.timeout,
+            self.config.proxy.as_deref(),
+            self.config.host.clone(),
+        )
+    }
 }
 
 impl CompiledSource {
@@ -102,6 +119,7 @@ impl CompiledSource {
             page,
             book: book.cloned(),
             chapter: chapter.cloned(),
+            rss_article: None,
         }
         .enter()
     }

@@ -18,7 +18,7 @@ use crate::error::{Error, Result};
 use crate::host::{BrowserRequest, HostBridge};
 use crate::http::HttpSession;
 use crate::rule::RulePlan;
-use crate::spec::{Book, BookSource, Chapter};
+use crate::spec::{Book, BookSource, Chapter, RssArticle};
 
 #[derive(Clone)]
 pub struct RuntimeState {
@@ -31,6 +31,7 @@ pub struct RuntimeState {
     pub page: i32,
     pub book: Option<Book>,
     pub chapter: Option<Chapter>,
+    pub rss_article: Option<RssArticle>,
 }
 
 pub struct RuntimeGuard {
@@ -1021,6 +1022,12 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
         globals
             .set("__chapterInfo", chapter_value)
             .map_err(js_err)?;
+        let rss_json = serde_json::to_value(state.rss_article.clone().unwrap_or_default())
+            .unwrap_or_else(|_| json!({}));
+        let rss_value: JsValue = ctx
+            .json_parse(rss_json.to_string())
+            .map_err(|error| Error::Js(error.to_string()))?;
+        globals.set("__rssArticleInfo", rss_value).map_err(js_err)?;
         globals
             .set("__key", state.key.clone().unwrap_or_default())
             .map_err(js_err)?;

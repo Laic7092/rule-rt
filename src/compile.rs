@@ -8,7 +8,9 @@ use crate::host::HostBridge;
 use crate::http::HttpSession;
 pub use crate::rule::Capability;
 use crate::rule::{template_contains_js, RegexReplace, RuleIssueKind, RulePlan};
-use crate::spec::{BookInfoRule, BookSource, ContentRule, MediaConfig, SearchRule, TocRule};
+use crate::spec::{
+    BookInfoRule, BookSource, ContentRule, MediaConfig, RssSource, SearchRule, TocRule,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +45,33 @@ pub struct CompileReport {
     pub mode: RunMode,
     pub capabilities: Vec<Capability>,
     pub issues: Vec<Issue>,
+}
+
+pub struct CompiledRssSource {
+    pub(crate) source: RssSource,
+    pub(crate) source_projection: BookSource,
+    pub(crate) source_base: url::Url,
+    pub(crate) report: CompileReport,
+    pub(crate) http: HttpSession,
+    pub(crate) host: HostBridge,
+    pub(crate) variables:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub(crate) cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub(crate) plan: RssPlan,
+}
+
+#[derive(Clone)]
+pub(crate) struct RssPlan {
+    pub articles: Option<RulePlan>,
+    pub reverse: bool,
+    pub next_page: Option<RulePlan>,
+    pub title: Option<RulePlan>,
+    pub pub_date: Option<RulePlan>,
+    pub description: Option<RulePlan>,
+    pub image: Option<RulePlan>,
+    pub link: Option<RulePlan>,
+    pub content: Option<RulePlan>,
+    pub next_content_url: Option<RulePlan>,
 }
 
 pub struct CompiledSource {
@@ -358,6 +387,194 @@ impl CompiledSource {
                 .filter(|value| !value.trim().is_empty()),
         }
     }
+}
+
+pub(crate) fn compile_rss_source(
+    source: RssSource,
+    timeout: Duration,
+    proxy: Option<&str>,
+    host: HostBridge,
+) -> Result<CompiledRssSource> {
+    let source_url = source.source_url.trim().to_string();
+    let mut issues = Vec::new();
+    let mut capabilities = BTreeSet::new();
+    capabilities.insert(Capability::Http);
+    if source
+        .js_lib
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        capabilities.insert(Capability::Js);
+    }
+    for (field, value) in [
+        ("loginCheckJs", source.login_check_js.as_deref()),
+        ("loginUrl", source.login_url.as_deref()),
+    ] {
+        if value.map(str::trim).is_some_and(|value| !value.is_empty()) {
+            issues.push(Issue {
+                field: field.to_string(),
+                kind: IssueKind::IgnoredField,
+                message: format!(
+                    "{field} belongs to the host login flow and is not executed by the engine"
+                ),
+            });
+        }
+    }
+    if let Some(sort_url) = source
+        .sort_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        capabilities.insert(Capability::Template);
+        if sort_url.to_ascii_lowercase().starts_with("@js:")
+            || sort_url.to_ascii_lowercase().starts_with("js:")
+            || sort_url.contains("<js>")
+            || template_contains_js(sort_url)
+        {
+            capabilities.insert(Capability::Js);
+        }
+        if crate::request::UrlSpec::parse(sort_url).web_view {
+            capabilities.insert(Capability::Browser);
+        }
+    }
+    let raw_articles = source
+        .rule_articles
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let reverse = raw_articles.is_some_and(|value| value.starts_with('-'));
+    let articles = raw_articles.and_then(|value| {
+        let list = value
+            .strip_prefix('-')
+            .or_else(|| value.strip_prefix('+'))
+            .unwrap_or(value)
+            .trim();
+        compile_opt(Some(list), "ruleArticles", &mut issues, &mut capabilities)
+    });
+    let next_page = source
+        .rule_next_page
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("PAGE"))
+        .and_then(|value| compile_opt(Some(value), "ruleNextPage", &mut issues, &mut capabilities));
+    let plan = RssPlan {
+        articles,
+        reverse,
+        next_page,
+        title: compile_opt(
+            source.rule_title.as_deref(),
+            "ruleTitle",
+            &mut issues,
+            &mut capabilities,
+        ),
+        pub_date: compile_opt(
+            source.rule_pub_date.as_deref(),
+            "rulePubDate",
+            &mut issues,
+            &mut capabilities,
+        ),
+        description: compile_opt(
+            source.rule_description.as_deref(),
+            "ruleDescription",
+            &mut issues,
+            &mut capabilities,
+        ),
+        image: compile_opt(
+            source.rule_image.as_deref(),
+            "ruleImage",
+            &mut issues,
+            &mut capabilities,
+        ),
+        link: compile_opt(
+            source.rule_link.as_deref(),
+            "ruleLink",
+            &mut issues,
+            &mut capabilities,
+        ),
+        content: compile_opt(
+            source.rule_content.as_deref(),
+            "ruleContent",
+            &mut issues,
+            &mut capabilities,
+        ),
+        next_content_url: compile_opt(
+            source.next_content_url.as_deref(),
+            "nextContentUrl",
+            &mut issues,
+            &mut capabilities,
+        ),
+    };
+    let mode = if issues.iter().any(|issue| {
+        matches!(
+            issue.kind,
+            IssueKind::UnsupportedRule | IssueKind::InvalidRule | IssueKind::UnsupportedJs
+        )
+    }) {
+        RunMode::Unsupported
+    } else if capabilities.contains(&Capability::Js) {
+        RunMode::NeedsJs
+    } else {
+        RunMode::Native
+    };
+    let report = CompileReport {
+        source_name: source.source_name.clone(),
+        source_url: source_url.clone(),
+        mode,
+        capabilities: capabilities.into_iter().collect(),
+        issues,
+    };
+    let http = HttpSession::new_from_parts(
+        source.header.as_deref(),
+        source.enabled_cookie_jar,
+        &source_url,
+        timeout,
+        proxy,
+        &host,
+    )?;
+    let source_projection = BookSource {
+        book_source_name: source.source_name.clone(),
+        book_source_url: source.source_url.clone(),
+        book_source_group: source.source_group.clone(),
+        book_source_comment: source.source_comment.clone(),
+        book_source_type: Some(source.rss_type()),
+        enabled: source.enabled,
+        enabled_cookie_jar: source.enabled_cookie_jar,
+        header: source.header.clone(),
+        js_lib: source.js_lib.clone(),
+        concurrent_rate: source.concurrent_rate.clone(),
+        login_url: source.login_url.clone(),
+        login_ui: source.login_ui.clone(),
+        login_check_js: source.login_check_js.clone(),
+        cover_decode_js: source.cover_decode_js.clone(),
+        variable_comment: source.variable_comment.clone(),
+        ..Default::default()
+    };
+    let mut issues = report.issues;
+    let source_base = match source.base_url() {
+        Ok(url) => url,
+        Err(error) => {
+            issues.push(Issue {
+                field: "sourceUrl".to_string(),
+                kind: IssueKind::IgnoredField,
+                message: format!("invalid sourceUrl ({error}); using placeholder base URL"),
+            });
+            url::Url::parse("https://invalid.local/").expect("valid placeholder URL")
+        }
+    };
+    let report = CompileReport { issues, ..report };
+    Ok(CompiledRssSource {
+        source,
+        source_projection,
+        source_base,
+        report,
+        http,
+        host,
+        variables: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        plan,
+    })
 }
 
 fn compile_search_plan(

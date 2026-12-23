@@ -1,0 +1,722 @@
+use std::collections::{HashMap, HashSet};
+
+use url::Url;
+
+use crate::compile::CompiledRssSource;
+use crate::dom::{Item, ParsedBody};
+use crate::error::{Error, Result};
+use crate::host::BrowserRequest;
+use crate::js::{JsInput, RuntimeGuard, RuntimeState};
+use crate::request::{encode_url_query, UrlSpec};
+use crate::rule::{render_url_rule, RulePlan};
+use crate::spec::{ExploreEntry, RssArticle, RssFeed};
+
+const MAX_CONTENT_PAGES: usize = 10;
+
+impl CompiledRssSource {
+    pub fn source(&self) -> &crate::spec::RssSource {
+        &self.source
+    }
+
+    pub fn report(&self) -> &crate::compile::CompileReport {
+        &self.report
+    }
+
+    pub fn base_url(&self) -> Result<Url> {
+        Ok(self.source_base.clone())
+    }
+
+    fn runtime(&self, key: Option<&str>, page: i32, article: Option<&RssArticle>) -> RuntimeGuard {
+        RuntimeState {
+            http: self.http.clone(),
+            host: self.host.clone(),
+            source: self.source_projection.clone(),
+            variables: self.variables.clone(),
+            cache: self.cache.clone(),
+            key: key.map(str::to_string),
+            page,
+            book: None,
+            chapter: None,
+            rss_article: article.cloned(),
+        }
+        .enter()
+    }
+
+    fn operation_vars(
+        &self,
+        key: Option<&str>,
+        page: i32,
+        article: Option<&RssArticle>,
+    ) -> HashMap<String, String> {
+        let mut vars = HashMap::new();
+        if let Ok(stored) = self.variables.lock() {
+            for (name, value) in stored.iter() {
+                if !name.starts_with("__") {
+                    vars.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        if let Some(key) = key {
+            vars.insert("key".to_string(), key.to_string());
+            vars.insert("searchKey".to_string(), key.to_string());
+        }
+        vars.insert("page".to_string(), page.to_string());
+        if let Some(article) = article {
+            vars.insert("title".to_string(), article.title.clone());
+            vars.insert("link".to_string(), article.link.clone());
+            vars.insert("origin".to_string(), article.origin.clone());
+            vars.insert("sort".to_string(), article.sort.clone());
+            vars.insert(
+                "pubDate".to_string(),
+                article.pub_date.clone().unwrap_or_default(),
+            );
+            vars.insert(
+                "description".to_string(),
+                article.description.clone().unwrap_or_default(),
+            );
+            vars.insert(
+                "content".to_string(),
+                article.content.clone().unwrap_or_default(),
+            );
+            vars.insert(
+                "image".to_string(),
+                article.image.clone().unwrap_or_default(),
+            );
+            vars.insert("url".to_string(), article.link.clone());
+            vars.insert("baseUrl".to_string(), article.link.clone());
+            if let Some(variable) = article.variable.as_deref() {
+                if let Ok(serde_json::Value::Object(map)) =
+                    serde_json::from_str::<serde_json::Value>(variable)
+                {
+                    for (name, value) in map {
+                        let value = match value {
+                            serde_json::Value::String(text) => text,
+                            other => other.to_string(),
+                        };
+                        vars.insert(name, value);
+                    }
+                }
+            }
+        }
+        vars
+    }
+
+    fn apply_puts(
+        &self,
+        rule: &RulePlan,
+        item: &Item<'_>,
+        base_url: &str,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<()> {
+        for (key, put_rule) in &rule.puts {
+            let plan = RulePlan::compile(put_rule);
+            let value = plan.eval_string(item, base_url, vars)?.unwrap_or_default();
+            vars.insert(key.clone(), value);
+        }
+        Ok(())
+    }
+
+    fn eval_field(
+        &self,
+        rule: &Option<RulePlan>,
+        item: &Item<'_>,
+        base_url: &str,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        let Some(rule) = rule else {
+            return Ok(None);
+        };
+        self.apply_puts(rule, item, base_url, vars)?;
+        Ok(rule
+            .eval_string(item, base_url, vars)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()))
+    }
+
+    fn eval_on_body(
+        &self,
+        rule: &Option<RulePlan>,
+        body: &ParsedBody,
+        base_url: &str,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        let Some(rule) = rule else {
+            return Ok(None);
+        };
+        let item = body_root_item(body);
+        self.apply_puts(rule, &item, base_url, vars)?;
+        Ok(rule
+            .eval_string(&item, base_url, vars)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()))
+    }
+
+    fn field_base(&self, final_url: &str) -> Url {
+        if self.source.load_with_base_url.unwrap_or(true) {
+            return self.source_base.clone();
+        }
+        Url::parse(final_url).unwrap_or_else(|_| self.source_base.clone())
+    }
+
+    fn fetch_url(
+        &self,
+        raw_url: &str,
+        base: &Url,
+        vars: &HashMap<String, String>,
+    ) -> Result<crate::http::Fetched> {
+        let spec = UrlSpec::parse(raw_url.trim());
+        let mut url = resolve_url(base, &spec.url);
+        if let Some(script) = spec.js.as_deref() {
+            let output = crate::js::eval_js(script, &JsInput::Text(url.clone()), &url, vars)?;
+            let output = output.trim();
+            if !output.is_empty() {
+                url = resolve_url(base, output);
+            }
+        }
+        let url = encode_url_query(&url, spec.charset.as_deref());
+        let method = spec.method.clone().unwrap_or_else(|| "GET".to_string());
+        let mut headers = spec.headers.clone();
+        let body = crate::request::encode_form_body_for_charset(
+            &method,
+            spec.body.as_deref(),
+            &mut headers,
+            spec.charset.as_deref(),
+        );
+        let raw_hex = spec.response_type.is_some();
+        let mut fetched = if spec.web_view {
+            let browser = self.host.browser().ok_or_else(|| Error::UnsupportedRule {
+                rule: "webView".to_string(),
+                reason: "webView requests require a host BrowserCapability".to_string(),
+            })?;
+            let mut browser_headers = self.http.request_headers_for(&url);
+            browser_headers.extend(headers.clone());
+            let response = browser.render(BrowserRequest {
+                url: url.clone(),
+                method: Some(method.clone()),
+                headers: browser_headers,
+                body: body.clone(),
+                script: spec.web_js.clone(),
+                timeout_ms: spec.timeout_ms,
+                ..Default::default()
+            })?;
+            let final_url = if response.final_url.trim().is_empty() {
+                url
+            } else {
+                response.final_url
+            };
+            for cookie in &response.cookies {
+                self.http.cookie_set(&final_url, cookie);
+            }
+            crate::http::Fetched {
+                final_url,
+                body: response.html,
+                status: if response.status == 0 {
+                    200
+                } else {
+                    response.status
+                },
+                headers: response.headers,
+            }
+        } else {
+            self.http.request_options(
+                &method,
+                &url,
+                &headers,
+                body.as_deref(),
+                crate::http::RequestOptions {
+                    retry: spec.retry,
+                    timeout_ms: spec.timeout_ms,
+                    forced_charset: spec.charset.as_deref(),
+                    follow_redirects: spec.follow_redirects,
+                    raw_hex,
+                },
+            )?
+        };
+        if let Some(script) = spec.body_js.as_deref().filter(|_| !raw_hex) {
+            let output = crate::js::eval_js(
+                script,
+                &JsInput::Text(fetched.body.clone()),
+                &fetched.final_url,
+                vars,
+            )?;
+            fetched.body = output;
+        }
+        Ok(fetched)
+    }
+
+    /// Parse the RSS source `sortUrl` into category entries.
+    pub fn sort_entries(&self) -> Result<Vec<ExploreEntry>> {
+        let _runtime = self.runtime(None, 1, None);
+        let raw = self.source.sort_url.as_deref().map(str::trim).unwrap_or("");
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = if let Some(script) = crate::rule::extract_js_script(raw) {
+            crate::js::eval_js(
+                &script,
+                &JsInput::Text(String::new()),
+                self.source.source_url.trim(),
+                &HashMap::new(),
+            )?
+        } else {
+            raw.to_string()
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        if text.starts_with('[') {
+            let value: serde_json::Value = serde_json::from_str(text)?;
+            return serde_json::from_value(value).map_err(Error::from);
+        }
+        let mut entries = Vec::new();
+        for chunk in text.split("&&") {
+            for line in chunk.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let (title, url) = match line.split_once("::") {
+                    Some((title, url)) => (
+                        title.trim().to_string(),
+                        Some(url.trim().to_string()).filter(|value| !value.is_empty()),
+                    ),
+                    None => (line.to_string(), None),
+                };
+                if !title.is_empty() {
+                    entries.push(ExploreEntry {
+                        title,
+                        url,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    pub fn articles(
+        &self,
+        sort_name: &str,
+        sort_url: &str,
+        page: i32,
+        key: Option<&str>,
+    ) -> Result<RssFeed> {
+        let _runtime = self.runtime(key, page, None);
+        let mut vars = self.operation_vars(key, page, None);
+        let rendered = render_url_rule(sort_url, self.source.source_url.trim(), &vars)?;
+        let target = resolve_url(&self.source_base, &rendered);
+        if target.trim().is_empty() {
+            return Err(Error::Url("empty sortUrl".to_string()));
+        }
+        let fetched = self.fetch_url(&target, &self.source_base, &vars)?;
+        let field_base = self.field_base(&fetched.final_url);
+        let body = ParsedBody::parse(&fetched.body);
+        let mut warnings = Vec::new();
+
+        let Some(list_rule) = self.plan.articles.as_ref() else {
+            let articles = parse_default_feed(&fetched.body, sort_name, &self.source.source_url)?;
+            return Ok(RssFeed {
+                articles,
+                next_url: None,
+                truncated: false,
+                warnings,
+            });
+        };
+
+        let root_item = body_root_item(&body);
+        self.apply_puts(list_rule, &root_item, field_base.as_str(), &mut vars)?;
+        let items = list_rule.select_list(&body, field_base.as_str(), &vars)?;
+        let rule_next_page = self
+            .source
+            .rule_next_page
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let next_url = match rule_next_page {
+            Some(value) if value.eq_ignore_ascii_case("PAGE") => Some(target.clone()),
+            Some(_) => {
+                let raw = self
+                    .eval_on_body(&self.plan.next_page, &body, field_base.as_str(), &mut vars)?
+                    .unwrap_or_default();
+                let resolved = resolve_url(&field_base, &raw);
+                (!resolved.is_empty()).then_some(resolved)
+            }
+            None => None,
+        };
+
+        let stored_variable = {
+            let mut map = serde_json::Map::new();
+            for (name, value) in &vars {
+                if !matches!(name.as_str(), "key" | "searchKey" | "page") {
+                    map.insert(name.clone(), serde_json::Value::String(value.clone()));
+                }
+            }
+            (!map.is_empty()).then(|| serde_json::Value::Object(map).to_string())
+        };
+
+        let mut articles = Vec::new();
+        for item in &items {
+            let mut article = RssArticle {
+                origin: self.source.source_url.clone(),
+                sort: sort_name.to_string(),
+                group: "默认分组".to_string(),
+                article_type: self.source.rss_type(),
+                variable: stored_variable.clone(),
+                ..Default::default()
+            };
+            let mut item_vars = vars.clone();
+            let title = {
+                let _article_runtime = self.runtime(key, page, Some(&article));
+                self.eval_field(&self.plan.title, item, field_base.as_str(), &mut item_vars)?
+            }
+            .unwrap_or_default();
+            article.title = title;
+            if article.title.trim().is_empty() {
+                continue;
+            }
+            let pub_date = {
+                let _article_runtime = self.runtime(key, page, Some(&article));
+                self.eval_field(
+                    &self.plan.pub_date,
+                    item,
+                    field_base.as_str(),
+                    &mut item_vars,
+                )?
+            };
+            article.pub_date = pub_date;
+            let description = {
+                let _article_runtime = self.runtime(key, page, Some(&article));
+                self.eval_field(
+                    &self.plan.description,
+                    item,
+                    field_base.as_str(),
+                    &mut item_vars,
+                )?
+            };
+            article.description = description;
+            let raw_image = {
+                let _article_runtime = self.runtime(key, page, Some(&article));
+                match self.eval_field(&self.plan.image, item, field_base.as_str(), &mut item_vars) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        warnings.push(format!("ruleImage: {error}"));
+                        None
+                    }
+                }
+            };
+            if let Some(raw_image) = raw_image {
+                let image = resolve_url(&self.source_base, &raw_image);
+                if !image.is_empty() {
+                    article.image = Some(image);
+                }
+            }
+            let raw_link = {
+                let _article_runtime = self.runtime(key, page, Some(&article));
+                self.eval_field(&self.plan.link, item, field_base.as_str(), &mut item_vars)?
+            }
+            .unwrap_or_default();
+            article.link = resolve_url(&field_base, &raw_link);
+            item_vars.insert("title".to_string(), article.title.clone());
+            item_vars.insert("link".to_string(), article.link.clone());
+            articles.push(article);
+        }
+        if self.plan.reverse {
+            articles.reverse();
+        }
+        Ok(RssFeed {
+            articles,
+            next_url,
+            truncated: false,
+            warnings,
+        })
+    }
+
+    pub fn articles_for_entry(
+        &self,
+        entry: &ExploreEntry,
+        page: i32,
+        key: Option<&str>,
+    ) -> Result<RssFeed> {
+        let url = entry
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(entry.title.as_str());
+        self.articles(&entry.title, url, page, key)
+    }
+
+    pub fn content(&self, article: &RssArticle) -> Result<String> {
+        if self.plan.content.is_none() {
+            return Ok(article
+                .content
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    article
+                        .description
+                        .clone()
+                        .filter(|value| !value.trim().is_empty())
+                })
+                .unwrap_or_default());
+        }
+        let _runtime = self.runtime(None, 1, Some(article));
+        let mut vars = self.operation_vars(None, 1, Some(article));
+        let first_url = resolve_url(&self.source_base, &article.link);
+        if first_url.trim().is_empty() {
+            return Err(Error::Url("empty RSS article link".to_string()));
+        }
+        let mut texts = Vec::new();
+        let mut visited = HashSet::new();
+        let first = self.fetch_url(&first_url, &self.source_base, &vars)?;
+        let first_base = self.field_base(&first.final_url);
+        visited.insert(first.final_url.clone());
+        let (text, next_urls) =
+            self.analyze_content_page(article, &first.body, first_base.as_str(), true, &mut vars)?;
+        texts.push(text);
+
+        let media_contract = self.source.rss_type() != 0 || article.article_type != 0;
+        if !media_contract && !next_urls.is_empty() {
+            if next_urls.len() == 1 {
+                let mut current = next_urls[0].clone();
+                while !current.is_empty() && visited.insert(current.clone()) {
+                    if texts.len() >= MAX_CONTENT_PAGES {
+                        break;
+                    }
+                    let fetched = self.fetch_url(&current, &self.source_base, &vars)?;
+                    let base = self.field_base(&fetched.final_url);
+                    visited.insert(fetched.final_url.clone());
+                    let (text, next) = self.analyze_content_page(
+                        article,
+                        &fetched.body,
+                        base.as_str(),
+                        true,
+                        &mut vars,
+                    )?;
+                    texts.push(text);
+                    current = next.first().cloned().unwrap_or_default();
+                }
+            } else {
+                for next in next_urls {
+                    if texts.len() >= MAX_CONTENT_PAGES {
+                        break;
+                    }
+                    let fetched = self.fetch_url(&next, &self.source_base, &vars)?;
+                    let base = self.field_base(&fetched.final_url);
+                    let (text, _) = self.analyze_content_page(
+                        article,
+                        &fetched.body,
+                        base.as_str(),
+                        false,
+                        &mut vars,
+                    )?;
+                    texts.push(text);
+                }
+            }
+        }
+        Ok(texts.join("\n"))
+    }
+
+    fn analyze_content_page(
+        &self,
+        article: &RssArticle,
+        html: &str,
+        base_url: &str,
+        get_next_page_url: bool,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<(String, Vec<String>)> {
+        let body = ParsedBody::parse(html);
+        let text = self
+            .eval_on_body(&self.plan.content, &body, base_url, vars)?
+            .unwrap_or_default();
+        let mut next_urls = Vec::new();
+        let media_contract = self.source.rss_type() != 0 || article.article_type != 0;
+        if get_next_page_url && !media_contract && self.plan.next_content_url.is_some() {
+            let raw = self
+                .eval_on_body(&self.plan.next_content_url, &body, base_url, vars)?
+                .unwrap_or_default();
+            let base = Url::parse(base_url).unwrap_or_else(|_| self.source_base.clone());
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let resolved = resolve_url(&base, line);
+                if !resolved.is_empty() && !next_urls.contains(&resolved) {
+                    next_urls.push(resolved);
+                }
+            }
+        }
+        Ok((text, next_urls))
+    }
+}
+
+fn resolve_url(base: &Url, value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    if value.starts_with("data:") || value.starts_with("javascript:") {
+        return value.to_string();
+    }
+    if Url::parse(value).is_ok() {
+        return value.to_string();
+    }
+    base.join(value)
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| value.to_string())
+}
+
+fn body_root_item(body: &ParsedBody) -> Item<'_> {
+    match body {
+        ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+        ParsedBody::Json(value) => Item::Json(value),
+        ParsedBody::Text(text) => Item::Text(std::borrow::Cow::Borrowed(text.as_str())),
+    }
+}
+
+fn default_feed_article(sort_name: &str, source_url: &str) -> RssArticle {
+    RssArticle {
+        origin: source_url.to_string(),
+        sort: sort_name.to_string(),
+        group: "默认分组".to_string(),
+        ..Default::default()
+    }
+}
+
+fn parse_default_feed(body: &str, sort_name: &str, source_url: &str) -> Result<Vec<RssArticle>> {
+    let package = sxd_document::parser::parse(body).map_err(|error| Error::InvalidRule {
+        rule: "RSS XML".to_string(),
+        reason: error.to_string(),
+    })?;
+    let document = package.as_document();
+    let root = document.root();
+
+    fn element_text(element: sxd_document::dom::Element<'_>) -> String {
+        let mut out = String::new();
+        for child in element.children() {
+            match child {
+                sxd_document::dom::ChildOfElement::Element(child) => {
+                    out.push_str(&element_text(child));
+                }
+                sxd_document::dom::ChildOfElement::Text(text) => out.push_str(text.text()),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn first_image_src(html: &str) -> Option<String> {
+        static IMG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let regex = IMG.get_or_init(|| {
+            regex::Regex::new(r#"(?i)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#)
+                .expect("valid image regex")
+        });
+        regex
+            .captures(html)
+            .and_then(|captures| captures.get(1))
+            .map(|m| m.as_str().trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    let mut articles = Vec::new();
+    fn process_element(
+        child: sxd_document::dom::Element<'_>,
+        sort_name: &str,
+        source_url: &str,
+        articles: &mut Vec<RssArticle>,
+    ) {
+        let local = child.name().local_part().to_ascii_lowercase();
+        if local == "item" || local == "entry" {
+            let mut article = default_feed_article(sort_name, source_url);
+            for field in child.children() {
+                let sxd_document::dom::ChildOfElement::Element(field) = field else {
+                    continue;
+                };
+                let field_name = field.name().local_part().to_ascii_lowercase();
+                match field_name.as_str() {
+                    "title" => {
+                        let text = element_text(field);
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            article.title = text.to_string();
+                        }
+                    }
+                    "link" => {
+                        let text = element_text(field);
+                        let mut link = text.trim().to_string();
+                        if link.is_empty() {
+                            if let Some(href) = field.attribute_value("href") {
+                                link = href.trim().to_string();
+                            }
+                        }
+                        if !link.is_empty() && article.link.is_empty() {
+                            article.link = link;
+                        }
+                    }
+                    "thumbnail" => {
+                        if let Some(url) = field.attribute_value("url") {
+                            let url = url.trim();
+                            if !url.is_empty() {
+                                article.image = Some(url.to_string());
+                            }
+                        }
+                    }
+                    "enclosure" => {
+                        let kind = field.attribute_value("type").unwrap_or_default();
+                        if kind.to_ascii_lowercase().contains("image/") {
+                            if let Some(url) = field.attribute_value("url") {
+                                let url = url.trim();
+                                if !url.is_empty() {
+                                    article.image = Some(url.to_string());
+                                }
+                            }
+                        }
+                    }
+                    "description" => {
+                        let text = element_text(field);
+                        let text = text.trim();
+                        if article.description.is_none() {
+                            article.description = Some(text.to_string());
+                        }
+                        if article.image.is_none() {
+                            article.image = first_image_src(text);
+                        }
+                    }
+                    "encoded" | "content" => {
+                        let text = element_text(field);
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            article.content = Some(text.to_string());
+                            if article.image.is_none() {
+                                article.image = first_image_src(text);
+                            }
+                        }
+                    }
+                    "pubdate" | "published" | "updated" | "time" => {
+                        let text = element_text(field);
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            article.pub_date = Some(text.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            articles.push(article);
+        } else {
+            for nested in child.children() {
+                if let sxd_document::dom::ChildOfElement::Element(nested) = nested {
+                    process_element(nested, sort_name, source_url, articles);
+                }
+            }
+        }
+    }
+    for child in root.children() {
+        if let sxd_document::dom::ChildOfRoot::Element(element) = child {
+            process_element(element, sort_name, source_url, &mut articles);
+        }
+    }
+    Ok(articles)
+}

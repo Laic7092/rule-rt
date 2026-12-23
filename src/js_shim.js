@@ -942,6 +942,17 @@
     chapter.putVariable = function (k, v) { N.chapterVarSet(String(k), String(v == null ? '' : v)); return v; };
     return chapter;
   }
+  function makeRssArticle() {
+    var article = globalThis.__rssArticleInfo || {};
+    var vars = {};
+    if (typeof article.variable === 'string' && article.variable) {
+      vars = parseJson(article.variable, {}) || {};
+    }
+    article.getVariable = function (k) { return String(vars[String(k)] == null ? '' : vars[String(k)]); };
+    article.putVariable = function (k, v) { vars[String(k)] = String(v == null ? '' : v); article.variable = JSON.stringify(vars); return v; };
+    article.get = function (k) { return article[k] !== undefined ? article[k] : article.getVariable(k); };
+    return article;
+  }
 
   function cookieTarget(url) {
     if (url === undefined || url === null || url === '') {
@@ -981,6 +992,7 @@
   globalThis.source = source;
   globalThis.book = makeBook();
   globalThis.chapter = makeChapter();
+  globalThis.rssArticle = makeRssArticle();
   globalThis.cookie = cookie;
   globalThis.cache = cache;
   globalThis.Jsoup = org.jsoup.Jsoup;
