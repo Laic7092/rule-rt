@@ -1111,7 +1111,12 @@ fn compile_content_plan(
         .filter(|value| !value.is_empty())
         .and_then(|pattern| {
             capabilities.insert(Capability::Regex);
-            let plan = RulePlan::compile(&format!("content##{pattern}"));
+            let rule = if pattern.starts_with("##") {
+                format!("content{pattern}")
+            } else {
+                format!("content##{pattern}")
+            };
+            let plan = RulePlan::compile(&rule);
             for issue in &plan.issues {
                 issues.push(Issue {
                     field: "ruleContent.replaceRegex".to_string(),

@@ -76,6 +76,7 @@ pub enum Leaf {
     Json {
         path: String,
     },
+    DirectKey(String),
     Flexible {
         css: std::result::Result<CssRule, String>,
         json: String,
@@ -501,6 +502,14 @@ fn eval_leaf_string(
             Item::OwnedJson(value) => Ok(json_value_string(value, path)),
             _ => Ok(None),
         },
+        Leaf::DirectKey(key) => match item {
+            Item::Json(value) => Ok(direct_json_key(value, key)),
+            Item::OwnedJson(value) => Ok(direct_json_key(value, key)),
+            _ => match parse_css_rule(key) {
+                Ok(css) => Ok(eval_css_string(&css, item, base_url)),
+                Err(_) => Ok(None),
+            },
+        },
         Leaf::XPath { path, extractor } => eval_xpath_string(item, path, extractor.as_deref()),
     }
 }
@@ -638,19 +647,26 @@ fn select_leaf_list<'a>(
                 ParsedBody::Json(value) => value.to_string(),
                 ParsedBody::Text(text) => text.clone(),
             };
-            let Ok(regex) = Regex::new(pattern) else {
+            let normalized = normalize_regex_pattern(pattern);
+            let Ok(regex) = Regex::new(&normalized) else {
                 return Ok(Vec::new());
             };
+            // Upstream AnalyzeByRegex.getElements returns one list per match:
+            // [full match, group 1, group 2, ...]. Expose that as a JSON array
+            // so JS (`result[1]`) and JSONPath rules can address the groups.
             Ok(regex
                 .captures_iter(&source)
-                .filter_map(|captures| {
-                    captures
-                        .get(1)
-                        .or_else(|| captures.get(0))
-                        .map(|m| m.as_str().to_string())
+                .map(|captures| {
+                    let groups = captures
+                        .iter()
+                        .map(|group| {
+                            Value::String(
+                                group.map(|value| value.as_str()).unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect();
+                    Item::OwnedJson(Value::Array(groups))
                 })
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| Item::Text(Cow::Owned(value)))
                 .collect())
         }
         Leaf::Css(css) => match body {
@@ -686,6 +702,30 @@ fn select_leaf_list<'a>(
             ParsedBody::Json(value) => json_rule_list(value, path),
             _ => Ok(Vec::new()),
         },
+        Leaf::DirectKey(key) => match body {
+            ParsedBody::Json(value) => match value {
+                Value::Object(map) => Ok(match map.get(key) {
+                    Some(Value::Array(items)) => items.iter().map(Item::Json).collect(),
+                    Some(item) => vec![Item::Json(item)],
+                    None => Vec::new(),
+                }),
+                _ => Ok(Vec::new()),
+            },
+            ParsedBody::Html(doc) => {
+                let Ok(css) = parse_css_rule(key) else {
+                    return Ok(Vec::new());
+                };
+                let steps = list_css_steps(&css);
+                if steps.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(select_from_document(doc, &steps)
+                    .into_iter()
+                    .map(Item::Element)
+                    .collect())
+            }
+            _ => Ok(Vec::new()),
+        },
         Leaf::XPath { path, extractor } => match body {
             ParsedBody::Html(doc) => {
                 let html = dom::serialize_document(doc);
@@ -715,6 +755,13 @@ fn json_rule_list<'a>(value: &'a Value, rule: &str) -> Result<Vec<Item<'a>>> {
         .into_iter()
         .map(Item::Json)
         .collect())
+}
+
+fn direct_json_key(value: &Value, key: &str) -> Option<String> {
+    match value {
+        Value::Object(map) => map.get(key).and_then(dom::value_to_string),
+        _ => None,
+    }
 }
 
 fn json_value_string(value: &Value, path: &str) -> Option<String> {
@@ -895,6 +942,9 @@ fn eval_js_leaf(
         }
     } else {
         match item {
+            Item::Element(element) if element.value().name().eq_ignore_ascii_case("html") => {
+                JsInput::Text(dom::outer_html(element))
+            }
             Item::Element(element) => JsInput::Html(dom::outer_html(element)),
             Item::Markup(markup) | Item::Text(markup) => {
                 let value = markup.to_string();
@@ -962,7 +1012,7 @@ fn eval_js_list<'a>(
         }
     } else {
         match body {
-            ParsedBody::Html(doc) => JsInput::Html(dom::outer_html(&doc.root_element())),
+            ParsedBody::Html(doc) => JsInput::Text(dom::outer_html(&doc.root_element())),
             ParsedBody::Json(value) => JsInput::Json(value.clone()),
             ParsedBody::Text(text) => JsInput::Text(text.clone()),
         }
@@ -988,8 +1038,13 @@ fn parse_js_list_items(output: &str) -> Vec<Item<'static>> {
     }
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
         return match value {
-            Value::Array(items) => items.into_iter().map(js_value_to_item).collect(),
+            Value::Array(items) => items
+                .into_iter()
+                .filter(|item| !item.is_null())
+                .map(js_value_to_item)
+                .collect(),
             Value::Object(_) => vec![Item::OwnedJson(value)],
+            Value::Null => Vec::new(),
             other => vec![Item::Text(Cow::Owned(
                 dom::value_to_string(&other).unwrap_or_default(),
             ))],
@@ -1184,7 +1239,12 @@ fn parse_leaf(
         return Leaf::Regex { pattern };
     }
 
-    if let Some(rest) = strip_prefix_ci(raw, "@css:").or_else(|| raw.strip_prefix("@@")) {
+    if let Some(rest) = raw.strip_prefix("@@") {
+        capabilities.insert(Capability::JsonPath);
+        return Leaf::DirectKey(rest.to_string());
+    }
+
+    if let Some(rest) = strip_prefix_ci(raw, "@css:") {
         capabilities.insert(Capability::Css);
         return match parse_css_rule(rest) {
             Ok(css) => Leaf::Css(css),

@@ -68,7 +68,8 @@ These are durable engine behaviors, not sample-specific results:
 - tolerant metadata deserialization (numeric strings, `1`/`0` booleans,
   unknown fields)
 - tolerant header parsing: invalid names/values are skipped, malformed
-  embedded newlines do not fail compilation
+  embedded newlines do not fail compilation, and Gson-style single-quoted or
+  unquoted-key header maps are accepted
 - invalid or relative `bookSourceUrl` compiles with an ignored-field
   diagnostic and placeholder base URL; runtime requests still fail honestly
 - CSS selection: `:contains`, inline `:eq/:lt/:gt/:first/:last`, attributes
@@ -77,13 +78,16 @@ These are durable engine behaviors, not sample-specific results:
   `!`/`.`, root self selection, and list rules with leading `+`/`-`
 - XPath: trailing `/` and `@attr()` attribute forms; slash-prefixed templates
   such as `/cdn/{{$.id}}.html` are templates, not XPath
-- JSONPath: embedded `{$.rule}` templates and JSON-array JS lists
-- templates and variables: `{{...}}`, `@put:` / `@get:`, `@@` default CSS
-  prefix, dynamic `header` JS, and JS URL/query templates
+- JSONPath: embedded `{$.rule}` templates and JSON-array JS lists; `@@`
+  escapes a rule prefix for direct key access on JSON objects (for example
+  `@@$.literal` reads the literal key `$.literal`)
+- templates and variables: `{{...}}`, `@put:` / `@get:`, dynamic `header` JS,
+  and JS URL/query templates
 - TOC formatting: `ruleToc.formatJs` runs per chapter after parsing with the
   upstream bindings (`index`, `title`, `chapter`, `gInt`); per-chapter failures
   surface as `toc` warnings
-- regex: `@regex:` / `:pattern`, `##` / `###` replacements, dynamic
+- regex: `@regex:` / `:pattern`, `##` / `###` replacements, regex list rules
+  returning one `[fullMatch, group1, ...]` array per match, dynamic
   `##{{...}}` patterns/replacements, empty-core regex rules, Java-style
   escaped fullwidth punctuation, negative-lookahead and last-occurrence
   compatibility rewrites
@@ -93,7 +97,13 @@ These are durable engine behaviors, not sample-specific results:
   encoding and `<1,2,3>` page templates; HTTP 4xx/5xx returned with body
 - QuickJS sandbox for `@js:` / `<js>` / `jsLib` / `init` / `preUpdateJs` /
   `webJs`: `java.*`, `Packages.*` shims, DOM/Jsoup methods, http helpers,
-  cookies, source/book/chapter variables, cache, crypto/encoding helpers
+  cookies, source/book/chapter variables, cache, crypto/encoding helpers;
+  whole-page HTML content reaches a no-prefix JS rule as a string like
+  upstream, while selected elements stay DOM wrappers
+- content `ruleContent.replaceRegex` accepts either a bare regex or a full
+  `##pattern##replacement` rule, including `{{...}}` templates
+- HTTP transparent decompression for gzip, brotli, and both zlib-wrapped and
+  raw deflate responses
 - multi-match CSS/XPath/JSONPath string rules join with newline like upstream;
   final string results unescape HTML4 entities
 

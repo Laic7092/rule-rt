@@ -1,0 +1,110 @@
+# Upstream Legado test coverage
+
+Upstream checkout: `upstream/legado` at commit `95b1f97`.
+
+Upstream's JVM/Android tests exercise Kotlin classes and the Android app, so
+they cannot run directly against this Rust crate. Instead, rule-engine
+semantics are ported to deterministic local-fixture tests. Each ported test
+names the upstream file/case it mirrors; entry points are adapted to the Rust
+API (`CompiledSource` + local HTTP fixture), while fixtures and expected values
+stay aligned with upstream.
+
+## Ported or already covered semantics
+
+### DOM and selector semantics
+
+- `app/src/test/java/io/legado/app/model/analyzeRule/AnalyzeByJSoupDomTest.kt`
+  - self-closing non-void tags preserve Jsoup direct-text semantics
+  - `textNodes` excludes descendant text for ordinary nested tags
+  - reading a name/thread-title does not mutate the document or replace links
+  - chained element selection, `||` fallback, and excluding/signed indexes
+  - covered by `tests/upstream_dom.rs` and `tests/ported_legado.rs`
+- `AnalyzeRuleElementsNormalizationTest.kt`
+  - JS array results become element lists and drop `null`
+  - covered by `tests/ported_legado.rs`
+
+### Rule/JS/HTTP compatibility
+
+- `app/src/test/java/io/legado/app/SourceCompatibilityTest.kt`
+  - native JSON objects use JSONPath rules; missing lists are empty
+  - `@@$.literal` keeps direct access to JSONPath-like keys
+  - Jsoup elements keep legacy `attr/text/html/length/tagName/index` access
+    through `java.getElements()`
+  - crypto helper calls work through direct, `eval`, nested `eval`, and
+    dynamic method calls (the `with (java)` form is tracked below)
+  - header maps/JSON strings and wrapped header scripts
+  - brotli, gzip, and raw-deflate responses are transparently decompressed
+  - covered by `tests/ported_legado.rs` (plus existing header tests in
+    `tests/upstream_compat.rs`)
+- `app/src/test/java/io/legado/app/data/entities/BaseSourceHeaderTest.kt`
+  - legacy single-quoted/unquoted-key header JSON is accepted
+  - whitespace/mixed-case `<JS>` and `@JS:` header wrappers work
+  - covered by `tests/ported_legado.rs`
+- `app/src/test/java/io/legado/app/model/analyzeRule/AnalyzeUrlNetworkOptionsTest.kt`
+  - supported/ignored timeout and `followRedirects` URL-option values are
+    accepted without breaking requests
+  - covered by `tests/ported_legado.rs`; proxy/DNS/cookie-domain cases remain
+    unported (see below)
+- `app/src/androidTest/java/io/legado/app/model/webBook/SourceContentCompatibilityTest.kt`
+  and `app/src/androidTest/assets/issue1180-content-rules.json`
+  - self-closing anchor content with `textNodes` and full `##...##` replace
+    rules retains chapter paragraphs
+  - XPath `text()` selects direct text nodes only
+  - JS Base64 content extraction and `{{book.name}}` replacement retain content
+  - covered by `tests/ported_legado.rs`
+
+### Review rule semantics
+
+- `app/src/test/java/io/legado/app/model/analyzeRule/ReviewRuleParserFallbackTest.kt`
+  and `ReviewRuleParserTest.kt`
+  - missing optional JSONPath fields stay empty without warnings
+  - summary falls back to list order and ignores unusable counts
+  - JS-returned JSON array strings parse as summary lists
+  - regex list rules keep every match with `[fullMatch, groups...]` semantics
+  - main summary/detail/reply protocols and 64-bit ids are covered by
+    `tests/review_pipeline.rs` and `tests/ported_legado.rs`
+
+## Known gaps / not ported
+
+### Rule runtime gaps exposed by upstream tests
+
+- `with` scope syntax (`with (java) { ... }`) is rejected by QuickJS; upstream
+  Rhino tests use it to verify Java helper resolution inside `with`. Direct,
+  `eval`, nested `eval`, and dynamic method calls are covered instead.
+- Rhino Java-wrapper quirks in `JsTest.javaStringInteropBoundary` (for example
+  `chapter.title.length()` and Java `String.replace` overload ambiguity) are
+  not emulated; QuickJS strings use standard JavaScript string semantics.
+- Upstream bundles `scripts/cryptojs.min.js` as a global `CryptoJS` scope
+  (`SharedJsScope`, `CryptoJsCompatibilityTest`). This crate provides
+  `java.*` crypto helpers but does not bundle CryptoJS; not ported.
+- `AnalyzeUrlNetworkOptionsTest` proxy stripping/conflict handling, per-URL DNS
+  override, and cookie-domain reflection are not ported. The crate currently
+  supports a source-wide proxy via `Config`, not the upstream internal
+  `Proxy` header option.
+- `ReviewRuleParserFallbackTest` checks upstream `AppLog` once-per-rule logging
+  for missing required count/content JSONPaths; the Rust API has no AppLog
+  equivalent, so the empty-results behavior is ported without log-count
+  assertions.
+- `JsTest` `$=result` Rhino scope shorthand and Java collection subclass custom
+  methods are Rhino/Java wrapping features, not implemented in QuickJS.
+
+### Application/layer scope
+
+These upstream tests target Android/app features outside the rule runtime and
+are intentionally not ported:
+
+- UI, reader, theme, backup/restore, database/DAO, EPUB/PDF/local-book, audio
+  playback, auto-task, cron, release/workflow, and Android instrumentation
+  tests.
+- Model serialization/wrapper tests such as `ContentRuleCompatibilityTest`,
+  `BookSourceMainJsTest`, and most of `JsEngineCapabilitiesTest` (Rhino scope
+  mechanics rather than source-rule semantics).
+- Reading presentation tests such as `ContentProcessorTitleTest`
+  (paragraph indentation/title-line coordinates), which are host-reader
+  formatting rather than source-rule extraction.
+- `SourceCompatibilityTest` cases for HttpTTS login capabilities and UI login
+  selection.
+
+When an upstream test exposes a rule-runtime gap, port it as a deterministic
+Rust test and fix the engine or record the gap here explicitly. Random live
+sources remain discovery-only and never replace this regression suite.

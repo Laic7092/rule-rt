@@ -139,6 +139,9 @@ impl HttpSession {
                 }
                 let build_client = |headers: HeaderMap, redirect: Policy| -> Result<Client> {
                     let mut builder = Client::builder()
+                        // Handle both zlib-wrapped and raw deflate in
+                        // `decode_deflate_body`; reqwest only handles zlib.
+                        .deflate(false)
                         .timeout(timeout)
                         .connect_timeout(Duration::from_secs(10))
                         .redirect(redirect)
@@ -371,9 +374,27 @@ impl HttpSession {
                                     response_headers.insert(key, value.to_string());
                                 }
                             }
+                            let deflate_body = response_headers
+                                .iter()
+                                .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+                                .map(|(_, value)| {
+                                    value
+                                        .split(',')
+                                        .any(|part| part.trim().eq_ignore_ascii_case("deflate"))
+                                })
+                                .unwrap_or(false);
                             let bytes = response.bytes().map_err(|error| {
                                 Error::Http(format!("read body from {url}: {error}"))
                             })?;
+                            let bytes = if deflate_body {
+                                response_headers.retain(|name, _| {
+                                    !name.eq_ignore_ascii_case("content-encoding")
+                                        && !name.eq_ignore_ascii_case("content-length")
+                                });
+                                decode_deflate_body(&bytes)?
+                            } else {
+                                bytes.to_vec()
+                            };
                             let retryable_status =
                                 !status.is_success() && !(300..400).contains(&status.as_u16());
                             if retryable_status && attempt < retries {
@@ -384,7 +405,7 @@ impl HttpSession {
                             }
                             return Ok(FetchedBytes {
                                 final_url,
-                                body: bytes.to_vec(),
+                                body: bytes,
                                 status: status.as_u16(),
                                 headers: response_headers,
                             });
@@ -551,6 +572,22 @@ impl HttpSession {
     }
 }
 
+#[cfg(feature = "http")]
+fn decode_deflate_body(bytes: &[u8]) -> Result<Vec<u8>> {
+    use flate2::read::{DeflateDecoder, ZlibDecoder};
+    use std::io::Read;
+
+    let mut out = Vec::new();
+    if ZlibDecoder::new(bytes).read_to_end(&mut out).is_ok() {
+        return Ok(out);
+    }
+    out.clear();
+    DeflateDecoder::new(bytes)
+        .read_to_end(&mut out)
+        .map_err(|error| Error::Http(format!("read deflate body: {error}")))?;
+    Ok(out)
+}
+
 fn header_value<'a>(headers: &'a HashMap<String, String>, needle: &str) -> Option<&'a str> {
     headers
         .iter()
@@ -563,14 +600,8 @@ fn parse_source_headers(header: Option<&str>) -> HashMap<String, String> {
     let Some(raw) = header.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return map;
     };
-    let value: serde_json::Value = match serde_json::from_str(raw) {
-        Ok(value) => value,
-        Err(_) => match normalize_single_quoted_json(raw)
-            .and_then(|normalized| serde_json::from_str(&normalized).ok())
-        {
-            Some(value) => value,
-            None => return map,
-        },
+    let Ok(value) = crate::json_lenient::parse_lenient_json(raw) else {
+        return map;
     };
     let serde_json::Value::Object(entries) = value else {
         return map;
@@ -597,75 +628,6 @@ fn parse_source_headers(header: Option<&str>) -> HashMap<String, String> {
         map.insert(key, value);
     }
     map
-}
-
-/// Gson (used by upstream Legado) accepts single-quoted object keys and string
-/// values. Normalize that common header-map dialect into JSON before parsing.
-fn normalize_single_quoted_json(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if !trimmed.starts_with('{') || !trimmed.contains('\'') {
-        return None;
-    }
-    let mut out = String::with_capacity(trimmed.len() + 8);
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in trimmed.chars() {
-        match quote {
-            None => {
-                if ch == '\'' {
-                    quote = Some('\'');
-                    out.push('"');
-                } else if ch == '"' {
-                    quote = Some('"');
-                    out.push('"');
-                } else {
-                    out.push(ch);
-                }
-            }
-            Some('\'') => {
-                if escaped {
-                    escaped = false;
-                    match ch {
-                        '\'' => out.push('\''),
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        other => {
-                            out.push('\\');
-                            out.push(other);
-                        }
-                    }
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '\'' {
-                    quote = None;
-                    out.push('"');
-                } else if ch == '"' {
-                    out.push_str("\\\"");
-                } else {
-                    out.push(ch);
-                }
-            }
-            Some('"') => {
-                if escaped {
-                    escaped = false;
-                    out.push('\\');
-                    out.push(ch);
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    quote = None;
-                    out.push('"');
-                } else {
-                    out.push(ch);
-                }
-            }
-            Some(_) => unreachable!(),
-        }
-    }
-    if quote.is_some() {
-        return None;
-    }
-    Some(out)
 }
 
 fn decode_body(bytes: &[u8], content_type: Option<&str>, forced_charset: Option<&str>) -> String {

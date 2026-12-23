@@ -1,0 +1,806 @@
+//! Regression tests ported from upstream Legado's JVM test suite.
+//!
+//! Each test names the upstream file/case it mirrors and keeps the original
+//! fixture/assertion semantics, adapted only at the entry point (local HTTP
+//! fixture instead of direct Kotlin API calls).
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use rule_rt::{Book, Chapter, CompiledSource, Config, Engine, ReviewPageLocals, SearchBook};
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct Captured {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+#[derive(Clone)]
+struct ResponseSpec {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+    headers: Vec<(String, String)>,
+}
+
+impl ResponseSpec {
+    fn html(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            content_type: "text/html; charset=utf-8".to_string(),
+            body: body.into().into_bytes(),
+            headers: Vec::new(),
+        }
+    }
+
+    fn json(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            content_type: "application/json; charset=utf-8".to_string(),
+            body: body.into().into_bytes(),
+            headers: Vec::new(),
+        }
+    }
+
+    fn bytes(content_type: &str, body: Vec<u8>, headers: Vec<(&str, &str)>) -> Self {
+        Self {
+            status: 200,
+            content_type: content_type.to_string(),
+            body,
+            headers: headers
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        }
+    }
+}
+
+fn serve(
+    handler: impl Fn(&Captured) -> ResponseSpec + Send + Sync + 'static,
+) -> (u16, Arc<Mutex<Vec<Captured>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_thread = captured.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break None;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let mut lines = head.lines();
+            let first = lines.next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_string();
+            let path = parts.next().unwrap_or("/").to_string();
+            let mut headers = HashMap::new();
+            for line in lines {
+                if let Some((name, value)) = line.split_once(':') {
+                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                }
+            }
+            let content_length = headers
+                .get("content-length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            while buf.len() < header_end + content_length {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+            }
+            let body = String::from_utf8_lossy(
+                &buf[header_end..(header_end + content_length).min(buf.len())],
+            )
+            .to_string();
+            let request = Captured {
+                method,
+                path,
+                headers,
+                body,
+            };
+            captured_thread.lock().unwrap().push(request.clone());
+            let response = handler(&request);
+            let mut head = format!(
+                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                response.status,
+                response.content_type,
+                response.body.len()
+            );
+            for (name, value) in &response.headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&response.body);
+        }
+    });
+    (port, captured)
+}
+
+fn compile_for_port(port: u16, mut source: Value) -> CompiledSource {
+    let base = format!("http://127.0.0.1:{port}");
+    source["bookSourceName"] = json!("ported-fixture");
+    source["bookSourceUrl"] = json!(base);
+    let raw = source.to_string();
+    Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap()
+}
+
+fn search_full(
+    handler: impl Fn(&Captured) -> ResponseSpec + Send + Sync + 'static,
+    mut source: Value,
+) -> (Vec<SearchBook>, Arc<Mutex<Vec<Captured>>>) {
+    let (port, captured) = serve(handler);
+    if source.get("searchUrl").is_none() {
+        source["searchUrl"] = json!("/fixture");
+    }
+    let compiled = compile_for_port(port, source);
+    let books = compiled.search("x", 1).unwrap();
+    (books, captured)
+}
+
+fn search_with(
+    handler: impl Fn(&Captured) -> ResponseSpec + Send + Sync + 'static,
+    rule_search: Value,
+) -> Vec<SearchBook> {
+    search_full(handler, json!({ "ruleSearch": rule_search })).0
+}
+
+fn search_html(html: &'static str, rule_search: Value) -> Vec<SearchBook> {
+    search_with(move |_| ResponseSpec::html(html), rule_search)
+}
+
+fn ids_for_selector(html: &'static str, selector: &str) -> Vec<String> {
+    search_html(
+        html,
+        json!({
+            "bookList": selector,
+            "name": "@js:result.attr('id')",
+            "bookUrl": "@js:'/book/' + result.attr('id')"
+        }),
+    )
+    .into_iter()
+    .map(|book| book.name)
+    .collect()
+}
+
+// ---------------------------------------------------------------------------
+// app/src/test/java/io/legado/app/model/analyzeRule/AnalyzeByJSoupDomTest.kt
+// The remaining DOM cases live in tests/upstream_dom.rs; these two cover the
+// chained-selection and exact ordering/identity cases beyond that file.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ported_chained_element_selection_preserves_the_original_document() {
+    let html = r#"<div class=list><p><a href='/book'>Book</a></p></div>"#;
+    let rules = json!({
+        "bookList": "class.list@tag.p@tag.a",
+        "name": "text",
+        "bookUrl": "href"
+    });
+    for _ in 0..2 {
+        let books = search_html(html, rules.clone());
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].name, "Book");
+    }
+}
+
+#[test]
+fn ported_positive_and_negative_indexes_keep_selection_order() {
+    let html = r#"<p><a id=a>A</a><a id=b>B</a><a id=c>C</a></p>"#;
+    assert_eq!(ids_for_selector(html, "tag.a[-1,0]"), vec!["c", "a"]);
+    assert_eq!(ids_for_selector(html, "tag.a.0"), vec!["a"]);
+}
+
+// ---------------------------------------------------------------------------
+// app/src/test/java/io/legado/app/model/analyzeRule/AnalyzeRuleElementsNormalizationTest.kt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ported_javascript_array_results_become_usable_element_lists() {
+    let books = search_html(
+        "<html><body>ignored</body></html>",
+        json!({
+            "bookList": "@js:[1, null, 2]",
+            "name": "@js:String(result)",
+            "bookUrl": "@js:'/book/' + String(result)"
+        }),
+    );
+    let names = books.into_iter().map(|book| book.name).collect::<Vec<_>>();
+    assert_eq!(names, vec!["1", "2"]);
+}
+
+// ---------------------------------------------------------------------------
+// app/src/test/java/io/legado/app/SourceCompatibilityTest.kt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ported_native_object_uses_json_path_rules() {
+    fn handler(_: &Captured) -> ResponseSpec {
+        ResponseSpec::json(
+            r#"{"book":{"title":"Nested"},"items":[{"name":"First"},{"name":"Second"}]}"#,
+        )
+    }
+
+    let books = search_with(
+        handler,
+        json!({
+            "bookList": "$.items[*]",
+            "name": "$.name",
+            "bookUrl": "@js:'/book/' + result.name"
+        }),
+    );
+    assert_eq!(
+        books
+            .iter()
+            .map(|book| book.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["First", "Second"]
+    );
+
+    let books = search_with(
+        handler,
+        json!({
+            "bookList": "$",
+            "name": "$.book.title",
+            "bookUrl": "@js:'/book/nested'"
+        }),
+    );
+    assert_eq!(books.first().map(|book| book.name.as_str()), Some("Nested"));
+
+    let books = search_with(
+        handler,
+        json!({
+            "bookList": "$.missing[*]",
+            "name": "$.name",
+            "bookUrl": "$.url"
+        }),
+    );
+    assert!(books.is_empty(), "missing JSONPath list must be empty");
+}
+
+#[test]
+fn ported_escaped_json_path_like_key_keeps_direct_access() {
+    let books = search_with(
+        |_| ResponseSpec::json(r#"{"$.literal":"plain"}"#),
+        json!({
+            "bookList": "$",
+            "name": "@@$.literal",
+            "bookUrl": "@js:'/book/1'"
+        }),
+    );
+    assert_eq!(books.first().map(|book| book.name.as_str()), Some("plain"));
+}
+
+#[test]
+fn ported_jsoup_elements_keep_legacy_attribute_access_from_java_bindings() {
+    let html = r#"<a id="video-artist-name" href="/artist/1">Artist</a>"#;
+    let books = search_html(
+        html,
+        json!({
+            "bookList": "body",
+            "name": r#"@js:(function () {
+                const elements = java.getElements('#video-artist-name');
+                const summary = [
+                    elements.attr('href'),
+                    elements.text(),
+                    elements.html(),
+                    elements.length,
+                    elements[0].tagName()
+                ];
+                elements[0] = 'replacement';
+                summary.push(String(elements[0]));
+                return summary.join('|');
+            })()"#,
+            "bookUrl": "@js:'/book/1'"
+        }),
+    );
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("/artist/1|Artist|Artist|1|a|replacement")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// app/src/test/java/io/legado/app/data/entities/BaseSourceHeaderTest.kt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ported_legacy_single_quoted_header_json_is_accepted() {
+    let (books, captured) = search_full(
+        |_| ResponseSpec::html(r#"<div class="book"><a href="/book/1">Book</a></div>"#),
+        json!({
+            "header": "{Referer:'https://example.com/', 'User-Agent':'test'}",
+            "ruleSearch": {
+                "bookList": "div.book",
+                "name": "a@text",
+                "bookUrl": "a@href"
+            }
+        }),
+    );
+    assert_eq!(books.len(), 1);
+    let captured = captured.lock().unwrap();
+    let request = captured.last().expect("request captured");
+    assert_eq!(
+        request.headers.get("referer").map(String::as_str),
+        Some("https://example.com/")
+    );
+    assert_eq!(
+        request.headers.get("user-agent").map(String::as_str),
+        Some("test")
+    );
+}
+
+#[test]
+fn ported_wrapped_header_scripts_allow_surrounding_whitespace_and_mixed_case() {
+    for (header, expected) in [
+        ("\n <JS>({ 'X-Test': 'tag' })</JS>\t", "tag"),
+        (" \t@JS:({ 'X-Test': 'prefix' })\n", "prefix"),
+    ] {
+        let (books, captured) = search_full(
+            |_| ResponseSpec::html(r#"<div class="book"><a href="/book/1">Book</a></div>"#),
+            json!({
+                "header": header,
+                "ruleSearch": {
+                    "bookList": "div.book",
+                    "name": "a@text",
+                    "bookUrl": "a@href"
+                }
+            }),
+        );
+        assert_eq!(books.len(), 1);
+        let captured = captured.lock().unwrap();
+        let request = captured.last().expect("request captured");
+        assert_eq!(
+            request.headers.get("x-test").map(String::as_str),
+            Some(expected),
+            "header={header:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// app/src/androidTest/java/io/legado/app/model/webBook/SourceContentCompatibilityTest.kt
+// and app/src/androidTest/assets/issue1180-content-rules.json
+// ---------------------------------------------------------------------------
+
+fn run_content_pipeline(
+    chapter_html: &'static str,
+    content_rule: Value,
+    expected_book_name: &str,
+) -> (CompiledSource, Book, String) {
+    let (port, _captured) = serve(move |request| match request.path.as_str() {
+        "/search" => {
+            ResponseSpec::html(r#"<div class="book"><a href="/book/1">测试书籍</a></div>"#)
+        }
+        "/book/1" => ResponseSpec::html(
+            r#"<html><body><h1>测试书籍</h1><a id="toc" href="/toc">目录</a></body></html>"#,
+        ),
+        "/toc" => ResponseSpec::html(
+            r#"<html><body><div id="list"><a href="/chapter">第一章</a></div></body></html>"#,
+        ),
+        "/chapter" => ResponseSpec::html(chapter_html),
+        _ => ResponseSpec::html("missing"),
+    });
+    let source = json!({
+        "bookSourceName": "ported-content",
+        "bookSourceUrl": format!("http://127.0.0.1:{port}"),
+        "searchUrl": "/search",
+        "ruleSearch": {
+            "bookList": "div.book",
+            "name": "a@text",
+            "bookUrl": "a@href"
+        },
+        "ruleBookInfo": {
+            "name": "h1@text",
+            "tocUrl": "#toc@href"
+        },
+        "ruleToc": {
+            "chapterList": "#list a",
+            "chapterName": "text",
+            "chapterUrl": "href"
+        },
+        "ruleContent": content_rule
+    });
+    let compiled = compile_for_port(port, source);
+    let books = compiled.search("x", 1).unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].name, expected_book_name);
+    let book = compiled.info(&books[0].book_url).unwrap();
+    let toc = compiled.toc(&book).unwrap();
+    assert_eq!(toc.len(), 1);
+    let content = compiled.content(&book, &toc[0]).unwrap();
+    (compiled, book, content)
+}
+
+#[test]
+fn ported_original_text_node_and_replacement_rules_retain_chapter_content() {
+    let html = r#"<div class="chapter_content">您现在阅读的是<a href="https://www.303wx.com">303文学<a/>www.303wx.com提供的《示例》<br>正文第一段<br>正文第二段<br>【请收藏 303文学 303wx.com】</div>"#;
+    let (_, _, content) = run_content_pipeline(
+        html,
+        json!({
+            "content": ".chapter_content@textNodes##",
+            "nextContentUrl": "text.下一页@href",
+            "replaceRegex": "##【请收藏 303文学 303wx.com】|.*www.303wx.com.*|您现在阅读的是##"
+        }),
+        "测试书籍",
+    );
+    let lines = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(lines, vec!["正文第一段", "正文第二段"]);
+}
+
+#[test]
+fn ported_xpath_text_selects_direct_text_nodes_only() {
+    let html = r#"<div class="chapter_content">您现在阅读的是<a href="https://www.303wx.com">303文学<a/>www.303wx.com提供的《示例》<br>正文第一段<br>正文第二段<br>【请收藏 303文学 303wx.com】</div>"#;
+    let (_, _, content) = run_content_pipeline(
+        html,
+        json!({
+            "content": "@xpath://div[@class='chapter_content']/text()"
+        }),
+        "测试书籍",
+    );
+    assert!(content.contains("正文第一段"), "{content}");
+    assert!(content.contains("正文第二段"), "{content}");
+    assert!(!content.contains("303文学\n"), "{content}");
+}
+
+#[test]
+fn ported_javascript_base64_and_book_name_replacement_rules_retain_content() {
+    let book_name = "测试书籍";
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!(
+        "<p>正文第一段</p><p>正文第二段</p><p>喜欢{book_name}</p>"
+    ));
+    let html = Box::leak(format!("<script>var content='{encoded}';</script>").into_boxed_str());
+    let (_, _, content) = run_content_pipeline(
+        html,
+        json!({
+            "content": r##"<js>
+var bes = result.match(/PHA\+[A-Za-z0-9+\/]+={0,2}/g);
+if (!bes) {
+    var ml = java.webView(null, baseUrl, null);
+    var txt = java.getString("#txt@html");
+    java.longToast("正文解密失败，转为webView动态加载。");
+} else {
+    var result = [];
+    for (var i = 0; i < bes.length; i++) {
+        var bsej = java.base64Decode(bes[i]);
+        var txtt = String(bsej);
+        result.push(txtt);
+    }
+    var txt = result.join('\n');
+}
+txt;
+</js>"##,
+            "nextContentUrl": r##"<js>
+var u = result.match(/var hhekgsv='(\/\d+\/\d+\/\d+_\d+\.html)';/);
+u ? u[1] : "";
+</js>"##,
+            "replaceRegex": "##本小章还未完.*精彩内容！|(喜欢|请大家收藏.*){{book.name}}|小主.*后面更精彩！|这章没有.*继续阅读！"
+        }),
+        book_name,
+    );
+    assert!(content.contains("正文第一段"), "{content}");
+    assert!(content.contains("正文第二段"), "{content}");
+    assert!(!content.contains(book_name), "{content}");
+}
+
+// ---------------------------------------------------------------------------
+// app/src/test/java/io/legado/app/SourceCompatibilityTest.kt (compression)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ported_brotli_response_is_transparently_decompressed() {
+    let compressed = hex::decode(
+        "1bce00009c05ceb9f028d14e416230f718960a537b0922d2f7b6adef56532c08dff44551516690131494db\
+         6021c7e3616c82c1bc2416abb919aaa06e8d30d82cc2981c2f5c900bfb8ee29d5c03deb1c0dacff80e\
+         abe82ba64ed250a497162006824684db917963ecebe041b352a3e62d629cc97b95cac24265b175171e\
+         5cb384cd0912aeb5b5dd9555f2dd1a9b20688201"
+            .replace(char::is_whitespace, ""),
+    )
+    .unwrap();
+    let books = search_with(
+        move |_| {
+            ResponseSpec::bytes(
+                "application/json; charset=utf-8",
+                compressed.clone(),
+                vec![("Content-Encoding", "br")],
+            )
+        },
+        json!({
+            "bookList": "$",
+            "name": "$.brotli",
+            "bookUrl": "@js:'/book/1'"
+        }),
+    );
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].name, "true");
+}
+
+// ---------------------------------------------------------------------------
+// app/src/test/java/io/legado/app/SourceCompatibilityTest.kt (JS helpers)
+// ---------------------------------------------------------------------------
+// Upstream also wraps these calls in `with (java) { ... }`. QuickJS rejects
+// `with` syntax, so that Rhino-only scope form is tracked in
+// docs/upstream-test-coverage.md rather than emulated.
+
+#[test]
+fn ported_js_crypto_methods_remain_callable_through_eval_and_dynamic_call() {
+    let books = search_html(
+        "<html><body>fixture</body></html>",
+        json!({
+            "bookList": "body",
+            "name": r#"@js:(function () {
+                const directType = typeof java.createSymmetricCrypto;
+                const directCall = java.createSymmetricCrypto(
+                    'AES/CBC/PKCS5Padding',
+                    '0123456789abcdef',
+                    'abcdef0123456789'
+                ) != null;
+                const nested = (function() {
+                    return eval("eval(\"var crypto = java.createSymmetricCrypto; " +
+                        "[typeof java.createSymmetricCrypto, typeof crypto, " +
+                        "crypto('AES/CBC/PKCS5Padding', '0123456789abcdef', " +
+                        "'abcdef0123456789') != null].join(':')\")");
+                })();
+                const method = java['create' + 'SymmetricCrypto'];
+                const dynamic = [typeof method, method.call(
+                    java,
+                    'AES/CBC/PKCS5Padding',
+                    '0123456789abcdef',
+                    'abcdef0123456789'
+                ) != null].join(':');
+                return [directType, directCall].join(':') + '|' + nested + '|' + dynamic;
+            })()"#,
+            "bookUrl": "@js:'/book/1'"
+        }),
+    );
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("function:true|function:function:true|function:true")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// app/src/test/java/io/legado/app/SourceCompatibilityTest.kt (compression)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ported_gzip_and_deflate_responses_are_transparently_decompressed() {
+    use flate2::write::{DeflateEncoder, GzEncoder};
+    use flate2::Compression;
+    use std::io::Write;
+
+    let text = "existing compression remains supported";
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(text.as_bytes()).unwrap();
+    let gzip = gzip.finish().unwrap();
+    let mut deflate = DeflateEncoder::new(Vec::new(), Compression::default());
+    deflate.write_all(text.as_bytes()).unwrap();
+    let deflate = deflate.finish().unwrap();
+
+    for (encoding, body) in [("gzip", gzip), ("deflate", deflate)] {
+        let books = search_with(
+            move |_| {
+                ResponseSpec::bytes(
+                    "text/plain; charset=utf-8",
+                    body.clone(),
+                    vec![("Content-Encoding", encoding)],
+                )
+            },
+            json!({
+                "bookList": "body",
+                "name": "text",
+                "bookUrl": "@js:'/book/1'"
+            }),
+        );
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].name, text, "{encoding}");
+    }
+}
+
+#[test]
+fn ported_supported_and_ignored_url_timeout_values_are_accepted() {
+    for option in [
+        r#"{"timeout":5000}"#,
+        r#"{"timeout":"5000"}"#,
+        r#"{"timeout":5000.0}"#,
+        r#"{"timeout":0}"#,
+        r#"{"timeout":-1}"#,
+        r#"{"timeout":1.5}"#,
+        r#"{"followRedirects":true}"#,
+        r#"{"followRedirects":"1"}"#,
+        r#"{"followRedirects":0}"#,
+        r#"{"followRedirects":"false"}"#,
+        r#"{"followRedirects":2}"#,
+        r#"{"followRedirects":"yes"}"#,
+    ] {
+        let source = json!({
+            "searchUrl": format!("/fixture,{option}"),
+            "ruleSearch": {
+                "bookList": "div.book",
+                "name": "a@text",
+                "bookUrl": "a@href"
+            }
+        });
+        let (books, _captured) = search_full(
+            |_| ResponseSpec::html(r#"<div class="book"><a href="/book/1">Book</a></div>"#),
+            source,
+        );
+        assert_eq!(books.len(), 1, "URL option should remain usable: {option}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// app/src/test/java/io/legado/app/model/analyzeRule/ReviewRuleParserFallbackTest.kt
+// and ReviewRuleParserTest.kt
+// ---------------------------------------------------------------------------
+
+fn compile_review(rule_review: Value) -> CompiledSource {
+    let source = json!({
+        "bookSourceName": "ported-review",
+        "bookSourceUrl": "https://example.com",
+        "ruleReview": rule_review
+    });
+    Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&source.to_string())
+        .unwrap()
+}
+
+fn review_book() -> Book {
+    Book {
+        name: "Book".to_string(),
+        book_url: "https://example.com/book".to_string(),
+        ..Default::default()
+    }
+}
+
+fn review_chapter() -> Chapter {
+    Chapter {
+        title: "Chapter 1".to_string(),
+        url: "https://example.com/chapter/1".to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ported_missing_optional_review_jsonpath_fields_stay_empty_without_warnings() {
+    let source = compile_review(json!({
+        "detailListRule": "$.items",
+        "detailAvatarRule": "$.UserHeadIcon",
+        "detailNameRule": "$.UserName",
+        "detailBadgeRule": "$.TitleInfoList[*].TitleImage",
+        "detailContentRule": "$.Content",
+        "replyListRule": "$.replies",
+        "replyAvatarRule": "$.UserHeadIcon",
+        "replyNameRule": "$.UserName",
+        "replyBadgeRule": "$.TitleInfoList[*].TitleImage",
+        "replyContentRule": "$.Content"
+    }));
+    let page = source
+        .review_detail_from_body(
+            r#"{
+                "items": [{
+                    "UserName": "Alice",
+                    "Content": "Hello",
+                    "replies": [{"UserName": "Bob", "Content": "Reply"}]
+                }]
+            }"#,
+            "https://example.com/chapter/1",
+            &review_book(),
+            &review_chapter(),
+            &ReviewPageLocals::new("1", "key", "1"),
+        )
+        .unwrap();
+    assert!(page.warnings.is_empty(), "{:?}", page.warnings);
+    assert_eq!(page.items.len(), 1);
+    let item = &page.items[0];
+    assert_eq!(item.name.as_deref(), Some("Alice"));
+    assert_eq!(item.avatar, None);
+    assert!(item.badges.is_empty());
+    assert_eq!(item.replies.len(), 1);
+    let reply = &item.replies[0];
+    assert_eq!(reply.name.as_deref(), Some("Bob"));
+    assert_eq!(reply.avatar, None);
+    assert!(reply.badges.is_empty());
+}
+
+#[test]
+fn ported_summary_falls_back_to_list_order_and_ignores_unusable_counts() {
+    let source = compile_review(json!({
+        "summaryListRule": "$.items",
+        "summaryParagraphIndexRule": "$.index",
+        "summaryParagraphDataRule": "$.data",
+        "summaryCountRule": "$.count"
+    }));
+    let result = source
+        .review_summary_from_body(
+            r#"{
+                "items": [
+                    {"data": "first", "count": "2"},
+                    {"count": 3},
+                    {"index": 0, "count": 9},
+                    {"count": 0}
+                ]
+            }"#,
+            "https://example.com/chapter/1",
+            &review_book(),
+            &review_chapter(),
+        )
+        .unwrap();
+    assert_eq!(result.counts, [(1, 2), (2, 3)].into_iter().collect());
+    assert_eq!(
+        result.keys,
+        [(1, "first".to_string()), (2, "2".to_string())]
+            .into_iter()
+            .collect()
+    );
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
+#[test]
+fn ported_summary_accepts_a_json_array_string_returned_by_javascript() {
+    let source = compile_review(json!({
+        "summaryListRule": "@js:JSON.stringify([{index: 3, count: 4}])",
+        "summaryParagraphIndexRule": "index",
+        "summaryCountRule": "count"
+    }));
+    let result = source
+        .review_summary_from_body(
+            "{}",
+            "https://example.com/chapter/1",
+            &review_book(),
+            &review_chapter(),
+        )
+        .unwrap();
+    assert_eq!(result.counts, [(3, 4)].into_iter().collect());
+    assert_eq!(result.keys, [(3, "3".to_string())].into_iter().collect());
+}
+
+#[test]
+fn ported_summary_keeps_every_regex_list_match() {
+    let source = compile_review(json!({
+        "summaryListRule": r#":item:(\d+):(\d+)"#,
+        "summaryParagraphIndexRule": "@js:result[1]",
+        "summaryCountRule": "@js:result[2]"
+    }));
+    let result = source
+        .review_summary_from_body(
+            "item:1:2 item:3:4",
+            "https://example.com/chapter/1",
+            &review_book(),
+            &review_chapter(),
+        )
+        .unwrap();
+    assert_eq!(result.counts, [(1, 2), (3, 4)].into_iter().collect());
+}
