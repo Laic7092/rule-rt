@@ -172,6 +172,7 @@ pub(crate) struct ContentPlan {
     pub source_regex: Option<String>,
     pub image_style: Option<String>,
     pub image_decode_js: Option<String>,
+    pub image_decode: Option<RulePlan>,
     pub pay_action: Option<String>,
 }
 pub(crate) fn compile_source(
@@ -199,19 +200,13 @@ pub(crate) fn compile_source(
     {
         capabilities.insert(Capability::Js);
     }
-    if source
-        .login_check_js
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty())
-    {
-        issues.push(Issue {
-            field: "loginCheckJs".to_string(),
-            kind: IssueKind::IgnoredField,
-            message:
-                "loginCheckJs belongs to the host login flow and is not executed by the engine"
-                    .to_string(),
-        });
+    for value in [
+        source.login_check_js.as_deref(),
+        source.cover_decode_js.as_deref(),
+    ] {
+        if value.map(str::trim).is_some_and(|value| !value.is_empty()) {
+            capabilities.insert(Capability::Js);
+        }
     }
     if source
         .login_url
@@ -628,19 +623,34 @@ pub(crate) fn compile_rss_source(
     {
         capabilities.insert(Capability::Js);
     }
-    for (field, value) in [
-        ("loginCheckJs", source.login_check_js.as_deref()),
-        ("loginUrl", source.login_url.as_deref()),
-    ] {
-        if value.map(str::trim).is_some_and(|value| !value.is_empty()) {
-            issues.push(Issue {
-                field: field.to_string(),
-                kind: IssueKind::IgnoredField,
-                message: format!(
-                    "{field} belongs to the host login flow and is not executed by the engine"
-                ),
-            });
-        }
+    if source
+        .login_check_js
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        capabilities.insert(Capability::Js);
+    }
+    if source
+        .cover_decode_js
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        capabilities.insert(Capability::Js);
+    }
+    if source
+        .login_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        issues.push(Issue {
+            field: "loginUrl".to_string(),
+            kind: IssueKind::IgnoredField,
+            message: "loginUrl is a host/browser responsibility and is not executed by the engine"
+                .to_string(),
+        });
     }
     if let Some(sort_url) = source
         .sort_url
@@ -1151,6 +1161,33 @@ fn compile_content_plan(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
+        image_decode: {
+            let raw = rule
+                .image_decode
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            match raw {
+                Some(value)
+                    if !value.to_ascii_lowercase().starts_with("@js:")
+                        && !value.to_ascii_lowercase().starts_with("js:")
+                        && !value.to_ascii_lowercase().starts_with("<js>")
+                        && !value.contains("##")
+                        && (value.starts_with("return ")
+                            || value.starts_with("function")
+                            || value.contains(';')) =>
+                {
+                    let script = format!("@js:{value}");
+                    compile_opt(
+                        Some(script.as_str()),
+                        "ruleContent.imageDecode",
+                        issues,
+                        capabilities,
+                    )
+                }
+                other => compile_opt(other, "ruleContent.imageDecode", issues, capabilities),
+            }
+        },
         pay_action: rule
             .pay_action
             .as_deref()

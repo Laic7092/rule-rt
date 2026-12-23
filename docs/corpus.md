@@ -112,15 +112,16 @@ These are durable engine behaviors, not sample-specific results:
   `JavaImporter`, digest/HMAC and legacy AES/DES/3DES helpers, byte-array
   `SymmetricCrypto` and `javax.crypto.Cipher`
 - `ruleReview` summary/detail/reply parsing with the JSON content protocol and per-rule warnings
+- replace/purification rule evaluation (plain, regex, `@js:`, scope/order filtering, protected media markers, Java-regex fallback) and import parsing (share links, base64, gzip, mixed source classification)
+- `loginCheckJs` response rewriting, `coverDecodeJs` URL decoding, and `imageDecode`/`imageStyle` content post-processing executed by the engine
 
 ## Known remaining gaps
 
 - media playback/rendering and downloads (engine emits media descriptors; host owns players/renderers/downloaders)
 - browser/WebView login and verification flows without a configured `BrowserCapability`
-- host-side execution of `coverDecodeJs`, `imageDecode`, and `payAction` (exposed as descriptors/hints)
+- host-side execution of `payAction` (exposed as a hint); `coverDecodeJs`, `imageDecode`, and `imageStyle` are evaluated by the engine
 - arbitrary `Packages.*` Java reflection and full `okhttp3` builders
 - live sites protected by browser challenges or dynamically injected content
-- `loginCheckJs` / `loginUrl` are host-owned and reported as ignored; they are
-  not executed by the engine
+- `loginUrl` remains a host/browser responsibility; `loginCheckJs` is executed by the engine after each fetch
 - review vote/post/delete actions remain host-owned URL templates (review
   parsing itself is implemented)

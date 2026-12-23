@@ -160,13 +160,29 @@ downloads it:
   for audio (`bookSourceType=1`), image/comic (`2`), and video (`4`)
 - `ContentOutcome.image_style`, `image_decode_js`, `pay_action`: host-renderer
   and purchase-flow hints from `ruleContent`
-- `CompiledSource::media_config()`: source-level media hints including
-  `coverDecodeJs`
+- `CompiledSource::media_config()`: source-level media hints (raw descriptors)
+- `CompiledSource::decode_cover_url(cover_url)`: evaluates `coverDecodeJs` and
+  returns the decoded URL; failures keep the raw URL and emit a warning
+- content `imageDecode` / `imageStyle` are applied to `<img>` tags before media
+  descriptors are extracted
 - `CompiledSource::download_resources(book)`: file-source (`3`) descriptors from
   resolved `downloadUrls`
 - `CompiledSource::fetch_bytes(url)`: fetches raw bytes through the active
   transport (including source headers/cookies) when the host wants the engine to
   perform the request
+
+## Replace rules and imports
+
+- `Engine::replace_text` / `apply_replace_rules(text, rules, context, target)`:
+  pure Legado `ReplaceRule` evaluation (scope/order/disabled filtering, plain
+  and regex replacements, `@js:` script replacements, protected media markers,
+  and QuickJS fallback for Java regex syntax). The host decides when to apply
+  the result; caching/display policy stays host-owned.
+- `Engine::import_text` / `parse_share_text` / `decode_bytes` /
+  `split_sources`: side-effect-free parsing of share links, base64/data URLs,
+  gzip payloads, and mixed JSON into book sources, RSS sources, and replace
+  rules. The engine never fetches remote import URLs or writes a source
+  registry; the host fetches bytes through its transport if needed.
 
 ## Pagination and JavaScript governance
 

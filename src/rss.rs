@@ -334,6 +334,7 @@ impl CompiledRssSource {
                     response.status
                 },
                 headers: response.headers,
+                warnings: Vec::new(),
             }
         } else {
             self.http.request_options(
@@ -351,6 +352,16 @@ impl CompiledRssSource {
             )?
         };
         crate::cancel::check()?;
+        let login_warnings = self.apply_login_check(&mut fetched, vars)?;
+        if !login_warnings.is_empty() {
+            fetched.warnings.extend(login_warnings);
+            crate::event::warnings(
+                &self.host,
+                "loginCheckJs",
+                &self.source.source_url,
+                &fetched.warnings,
+            );
+        }
         if let Some(script) = spec.body_js.as_deref().filter(|_| !raw_hex) {
             let output = crate::js::eval_js(
                 script,
@@ -361,6 +372,95 @@ impl CompiledRssSource {
             fetched.body = output;
         }
         Ok(fetched)
+    }
+
+    fn apply_login_check(
+        &self,
+        fetched: &mut crate::http::Fetched,
+        vars: &HashMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let Some(script) = self
+            .source_projection
+            .login_check_js
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        let script = crate::rule::extract_js_script(script).unwrap_or_else(|| script.to_string());
+        let checked = match crate::js::eval_login_check_response(
+            &script,
+            &fetched.body,
+            &fetched.final_url,
+            fetched.status,
+            &fetched.headers,
+            vars,
+        ) {
+            Ok(checked) => checked,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(error) => {
+                return Ok(vec![format!(
+                    "loginCheckJs failed, the response was kept: {error}"
+                )]);
+            }
+        };
+        let Some(checked) = checked else {
+            return Ok(Vec::new());
+        };
+        let mut warnings = Vec::new();
+        if let Some(url) = checked.url.filter(|value| !value.trim().is_empty()) {
+            fetched.final_url = url;
+        }
+        if let Some(status) = checked.status.filter(|status| *status >= 200) {
+            fetched.status = status;
+        }
+        if checked.body != fetched.body {
+            warnings.push("loginCheckJs replaced the response body".to_string());
+            fetched.body = checked.body;
+        }
+        Ok(warnings)
+    }
+
+    /// Evaluate `coverDecodeJs` for an RSS source. A broken script keeps the
+    /// raw URL and reports a warning event.
+    pub fn decode_cover_url(&self, cover_url: &str) -> Result<String> {
+        let raw = cover_url.trim();
+        if raw.is_empty() {
+            return Ok(String::new());
+        }
+        let Some(script) = self
+            .source_projection
+            .cover_decode_js
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(raw.to_string());
+        };
+        let _runtime = self.runtime(None, 1, None);
+        let vars = self.operation_vars(None, 1, None);
+        let script = crate::rule::extract_js_script(script).unwrap_or_else(|| script.to_string());
+        match crate::js::eval_js(
+            &script,
+            &JsInput::Text(raw.to_string()),
+            self.source_projection.book_source_url.trim(),
+            &vars,
+        ) {
+            Ok(output) if !output.trim().is_empty() => Ok(output.trim().to_string()),
+            Ok(_) => Ok(raw.to_string()),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(error) => {
+                let warning = format!("coverDecodeJs failed, keeping the raw url: {error}");
+                crate::event::warnings(
+                    &self.host,
+                    "coverDecodeJs",
+                    &self.source.source_url,
+                    &[warning],
+                );
+                Ok(raw.to_string())
+            }
+        }
     }
 
     /// Parse the RSS source `sortUrl` into category entries.
@@ -433,7 +533,7 @@ impl CompiledRssSource {
         let fetched = self.fetch_url(&target, &self.source_base, &vars)?;
         let field_base = self.field_base(&fetched.final_url);
         let body = ParsedBody::parse(&fetched.body);
-        let mut warnings = Vec::new();
+        let mut warnings = fetched.warnings.clone();
 
         let Some(list_rule) = self.plan.articles.as_ref() else {
             let articles = parse_default_feed(&fetched.body, sort_name, &self.source.source_url)?;
@@ -530,6 +630,7 @@ impl CompiledRssSource {
             if let Some(raw_image) = raw_image {
                 let image = resolve_url(&self.source_base, &raw_image);
                 if !image.is_empty() {
+                    let image = self.decode_cover_url(&image).unwrap_or(image);
                     article.image = Some(image);
                 }
             }

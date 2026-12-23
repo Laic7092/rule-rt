@@ -29,7 +29,9 @@ media and file descriptors; corpus scan and upstream reference workflows.
 - Close rule/selector/JSONPath/Regex/legacy-field and JS-extension gaps observed
   in real sources and upstream Kotlin.
 - Complete pipeline coverage: explore formats, RSS, file downloads,
-  and review/pay/login host actions.
+  replace/purification evaluation, import parsing, and review/pay/login host
+  actions (engine evaluates rule JS such as `loginCheckJs`, `coverDecodeJs`,
+  and `imageDecode`; hosts own UI, browser, media I/O, and downloads).
 - Execution control: cancellation, retries, `concurrentRate`, progress events,
   and configurable page caps.
 

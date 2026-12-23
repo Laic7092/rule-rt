@@ -166,6 +166,25 @@ impl Engine {
             self.config.js.clone(),
         )
     }
+
+    /// Parse an import payload (share link, base64, gzip or bare JSON) into
+    /// book sources, RSS sources and replace rules without touching storage.
+    /// Remote URLs are rejected here; the host fetches them and calls
+    /// [`crate::decode_bytes`] / [`crate::split_sources`] instead.
+    pub fn import_text(&self, text: &str) -> Result<crate::import::Imported> {
+        crate::import::import_text(text)
+    }
+
+    /// Evaluate Legado replace/purification rules against text.
+    pub fn replace_text(
+        &self,
+        text: &str,
+        rules: &[crate::replace::ReplaceRule],
+        context: &crate::replace::ReplaceContext,
+        target: crate::replace::ReplaceTarget,
+    ) -> crate::replace::ReplaceOutcome {
+        crate::replace::apply(text, rules, context, target)
+    }
 }
 
 impl CompiledSource {
@@ -317,6 +336,7 @@ impl CompiledSource {
                     response.status
                 },
                 headers: response.headers,
+                warnings: Vec::new(),
             }
         } else {
             self.http.request_options(
@@ -334,6 +354,16 @@ impl CompiledSource {
             )?
         };
         crate::cancel::check()?;
+        let login_warnings = self.apply_login_check(&mut fetched, vars)?;
+        if !login_warnings.is_empty() {
+            fetched.warnings.extend(login_warnings);
+            crate::event::warnings(
+                &self.host,
+                "loginCheckJs",
+                &self.source.book_source_url,
+                &fetched.warnings,
+            );
+        }
         if let Some(script) = spec.body_js.as_deref().filter(|_| !raw_hex) {
             let output = crate::js::eval_js(
                 script,
@@ -344,6 +374,54 @@ impl CompiledSource {
             fetched.body = output;
         }
         Ok(fetched)
+    }
+
+    fn apply_login_check(
+        &self,
+        fetched: &mut Fetched,
+        vars: &HashMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let Some(script) = self
+            .source
+            .login_check_js
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        let script = crate::rule::extract_js_script(script).unwrap_or_else(|| script.to_string());
+        let checked = match crate::js::eval_login_check_response(
+            &script,
+            &fetched.body,
+            &fetched.final_url,
+            fetched.status,
+            &fetched.headers,
+            vars,
+        ) {
+            Ok(checked) => checked,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(error) => {
+                return Ok(vec![format!(
+                    "loginCheckJs failed, the response was kept: {error}"
+                )]);
+            }
+        };
+        let Some(checked) = checked else {
+            return Ok(Vec::new());
+        };
+        let mut warnings = Vec::new();
+        if let Some(url) = checked.url.filter(|value| !value.trim().is_empty()) {
+            fetched.final_url = url;
+        }
+        if let Some(status) = checked.status.filter(|status| *status >= 200) {
+            fetched.status = status;
+        }
+        if checked.body != fetched.body {
+            warnings.push("loginCheckJs replaced the response body".to_string());
+            fetched.body = checked.body;
+        }
+        Ok(warnings)
     }
 
     pub fn explore_entries(&self) -> Result<Vec<ExploreEntry>> {
@@ -557,7 +635,10 @@ impl CompiledSource {
             kind: kind.unwrap_or_default(),
             last_chapter: last_chapter.unwrap_or_default(),
             update_time: update_time.unwrap_or_default(),
-            cover_url: self.resolve_url_string(field_base, &cover_raw),
+            cover_url: {
+                let resolved = self.resolve_url_string(field_base, &cover_raw);
+                self.decode_cover_url(&resolved)?
+            },
             word_count: word_count.unwrap_or_default(),
             download_urls: self.resolve_download_urls(field_base, &download_raw),
         })
@@ -615,6 +696,7 @@ impl CompiledSource {
                 break;
             }
             let fetched = self.fetch_url(&current_url, &self.source_base, &vars)?;
+            warnings.extend(fetched.warnings.clone());
             crate::event::progress(
                 &self.host,
                 "toc",
@@ -798,6 +880,7 @@ impl CompiledSource {
                 break;
             }
             let fetched = self.fetch_url(&current_url, &self.source_base, &vars)?;
+            warnings.extend(fetched.warnings.clone());
             crate::event::progress(
                 &self.host,
                 "content",
@@ -858,6 +941,7 @@ impl CompiledSource {
                 let replace_item = body_root_item(body);
                 text = replace.apply_in(&text, &replace_item, field_base.as_str(), &vars)?;
             }
+            text = self.apply_image_rules(plan, &text, field_base.as_str(), &vars)?;
             if !text.is_empty() && self.source.source_type() != 0 {
                 let kind = MediaKind::from_source_type(self.source.source_type());
                 let referer = field_base.to_string();
@@ -921,6 +1005,115 @@ impl CompiledSource {
             image_decode_js: plan.image_decode_js.clone(),
             pay_action: plan.pay_action.clone(),
         })
+    }
+
+    /// Evaluate `coverDecodeJs` for a cover URL. A broken script keeps the raw
+    /// URL and reports a warning event instead of costing the host its cover.
+    pub fn decode_cover_url(&self, cover_url: &str) -> Result<String> {
+        let raw = cover_url.trim();
+        if raw.is_empty() {
+            return Ok(String::new());
+        }
+        let Some(script) = self
+            .source
+            .cover_decode_js
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(raw.to_string());
+        };
+        let _runtime = self.runtime(None, 1, None, None);
+        let vars = self.operation_vars(None, 1, None, None);
+        let script = crate::rule::extract_js_script(script).unwrap_or_else(|| script.to_string());
+        match crate::js::eval_js(
+            &script,
+            &JsInput::Text(raw.to_string()),
+            self.source.book_source_url.trim(),
+            &vars,
+        ) {
+            Ok(output) if !output.trim().is_empty() => Ok(output.trim().to_string()),
+            Ok(_) => Ok(raw.to_string()),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(error) => {
+                let warning = format!("coverDecodeJs failed, keeping the raw url: {error}");
+                crate::event::warnings(
+                    &self.host,
+                    "coverDecodeJs",
+                    &self.source.book_source_url,
+                    &[warning],
+                );
+                Ok(raw.to_string())
+            }
+        }
+    }
+
+    fn apply_image_rules(
+        &self,
+        plan: &crate::compile::ContentPlan,
+        text: &str,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<String> {
+        if plan.image_decode.is_none() && plan.image_style.is_none() {
+            return Ok(text.to_string());
+        }
+        if !text.to_ascii_lowercase().contains("<img") {
+            return Ok(text.to_string());
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0usize;
+        for tag_match in img_tag_re().find_iter(text) {
+            out.push_str(&text[last..tag_match.start()]);
+            let mut tag = tag_match.as_str().to_string();
+            if let Some(decode) = plan.image_decode.as_ref() {
+                if let Some(captures) = img_src_re().captures(&tag) {
+                    let raw = captures
+                        .get(3)
+                        .or_else(|| captures.get(4))
+                        .or_else(|| captures.get(5))
+                        .map(|value| value.as_str().to_string())
+                        .unwrap_or_default();
+                    if !raw.trim().is_empty() {
+                        let decoded = {
+                            let item = Item::Text(Cow::Borrowed(raw.as_str()));
+                            decode
+                                .eval_string(&item, base_url, vars)?
+                                .unwrap_or_default()
+                        };
+                        if !decoded.trim().is_empty() && decoded != raw {
+                            let whole = captures.get(0).expect("full match");
+                            let attr = captures.get(1).map(|m| m.as_str()).unwrap_or("src");
+                            let replacement =
+                                format!("{attr}=\"{}\"", decoded.replace('"', "&quot;"));
+                            tag = format!(
+                                "{}{}{}",
+                                &tag[..whole.start()],
+                                replacement,
+                                &tag[whole.end()..]
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(style) = plan.image_style.as_deref() {
+                let attr = format!("style=\"{}\"", style.replace('"', "&quot;"));
+                match img_style_re().find(&tag) {
+                    Some(found) => {
+                        tag = format!("{}{}{}", &tag[..found.start()], attr, &tag[found.end()..]);
+                    }
+                    None => {
+                        if let Some(end) = tag.rfind('>') {
+                            tag.insert_str(end, &format!(" {attr}"));
+                        }
+                    }
+                }
+            }
+            out.push_str(&tag);
+            last = tag_match.end();
+        }
+        out.push_str(&text[last..]);
+        Ok(out)
     }
 
     /// Fetch raw bytes through the source transport (host transport or reqwest).
@@ -1069,7 +1262,10 @@ impl CompiledSource {
                 name: name.unwrap_or_default(),
                 author: author.unwrap_or_default(),
                 book_url: self.resolve_url_string(field_base, &raw_book_url),
-                cover_url: self.resolve_url_string(field_base, &raw_cover_url),
+                cover_url: {
+                    let resolved = self.resolve_url_string(field_base, &raw_cover_url);
+                    self.decode_cover_url(&resolved)?
+                },
                 intro: intro.unwrap_or_default(),
                 kind: kind.unwrap_or_default(),
                 last_chapter: last_chapter.unwrap_or_default(),
@@ -1316,6 +1512,28 @@ fn normalize_media_url(base: &Url, raw: &str) -> Option<String> {
             .map(|url| url.to_string())
             .unwrap_or_else(|_| raw.to_string()),
     )
+}
+
+fn img_tag_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?is)<img\b[^>]*>").expect("valid img regex"))
+}
+
+fn img_src_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?is)\b(src|data-src|data-original)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))"#,
+        )
+        .expect("valid img src regex")
+    })
+}
+
+fn img_style_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r#"(?is)\bstyle\s*=\s*("[^"]*"|'[^']*')"#).expect("valid img style regex")
+    })
 }
 
 fn looks_like_media_url(value: &str, kind: MediaKind) -> bool {

@@ -30,4 +30,7 @@ pub enum Error {
 
     #[error("js error: {0}")]
     Js(String),
+
+    #[error("import error: {0}")]
+    Import(String),
 }

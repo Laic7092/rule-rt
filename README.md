@@ -113,6 +113,10 @@ search / info / toc / content
   multi-match CSS/XPath/JSONPath strings join with newline
 - `search`, `info`, `toc` (40-page cap with `truncated` report), `content`
   (10-page cap with `nextUrl` and `truncated` report)
+- replace/purification rules (`ReplaceRule`): plain/`isRegex` rules with `order`, `scope`, `excludeScope`, `scopeTitle`/`scopeContent`, `@js:` replacements, protected `<img>`/`<script>`/`<style>`/newpage markers, and a QuickJS fallback for Java regex constructs
+- import parsing (`Engine::import_text` / `parse_share_text` / `decode_bytes` / `split_sources`): `legado://` / `yuedu://` share links, base64/data URLs, gzip, bare JSON, classification into book sources / RSS sources / replace rules, and unknown-field preservation; remote-URL fetching and storage stay with the host
+- `loginCheckJs` runs after every fetch with a `StrResponse` `result` and may rewrite body/url/status; failures keep the original response and surface a warning
+- `coverDecodeJs` is evaluated by the library via `decode_cover_url` (and during search/info cover resolution); `imageDecode` and `imageStyle` are applied to content `<img>` tags before media extraction
 - `explore_entries()` / `explore(entry, page)` for JSON and `title::url`
   explore categories, including `{{page}}` and URL options; JSON parsing is
   lenient like upstream Gson (single quotes, unquoted keys, comments, trailing
@@ -146,7 +150,7 @@ search / info / toc / content
   - `bookSourceType=1` audio, `2` image/comic, `4` video produce
     `ContentOutcome.media` resources with resolved URLs, request headers and
     referer
-  - `ContentOutcome` exposes `imageStyle`, `imageDecode`, and `payAction`
+  - `ContentOutcome` exposes `imageStyle`, `imageDecode`/`image_decode_js`, and `payAction` hints while decoded image URLs and styles are applied to content
     for the host renderer/action handler
   - `bookSourceType=3` file sources expose `downloadUrls` through
     `download_resources(book)`
@@ -171,6 +175,7 @@ search / info / toc / content
     accessors
   - `source.putLoginHeader/getLoginHeader/getLoginHeaderMap/removeLoginHeader`,
     `source.putLoginInfo/getLoginInfo/getLoginInfoMap/removeLoginInfo`
+  - `Packages.io.legado.app.help.http.StrResponse` (used by `loginCheckJs`) and `java.url` / `java.urlNoQuery`
   - persistent `book.getVariable/putVariable` and
     `chapter.getVariable/putVariable`
   - minimal `Packages.okhttp3` shim and `Packages.android.util.Base64`
@@ -204,8 +209,8 @@ search / info / toc / content
   bridge and media descriptors
 - browser/WebView rules fail explicitly when no `BrowserCapability` is
   configured
-- `loginCheckJs` and `loginUrl` are host-owned and reported as ignored;
-  `coverDecodeJs` is exposed through `media_config()` for the host
+- `loginUrl` remains a host/browser responsibility and is reported as ignored;
+  media playback/rendering and file/image downloading remain host responsibilities, while `loginCheckJs`, `coverDecodeJs`, `imageDecode`, and `imageStyle` are evaluated by the engine
 - arbitrary Java reflection / `Packages.*` outside the compact bridge
 - `okhttp3` is only a partial JS shim (no real interceptors, TLS/proxy
   configuration, or full OkHttp API surface)

@@ -60,6 +60,7 @@ pub(crate) struct Fetched {
     pub body: String,
     pub status: u16,
     pub headers: HashMap<String, String>,
+    pub warnings: Vec<String>,
 }
 
 /// Raw binary response returned by [`crate::CompiledSource::fetch_bytes`].
@@ -206,6 +207,7 @@ impl HttpSession {
             body,
             status: response.status,
             headers: response.headers,
+            warnings: Vec::new(),
         })
     }
 

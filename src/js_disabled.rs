@@ -110,3 +110,14 @@ pub fn eval_url_script(
 ) -> Result<String> {
     Err(disabled())
 }
+
+pub fn eval_login_check_response(
+    _script: &str,
+    _body: &str,
+    _url: &str,
+    _status: u16,
+    _headers: &HashMap<String, String>,
+    _vars: &HashMap<String, String>,
+) -> Result<Option<crate::js::LoginCheckResponse>> {
+    Err(disabled())
+}

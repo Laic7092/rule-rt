@@ -391,9 +391,9 @@ pub struct ContentOutcome {
     pub media: Vec<MediaResource>,
     /// Raw ruleContent.imageStyle hint for the host renderer.
     pub image_style: Option<String>,
-    /// Host-owned image byte decode script (ruleContent.imageDecode).
+    /// Raw ruleContent.imageDecode script/rule (evaluated by the engine when content is parsed).
     pub image_decode_js: Option<String>,
-    /// Host-owned pay action (ruleContent.payAction).
+    /// Host-owned pay action hint (ruleContent.payAction).
     pub pay_action: Option<String>,
 }
 

@@ -1,0 +1,238 @@
+#![allow(dead_code)]
+use std::time::{Duration, Instant};
+
+use rquickjs::{Context, Runtime};
+
+const JS_MAX_STACK_SIZE: usize = 1024 * 1024;
+
+const JS_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
+pub const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceRuleStep {
+    pub pattern: String,
+    pub flags: String,
+    pub replacement: String,
+    #[serde(default)]
+    pub is_script: bool,
+}
+
+pub fn apply_rules(text: &str, rules: &[ReplaceRuleStep]) -> Result<String, String> {
+    apply_rules_with_timeout(text, rules, DEFAULT_SCRIPT_TIMEOUT)
+}
+
+pub fn apply_rules_with_timeout(
+    text: &str,
+    rules: &[ReplaceRuleStep],
+    timeout: Duration,
+) -> Result<String, String> {
+    if text.is_empty() || rules.is_empty() {
+        return Ok(text.to_string());
+    }
+
+    let runtime = Runtime::new().map_err(|error| format!("初始化脚本引擎失败: {error}"))?;
+    runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
+    runtime.set_memory_limit(JS_MEMORY_LIMIT);
+
+    let deadline = Instant::now() + timeout;
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        crate::cancel::is_cancelled() || Instant::now() >= deadline
+    })));
+
+    let context =
+        Context::full(&runtime).map_err(|error| format!("初始化脚本上下文失败: {error}"))?;
+
+    let rules_literal = json_literal(
+        &serde_json::to_value(rules).map_err(|error| format!("规则序列化失败: {error}"))?,
+    );
+
+    let protected = crate::replace_protect::protect_for_rules(
+        text,
+        rules.iter().map(|rule| rule.pattern.as_str()),
+    );
+    let protected_literal =
+        json_literal(&serde_json::Value::String(protected.content().to_string()));
+
+    let result = context.with(|ctx| {
+        let setup = format!(
+            "globalThis.__readerInput = {protected_literal};\nglobalThis.__readerRules = {rules_literal};"
+        );
+        ctx.eval::<(), _>(setup.as_bytes())
+            .map_err(|error| format!("注入规则失败: {error}"))?;
+
+        let script = format!("({PROCESSOR})");
+        ctx.eval::<String, _>(script.as_bytes())
+            .map_err(|error| format!("执行净化脚本失败: {error}"))
+    });
+
+    match result {
+        Err(_) if Instant::now() >= deadline => Err(format!(
+            "净化脚本执行超时（超过 {}），已中止；请检查规则里是否有死循环",
+            human_duration(timeout)
+        )),
+        Ok(output) => Ok(protected.restore(&output)),
+        other => other,
+    }
+}
+
+fn human_duration(timeout: Duration) -> String {
+    if timeout.as_secs() >= 1 {
+        format!("{} 秒", timeout.as_secs_f32().round() as u64)
+    } else {
+        format!("{} 毫秒", timeout.as_millis())
+    }
+}
+
+fn json_literal(value: &serde_json::Value) -> String {
+    let raw = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    raw.replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+const PROCESSOR: &str = r#"
+(function () {
+  var out = globalThis.__readerInput;
+  var rules = globalThis.__readerRules;
+  for (var i = 0; i < rules.length; i++) {
+    var rule = rules[i];
+    var re = new RegExp(rule.pattern, rule.flags);
+    if (rule.isScript) {
+      var fn = new Function('result', 'return eval(' + JSON.stringify(rule.replacement) + ')');
+      out = out.replace(re, function (match) {
+        var value = fn(String(match));
+        return value === undefined || value === null ? '' : String(value);
+      });
+    } else {
+      out = out.replace(re, rule.replacement);
+    }
+  }
+  return out;
+})()
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(pattern: &str, replacement: &str) -> ReplaceRuleStep {
+        ReplaceRuleStep {
+            pattern: pattern.to_string(),
+            flags: "gm".to_string(),
+            replacement: replacement.to_string(),
+            is_script: false,
+        }
+    }
+
+    fn script(pattern: &str, code: &str) -> ReplaceRuleStep {
+        ReplaceRuleStep {
+            pattern: pattern.to_string(),
+            flags: "gm".to_string(),
+            replacement: code.to_string(),
+            is_script: true,
+        }
+    }
+
+    #[test]
+    fn applies_plain_rules_in_order() {
+        let rules = vec![plain("aaa", "b"), plain("b+", "c")];
+        assert_eq!(apply_rules("aaa aaa", &rules).unwrap(), "c c");
+    }
+
+    #[test]
+    fn script_sees_matched_text_as_result() {
+        let code = r#"R = result; R == "１" ? "1" : R == "２" ? "2" : R"#;
+        let rules = vec![script("[０-９]", code)];
+        assert_eq!(apply_rules("１２", &rules).unwrap(), "12");
+    }
+
+    #[test]
+    fn script_can_reuse_globals_across_matches() {
+        let code = r#"
+            function M(x) { return result.search(x) == -1 ? false : true }
+            M("ꁘꁘꁘ") ? "混帐" : result
+        "#;
+        let rules = vec![script("ꁘ+", code)];
+        assert_eq!(apply_rules("aꁘꁘꁘb", &rules).unwrap(), "a混帐b");
+    }
+
+    #[test]
+    fn script_returning_non_string_is_coerced() {
+        let rules = vec![script("\\d", "42")];
+        assert_eq!(apply_rules("x1y", &rules).unwrap(), "x42y");
+    }
+
+    #[test]
+    fn script_returning_null_drops_the_match() {
+        let rules = vec![script("广告", "null")];
+        assert_eq!(apply_rules("正文广告正文", &rules).unwrap(), "正文正文");
+    }
+
+    #[test]
+    fn broken_script_reports_error_instead_of_panicking() {
+        let rules = vec![script("x", "this is not javascript(")];
+        assert!(apply_rules("x", &rules).is_err());
+    }
+
+    #[test]
+    fn plain_replacement_supports_group_references() {
+        let rules = vec![plain("(.*)阴暗", "$1难看")];
+        assert_eq!(apply_rules("他露出阴暗", &rules).unwrap(), "他露出难看");
+    }
+
+    #[test]
+    fn plain_and_script_rules_mix_in_declared_order() {
+        let rules = vec![
+            plain("甲", "乙"),
+            script("乙", r#"result + "丙""#),
+            plain("丙", "丁"),
+        ];
+        assert_eq!(apply_rules("甲", &rules).unwrap(), "乙丁");
+    }
+
+    #[test]
+    fn text_with_quotes_and_newlines_survives_injection() {
+        let rules = vec![plain("x", "y")];
+        let input = "a\"b\\c\nd\u{2028}e";
+        let out = apply_rules(input, &rules).unwrap();
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn infinite_loop_is_interrupted_by_the_deadline() {
+        let rules = vec![script("x", "while (true) {}")];
+        let started = Instant::now();
+        let result = apply_rules_with_timeout("x", &rules, Duration::from_millis(300));
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "死循环脚本不该返回成功");
+        let message = result.unwrap_err();
+        assert!(message.contains("超时"), "错误文案应说明是超时：{message}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "中断后应立刻返回，实际用了 {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn pathological_backtracking_eventually_returns() {
+        let rules = vec![plain("(a+)+$", "b")];
+        let text = "a".repeat(26) + "!";
+        let started = Instant::now();
+        let result = apply_rules_with_timeout(&text, &rules, Duration::from_millis(50));
+        assert!(result.is_ok() || result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "回溯应最终结束，实际用了 {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn fast_script_finishes_within_the_deadline() {
+        let rules = vec![script("[０-９]", r#"R = result; R"#)];
+        let out = apply_rules_with_timeout("１２３", &rules, Duration::from_secs(5)).unwrap();
+        assert_eq!(out, "１２３");
+    }
+}

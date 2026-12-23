@@ -15,9 +15,14 @@ mod error;
 mod event;
 mod host;
 mod http;
+mod import;
 mod js;
 mod json_lenient;
 mod rate_limit;
+mod replace;
+#[cfg(feature = "js")]
+mod replace_js;
+mod replace_protect;
 mod request;
 mod review;
 mod rss;
@@ -40,7 +45,15 @@ pub use host::{
     HttpTransport,
 };
 pub use http::FetchedBytes;
+pub use import::{
+    decode_bytes, import_inline, import_text, is_remote, parse_share_text, split_sources,
+    ImportKind, ImportLink, ImportOrigin, Imported,
+};
 pub use js::JsConfig;
+pub use replace::{
+    apply as apply_replace_rules, replace_all_with_js, FailedRule, ReplaceContext, ReplaceOutcome,
+    ReplaceRule, ReplaceTarget, RuleRef, SkippedRule, DEFAULT_RULE_TIMEOUT_MS,
+};
 pub use spec::{
     Book, BookInfoRule, BookSource, Chapter, ContentOutcome, ContentRule, ExploreEntry,
     MediaConfig, MediaKind, MediaResource, ReviewDetailPage, ReviewItem, ReviewPageLocals,

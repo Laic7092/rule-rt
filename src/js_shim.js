@@ -257,6 +257,20 @@
     return String(v);
   };
 
+  globalThis.__makeStrResponse = function (env) {
+    return new StrResponse(env);
+  };
+  globalThis.__loginCheckOutput = function (v) {
+    if (v && typeof v === 'object' && v.__env && typeof v.__env === 'object') {
+      return JSON.stringify(v.__env);
+    }
+    if (v && typeof v === 'object') {
+      try { return JSON.stringify(v); } catch (e) { return String(v); }
+    }
+    if (v === undefined || v === null) return '';
+    return String(v);
+  };
+
   function redirectConsole() {
     try {
       console.log = function () { N.log(Array.prototype.join.call(arguments, ' ')); };
@@ -316,6 +330,7 @@
   }
   function StrResponse(env) {
     this.__env = env || { ok: true, body: '', url: '', code: 200, headers: {} };
+    this.__isStrResponse = true;
   }
   StrResponse.prototype.body = function () { return String(this.__env.body == null ? '' : this.__env.body); };
   StrResponse.prototype.url = function () { return String(this.__env.url || ''); };
@@ -1024,9 +1039,33 @@
   java.util.Base64.CRLF = 2;
   java.util.Base64.DEFAULT = 0;
 
+  function StrResponseClass(first, second, third, fourth) {
+    if (first && typeof first === 'object' && first.__env) {
+      return new StrResponse(first.__env);
+    }
+    if (first && typeof first === 'object' && (first.body !== undefined || first.code !== undefined)) {
+      return new StrResponse(first);
+    }
+    return new StrResponse({
+      body: second == null ? '' : String(second),
+      url: first == null ? '' : String(first),
+      code: third == null ? 200 : Number(third),
+      headers: fourth || {}
+    });
+  }
+  StrResponseClass.__className = 'StrResponse';
   var Packages = {
     java: java,
     javax: javax,
+    io: {
+      legado: {
+        app: {
+          help: {
+            http: { StrResponse: StrResponseClass }
+          }
+        }
+      }
+    },
     org: {
       jsoup: {
         Jsoup: {
@@ -1589,6 +1628,20 @@
     infoMap.saveNow = infoMap.save;
   })();
 
+  try {
+    Object.defineProperty(java, 'url', {
+      get: function () { return String(globalThis.url || ''); },
+      enumerable: true, configurable: true
+    });
+    Object.defineProperty(java, 'urlNoQuery', {
+      get: function () {
+        var u = String(globalThis.url || '');
+        var i = u.indexOf('?');
+        return i < 0 ? u : u.substring(0, i);
+      },
+      enumerable: true, configurable: true
+    });
+  } catch (e) {}
   globalThis.java = java;
   globalThis.JavaImporter = JavaImporter;
   globalThis.Packages = Packages;

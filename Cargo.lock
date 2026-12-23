@@ -1536,6 +1536,7 @@ dependencies = [
  "des",
  "ecb",
  "encoding_rs",
+ "flate2",
  "hex",
  "hmac",
  "jsonpath_lib",

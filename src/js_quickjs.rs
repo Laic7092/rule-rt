@@ -235,6 +235,140 @@ pub fn eval_js_with_bindings(
     result
 }
 
+/// Evaluate `loginCheckJs` with the response exposed as a `StrResponse`.
+///
+/// The script sees `result.body()`, `result.url()`, `result.code()`,
+/// `result.headers()` and may assign a new `StrResponse` back to `result`.
+pub fn eval_login_check_response(
+    script: &str,
+    body: &str,
+    url: &str,
+    status: u16,
+    headers: &HashMap<String, String>,
+    vars: &HashMap<String, String>,
+) -> Result<Option<crate::js::LoginCheckResponse>> {
+    crate::cancel::check()?;
+    let script = script.trim();
+    if script.is_empty() {
+        return Ok(None);
+    }
+    let runtime_state = active_runtime();
+    let _content = content_scope(body, url, vars);
+    let runtime = build_runtime(runtime_state.as_ref())?;
+    let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
+    let output = context.with(|ctx| {
+        install_host(&ctx, runtime_state.as_ref())?;
+        eval_raw(&ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
+        if let Some(source) = runtime_state.as_ref() {
+            if let Some(lib) = source
+                .source
+                .js_lib
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                eval_raw(&ctx, lib).map_err(|error| Error::Js(format!("jsLib failed: {error}")))?;
+            }
+        }
+        set_input(
+            &ctx,
+            &JsInput::Text(body.to_string()),
+            url,
+            vars,
+            runtime_state.as_ref(),
+        )?;
+        let envelope = json!({
+            "body": body,
+            "url": url,
+            "code": status,
+            "headers": headers,
+            "isSuccessful": (200..300).contains(&status),
+        });
+        let setup = format!(
+            "globalThis.result = globalThis.__makeStrResponse({});\
+             globalThis.__initialResult = globalThis.result;",
+            envelope
+        );
+        eval_raw(&ctx, &setup).map_err(Error::Js)?;
+        let mut value = match eval_raw(&ctx, script) {
+            Ok(value) => value,
+            Err(error) => {
+                let wrapped = format!("(function() {{\n{script}\n}})()");
+                eval_raw(&ctx, &wrapped).map_err(|second| {
+                    if error.contains("return") || second.contains("return") {
+                        Error::Js(second)
+                    } else {
+                        Error::Js(error)
+                    }
+                })?
+            }
+        };
+        if value.is_undefined() || value.is_null() {
+            if let Ok(fallback) = eval_raw(
+                &ctx,
+                "(function(){ return (result !== __initialResult) ? result : undefined; })()",
+            ) {
+                if !fallback.is_undefined() && !fallback.is_null() {
+                    value = fallback;
+                }
+            }
+        }
+        ctx.globals()
+            .set("__loginResultForOutput", value)
+            .map_err(js_err)?;
+        let out = eval_raw(&ctx, "globalThis.__loginCheckOutput(__loginResultForOutput)")
+            .map_err(Error::Js)?;
+        Ok::<String, Error>(
+            out.as_string()
+                .and_then(|value| value.to_string().ok())
+                .unwrap_or_default(),
+        )
+    });
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let output = output?;
+    Ok(parse_login_check_output(&output, body, url, status))
+}
+
+fn parse_login_check_output(
+    output: &str,
+    body: &str,
+    _url: &str,
+    _status: u16,
+) -> Option<crate::js::LoginCheckResponse> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() || trimmed == "undefined" || trimmed == "null" {
+        return None;
+    }
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(body_value) = map.get("body") {
+            let body = match body_value {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            return Some(crate::js::LoginCheckResponse {
+                body,
+                url: map
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_string),
+                status: map
+                    .get("code")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|code| code.min(u16::MAX as u64) as u16),
+            });
+        }
+    }
+    (trimmed != body.trim()).then(|| crate::js::LoginCheckResponse {
+        body: trimmed.to_string(),
+        url: None,
+        status: None,
+    })
+}
+
 fn set_bindings(ctx: &Ctx<'_>, bindings: &[(&str, serde_json::Value)]) -> Result<()> {
     let globals = ctx.globals();
     for (name, value) in bindings {
