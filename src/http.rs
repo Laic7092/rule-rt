@@ -26,6 +26,8 @@ enum Backend {
     Reqwest {
         client: Client,
         no_redirect_client: Client,
+        raw_client: Client,
+        raw_no_redirect_client: Client,
         jar: Option<Arc<Jar>>,
     },
     Host(Arc<dyn HttpTransport>),
@@ -138,8 +140,13 @@ impl HttpSession {
                         headers.insert(name, value);
                     }
                 }
-                let build_client = |headers: HeaderMap, redirect: Policy| -> Result<Client> {
+                let build_client = |headers: HeaderMap,
+                                    redirect: Policy,
+                                    transparent: bool|
+                 -> Result<Client> {
                     let mut builder = Client::builder()
+                        .gzip(transparent)
+                        .brotli(transparent)
                         // Handle both zlib-wrapped and raw deflate in
                         // `decode_deflate_body`; reqwest only handles zlib.
                         .deflate(false)
@@ -162,11 +169,15 @@ impl HttpSession {
                         .build()
                         .map_err(|error| Error::Http(format!("build http client: {error}")))
                 };
-                let client = build_client(headers.clone(), Policy::limited(10))?;
-                let no_redirect_client = build_client(headers, Policy::none())?;
+                let client = build_client(headers.clone(), Policy::limited(10), true)?;
+                let no_redirect_client = build_client(headers.clone(), Policy::none(), true)?;
+                let raw_client = build_client(headers.clone(), Policy::limited(10), false)?;
+                let raw_no_redirect_client = build_client(headers, Policy::none(), false)?;
                 Backend::Reqwest {
                     client,
                     no_redirect_client,
+                    raw_client,
+                    raw_no_redirect_client,
                     jar,
                 }
             }
@@ -336,14 +347,31 @@ impl HttpSession {
             Backend::Reqwest {
                 client,
                 no_redirect_client,
+                raw_client,
+                raw_no_redirect_client,
                 ..
             } => {
                 let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
                     .map_err(|error| Error::Http(format!("invalid method `{method}`: {error}")))?;
-                let client = if follow_redirects == Some(false) {
-                    no_redirect_client
-                } else {
-                    client
+                let has_request_header = |needle: &str| {
+                    self.default_headers
+                        .keys()
+                        .chain(merged_headers.keys())
+                        .any(|name| name.eq_ignore_ascii_case(needle))
+                };
+                let transparent =
+                    !has_request_header("accept-encoding") && !has_request_header("range");
+                if transparent {
+                    merged_headers.insert(
+                        "Accept-Encoding".to_string(),
+                        "gzip, deflate, br".to_string(),
+                    );
+                }
+                let client = match (follow_redirects == Some(false), transparent) {
+                    (true, true) => no_redirect_client,
+                    (false, true) => client,
+                    (true, false) => raw_no_redirect_client,
+                    (false, false) => raw_client,
                 };
                 let mut last_error = None;
                 for attempt in 0..=retries {
@@ -395,24 +423,35 @@ impl HttpSession {
                                     response_headers.insert(key, value.to_string());
                                 }
                             }
-                            let deflate_body = response_headers
+                            let content_encoding = response_headers
                                 .iter()
                                 .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
-                                .map(|(_, value)| {
-                                    value
-                                        .split(',')
-                                        .any(|part| part.trim().eq_ignore_ascii_case("deflate"))
-                                })
-                                .unwrap_or(false);
+                                .map(|(_, value)| value.to_ascii_lowercase())
+                                .unwrap_or_default();
+                            let deflate_body = content_encoding
+                                .split(',')
+                                .any(|part| part.trim() == "deflate");
+                            let compressed_body = content_encoding
+                                .split(',')
+                                .any(|part| matches!(part.trim(), "deflate" | "gzip" | "br"));
                             let bytes = response.bytes().map_err(|error| {
                                 Error::Http(format!("read body from {url}: {error}"))
                             })?;
-                            let bytes = if deflate_body {
+                            let bytes = if transparent && deflate_body {
                                 response_headers.retain(|name, _| {
                                     !name.eq_ignore_ascii_case("content-encoding")
                                         && !name.eq_ignore_ascii_case("content-length")
                                 });
                                 decode_deflate_body(&bytes)?
+                            } else if transparent && compressed_body {
+                                // reqwest normally strips these while decoding
+                                // gzip/br; keep the same contract for any
+                                // decoder path that leaves them behind.
+                                response_headers.retain(|name, _| {
+                                    !name.eq_ignore_ascii_case("content-encoding")
+                                        && !name.eq_ignore_ascii_case("content-length")
+                                });
+                                bytes.to_vec()
                             } else {
                                 bytes.to_vec()
                             };

@@ -971,3 +971,345 @@ fn ported_js_crypto_methods_are_callable_inside_with_and_nested_eval_scopes() {
         Some("function:true:function:true|function:function:true|function:true")
     );
 }
+
+// ---------------------------------------------------------------------------
+// app/src/test/java/io/legado/app/SourceCompatibilityTest.kt
+// (remaining request-header, compression guard/error cases)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ported_js_request_headers_accept_maps_and_json_strings_and_reject_invalid() {
+    let (books, captured) = search_full(
+        |request| match request.path.as_str() {
+            "/headers-hit" => ResponseSpec::html("hit"),
+            _ => ResponseSpec::html(r#"<div class="book"><a href="/book/1">Book</a></div>"#),
+        },
+        json!({
+            "ruleSearch": {
+                "bookList": "div.book",
+                "name": r#"@js:(function () {
+                    var base = String(source.getKey());
+                    var values = [];
+                    function attempt(headers) {
+                        try {
+                            java.get(base + '/headers-hit', headers);
+                            return 'ok';
+                        } catch (error) {
+                            return 'threw';
+                        }
+                    }
+                    values.push(attempt('{"X-Source":"string","X-Mode":"test"}'));
+                    values.push(attempt({'X-Source':'map'}));
+                    values.push(attempt(null));
+                    values.push(attempt('{invalid'));
+                    values.push(attempt(42));
+                    return values.join('|');
+                })()"#,
+                "bookUrl": "a@href"
+            }
+        }),
+    );
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("ok|ok|ok|threw|threw")
+    );
+    let captured = captured.lock().unwrap();
+    let hits: Vec<_> = captured
+        .iter()
+        .filter(|request| request.path == "/headers-hit")
+        .collect();
+    assert_eq!(
+        hits.len(),
+        3,
+        "invalid header arguments must not send requests"
+    );
+    assert_eq!(
+        hits[0].headers.get("x-source").map(String::as_str),
+        Some("string")
+    );
+    assert_eq!(
+        hits[0].headers.get("x-mode").map(String::as_str),
+        Some("test")
+    );
+    assert_eq!(
+        hits[1].headers.get("x-source").map(String::as_str),
+        Some("map")
+    );
+    assert!(!hits[2].headers.contains_key("x-source"));
+}
+
+#[test]
+fn ported_invalid_compressed_responses_fail_instead_of_returning_garbage() {
+    for (encoding, bytes) in [("br", vec![0x11u8]), ("gzip", vec![0x00u8])] {
+        let (port, _captured) = serve(move |_| {
+            ResponseSpec::bytes(
+                "application/octet-stream",
+                bytes.clone(),
+                vec![("Content-Encoding", encoding)],
+            )
+        });
+        let source = compile_for_port(
+            port,
+            json!({
+                "searchUrl": "/fixture,{'retry':0}",
+                "ruleSearch": {
+                    "bookList": "body",
+                    "name": "text",
+                    "bookUrl": "@js:'/book/1'"
+                }
+            }),
+        );
+        let result = source.search("x", 1);
+        assert!(
+            result.is_err(),
+            "invalid {encoding} response should fail, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn ported_compression_request_guards_keep_range_and_explicit_encoding_opaque() {
+    let (port, captured) =
+        serve(|_| ResponseSpec::html(r#"<div class="book"><a href="/book/1">Book</a></div>"#));
+    let source = compile_for_port(
+        port,
+        json!({
+            "searchUrl": "/fixture",
+            "ruleSearch": {
+                "bookList": "div.book",
+                "name": "a@text",
+                "bookUrl": "a@href"
+            }
+        }),
+    );
+    assert_eq!(source.search("x", 1).unwrap().len(), 1);
+    {
+        let captured = captured.lock().unwrap();
+        let headers = &captured.last().unwrap().headers;
+        let accept = headers.get("accept-encoding").cloned().unwrap_or_default();
+        for coding in ["gzip", "deflate", "br"] {
+            assert!(
+                accept.split(',').any(|part| part.trim() == coding),
+                "default Accept-Encoding should advertise {coding}, got {accept:?}"
+            );
+        }
+    }
+
+    for (name, value, expected) in [
+        ("Range", "bytes=0-10", None),
+        ("Accept-Encoding", "identity", Some("identity")),
+    ] {
+        let source = compile_for_port(
+            port,
+            json!({
+                "searchUrl": "/fixture",
+                "header": format!(r#"{{"{name}":"{value}"}}"#),
+                "ruleSearch": {
+                    "bookList": "div.book",
+                    "name": "a@text",
+                    "bookUrl": "a@href"
+                }
+            }),
+        );
+        assert_eq!(source.search("x", 1).unwrap().len(), 1);
+        let captured = captured.lock().unwrap();
+        let actual = captured
+            .last()
+            .unwrap()
+            .headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str);
+        assert_eq!(actual, Some(value));
+        if name == "Range" {
+            assert!(
+                !captured
+                    .last()
+                    .unwrap()
+                    .headers
+                    .contains_key("accept-encoding"),
+                "Range request must not get transparent Accept-Encoding"
+            );
+        } else {
+            assert_eq!(
+                captured
+                    .last()
+                    .unwrap()
+                    .headers
+                    .get("accept-encoding")
+                    .map(String::as_str),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn ported_cryptojs_supports_hashes_hmac_and_base64() {
+    let books = search_html(
+        "<html><body>fixture</body></html>",
+        json!({
+            "bookList": "body",
+            "name": r#"@js:[
+                CryptoJS.MD5('abc').toString(),
+                CryptoJS.SHA1('abc').toString(),
+                CryptoJS.SHA256('abc').toString(),
+                CryptoJS.HmacSHA256(
+                    'The quick brown fox jumps over the lazy dog',
+                    'key'
+                ).toString(),
+                CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse('hello'))
+            ].join('|')"#,
+            "bookUrl": "@js:'/book/1'"
+        }),
+    );
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some(
+            "900150983cd24fb0d6963f7d28e17f72|\
+             a9993e364706816aba3e25717850c26c9cd0d89d|\
+             ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|\
+             f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8|\
+             aGVsbG8="
+        )
+    );
+}
+
+#[test]
+fn ported_cryptojs_supports_aes_with_explicit_key_and_iv() {
+    let books = search_html(
+        "<html><body>fixture</body></html>",
+        json!({
+            "bookList": "body",
+            "name": r#"@js:var plaintext = CryptoJS.enc.Hex.parse('00112233445566778899aabbccddeeff');
+                var key = CryptoJS.enc.Hex.parse('000102030405060708090a0b0c0d0e0f');
+                var iv = CryptoJS.enc.Hex.parse('00000000000000000000000000000000');
+                CryptoJS.AES.encrypt(plaintext, key, {
+                    iv: iv,
+                    mode: CryptoJS.mode.CBC,
+                    padding: CryptoJS.pad.NoPadding
+                }).ciphertext.toString();"#,
+            "bookUrl": "@js:'/book/1'"
+        }),
+    );
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("69c4e0d86a7b0430d8cdb78070b4c55a")
+    );
+}
+
+#[test]
+fn ported_cryptojs_uses_secure_random_for_word_arrays_and_passphrase_salts() {
+    let books = search_html(
+        "<html><body>fixture</body></html>",
+        json!({
+            "bookList": "body",
+            "name": r#"@js:(function () {
+                Math.random = function () {
+                    throw new Error('Math.random must not be used');
+                };
+                var firstRandom = CryptoJS.lib.WordArray.random(32).toString();
+                var secondRandom = CryptoJS.lib.WordArray.random(32).toString();
+                var firstCipher = CryptoJS.AES.encrypt('正文', 'password').toString();
+                var secondCipher = CryptoJS.AES.encrypt('正文', 'password').toString();
+                return [
+                    firstRandom.length === 64,
+                    firstRandom !== secondRandom,
+                    firstCipher !== secondCipher,
+                    firstCipher.indexOf('U2FsdGVkX1') === 0,
+                    CryptoJS.AES.decrypt(firstCipher, 'password')
+                        .toString(CryptoJS.enc.Utf8) === '正文',
+                    CryptoJS.AES.decrypt(secondCipher, 'password')
+                        .toString(CryptoJS.enc.Utf8) === '正文'
+                ].every(function (value) { return value; });
+            })()"#,
+            "bookUrl": "@js:'/book/1'"
+        }),
+    );
+    assert_eq!(books.first().map(|book| book.name.as_str()), Some("true"));
+}
+
+#[test]
+fn ported_cryptojs_is_available_with_blank_js_lib_and_hides_random_binding() {
+    let (books, captured) = search_full(
+        |_| ResponseSpec::html(r#"<div class="book"><a href="/book/1">Book</a></div>"#),
+        json!({
+            "jsLib": " ",
+            "header": r#"@js:JSON.stringify({
+                'X-Digest': CryptoJS.MD5('abc').toString(),
+                'X-Random-Helper': typeof __legadoSecureRandomInt
+            })"#,
+            "ruleSearch": {
+                "bookList": "div.book",
+                "name": "@js:CryptoJS.SHA256('abc').toString()",
+                "bookUrl": "a@href"
+            }
+        }),
+    );
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    let captured = captured.lock().unwrap();
+    let request = captured.last().expect("request captured");
+    assert_eq!(
+        request.headers.get("x-digest").map(String::as_str),
+        Some("900150983cd24fb0d6963f7d28e17f72")
+    );
+    assert_eq!(
+        request.headers.get("x-random-helper").map(String::as_str),
+        Some("undefined")
+    );
+}
+
+#[test]
+fn ported_js_lib_receives_runtime_bindings_through_explicit_top_level_this() {
+    let (books, _captured) = search_full(
+        |_| ResponseSpec::html("<html><body>fixture</body></html>"),
+        json!({
+            "jsLib": r#"function requestApiUrl(path, data, runtime) {
+                try {
+                    throw new Error('network');
+                } catch (error) {
+                    return [
+                        typeof runtime.java,
+                        typeof runtime.java.log,
+                        typeof runtime.source,
+                        typeof runtime.cache
+                    ].join('|');
+                }
+            }"#,
+            "ruleSearch": {
+                "bookList": "body",
+                "name": "@js:requestApiUrl('/console/info', {}, this)",
+                "bookUrl": "@js:'/book/1'"
+            }
+        }),
+    );
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("object|function|object|object")
+    );
+}
+
+#[test]
+fn ported_cryptojs_is_available_in_url_scripts() {
+    let (books, captured) = search_full(
+        |_| ResponseSpec::html(r#"<div class="book"><a href="/book/1">Book</a></div>"#),
+        json!({
+            "jsLib": " ",
+            "searchUrl": "@js:'/search?q=' + encodeURIComponent(key) + '&h=' + CryptoJS.MD5(key)",
+            "ruleSearch": {
+                "bookList": "div.book",
+                "name": "a@text",
+                "bookUrl": "a@href"
+            }
+        }),
+    );
+    assert_eq!(books.len(), 1);
+    let captured = captured.lock().unwrap();
+    let request = captured.last().expect("request captured");
+    assert_eq!(
+        request.path,
+        "/search?q=x&h=9dd4e461268c8034f5c8564e155c67a6"
+    );
+}

@@ -97,10 +97,14 @@ These are durable engine behaviors, not sample-specific results:
   encoding and `<1,2,3>` page templates; HTTP 4xx/5xx returned with body
 - QuickJS sandbox for `@js:` / `<js>` / `jsLib` / `init` / `preUpdateJs` /
   `webJs`: `java.*`, `Packages.*` shims, DOM/Jsoup methods, http helpers,
-  cookies, source/book/chapter variables, cache, crypto/encoding helpers;
-  scripts run in sloppy mode like Rhino (implicit globals and `with` scopes);
-  whole-page HTML content reaches a no-prefix JS rule as a string like
-  upstream, while selected elements stay DOM wrappers
+  cookies, source/book/chapter variables, cache, crypto/encoding helpers, and
+  a bundled crypto-js 4.2.0 `CryptoJS` global with OS-secure
+  `WordArray.random`; scripts run in sloppy mode like Rhino (implicit globals
+  and `with` scopes); whole-page HTML content reaches a no-prefix JS rule as a
+  string like upstream, while selected elements stay DOM wrappers
+- JS request-header maps accept objects, JSON strings, or null; invalid JSON
+  and non-map values throw catchable errors, matching upstream
+  `parseJsRequestHeaders`
 - login headers stored by `source.putLoginHeader` are cached per source, applied
   to same-effective-domain HTTP requests, override source headers, and are
   overridden by URL option headers
@@ -113,7 +117,9 @@ These are durable engine behaviors, not sample-specific results:
   scripts, falling back to a default entry for the source URL on empty,
   malformed, or failing scripts; media articles remain single-page
 - HTTP transparent decompression for gzip, brotli, and both zlib-wrapped and
-  raw deflate responses
+  raw deflate responses; default requests advertise `gzip, deflate, br`,
+  requests with `Range` or an explicit `Accept-Encoding` stay opaque, and
+  malformed compressed bodies fail instead of returning garbage
 - multi-match CSS/XPath/JSONPath string rules join with newline like upstream;
   final string results unescape HTML4 entities
 

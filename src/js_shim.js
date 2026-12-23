@@ -379,22 +379,36 @@
     var out = {};
     if (arg === undefined || arg === null) return out;
     if (typeof arg === 'string') {
-      var parsed = parseJson(arg, null);
-      if (!parsed || typeof parsed !== 'object') return out;
+      var parsed;
+      try { parsed = JSON.parse(arg); } catch (e) {
+        throw new Error('Invalid request header JSON');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Invalid request header JSON');
+      }
       arg = parsed;
+    }
+    if (typeof arg !== 'object') {
+      throw new Error('Request headers must be a map or JSON string');
     }
     if (arg && arg.__m && arg.__order) {
       for (var j = 0; j < arg.__order.length; j++) {
         var hk = arg.__order[j];
-        out[String(hk)] = String(arg.__m[hk]);
+        var hv = arg.__m[hk];
+        if (hk === null || hk === undefined || hv === null || hv === undefined) {
+          throw new Error('Request header names and values cannot be null');
+        }
+        out[String(hk)] = String(hv);
       }
       return out;
     }
-    if (typeof arg === 'object') {
-      for (var k in arg) {
-        if (Object.prototype.hasOwnProperty.call(arg, k) && k !== '__m' && k !== '__order' && k !== '__bytes' && typeof arg[k] !== 'function') {
-          out[String(k)] = String(arg[k]);
+    for (var k in arg) {
+      if (Object.prototype.hasOwnProperty.call(arg, k) && k !== '__m' && k !== '__order' && k !== '__bytes' && typeof arg[k] !== 'function') {
+        var value = arg[k];
+        if (k === null || k === undefined || value === null || value === undefined) {
+          throw new Error('Request header names and values cannot be null');
         }
+        out[String(k)] = String(value);
       }
     }
     return out;

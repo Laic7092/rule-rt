@@ -213,7 +213,7 @@ pub fn eval_js_with_bindings(
 
     let result = context.with(|ctx| {
         install_host(&ctx, runtime_state.as_ref())?;
-        eval_raw(&ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
+        install_runtime_libraries(&ctx)?;
         let source = runtime_state.as_ref();
         if let Some(source) = source {
             if let Some(lib) = source
@@ -261,7 +261,7 @@ pub fn eval_login_check_response(
     let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
     let output = context.with(|ctx| {
         install_host(&ctx, runtime_state.as_ref())?;
-        eval_raw(&ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
+        install_runtime_libraries(&ctx)?;
         if let Some(source) = runtime_state.as_ref() {
             if let Some(lib) = source
                 .source
@@ -396,7 +396,7 @@ pub fn eval_url_script(
     let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
     let result = context.with(|ctx| {
         install_host(&ctx, runtime_state.as_ref())?;
-        eval_raw(&ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
+        install_runtime_libraries(&ctx)?;
         if let Some(source) = runtime_state.as_ref() {
             if let Some(lib) = source
                 .source
@@ -421,6 +421,44 @@ pub fn eval_url_script(
         return Err(Error::Cancelled);
     }
     result
+}
+
+fn install_runtime_libraries(ctx: &Ctx<'_>) -> Result<()> {
+    eval_raw(ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
+    eval_raw(ctx, include_str!("assets/cryptojs.min.js")).map_err(Error::Js)?;
+    let globals = ctx.globals();
+    let next_int = Function::new(ctx.clone(), || -> f64 {
+        let mut bytes = [0u8; 4];
+        if getrandom::getrandom(&mut bytes).is_err() {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::time::Instant::now().hash(&mut hasher);
+            std::thread::current().id().hash(&mut hasher);
+            return (hasher.finish() as u32 as i32) as f64;
+        }
+        i32::from_ne_bytes(bytes) as f64
+    })
+    .map_err(js_err)?;
+    globals
+        .set("__legadoSecureRandomInt", next_int)
+        .map_err(js_err)?;
+    let patched = eval_raw(
+        ctx,
+        r#"(function (nextInt) {
+            CryptoJS.lib.WordArray.random = function (nBytes) {
+                var words = [];
+                for (var i = 0; i < nBytes; i += 4) {
+                    words.push(nextInt());
+                }
+                return CryptoJS.lib.WordArray.create(words, nBytes);
+            };
+        })(__legadoSecureRandomInt);"#,
+    )
+    .map_err(Error::Js);
+    let removed = globals.remove("__legadoSecureRandomInt").map_err(js_err);
+    patched?;
+    removed?;
+    Ok(())
 }
 
 fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {

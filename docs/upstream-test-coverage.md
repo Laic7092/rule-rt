@@ -32,10 +32,25 @@ stay aligned with upstream.
     through `java.getElements()`
   - crypto helper calls work through direct, `eval`, nested `eval`, `with
     (java)` scopes, and dynamic method calls
-  - header maps/JSON strings and wrapped header scripts
-  - brotli, gzip, and raw-deflate responses are transparently decompressed
+  - JS request headers accept maps, JSON strings, and null; invalid JSON and
+    non-map values throw catchable errors before sending requests
+  - brotli, gzip, and raw-deflate responses are transparently decompressed;
+    invalid compressed bodies fail; Range or explicit `Accept-Encoding`
+    requests skip transparent decompression while default requests advertise
+    `gzip, deflate, br`
   - covered by `tests/ported_legado.rs` (plus existing header tests in
     `tests/upstream_compat.rs`)
+- `app/src/test/java/io/legado/app/model/CryptoJsCompatibilityTest.kt`
+  - global `CryptoJS` is installed in every JavaScript context before source
+    libs/scripts (MD5/SHA1/SHA256/HMAC, Base64, AES with explicit key/IV)
+  - `WordArray.random` and passphrase salts use an injected OS secure-random
+    binding instead of `Math.random`; the temporary binding is deleted after
+    patching CryptoJS
+  - blank `jsLib` still exposes CryptoJS in header, URL/rule scripts
+  - jsLib functions can access runtime bindings through explicit top-level
+    `this`
+  - covered by `tests/ported_legado.rs`; bundled CryptoJS is crypto-js 4.2.0
+    (MIT, `src/assets/cryptojs.min.js` + license)
 - `app/src/test/java/io/legado/app/data/entities/BaseSourceHeaderTest.kt`
   - legacy single-quoted/unquoted-key header JSON is accepted
   - whitespace/mixed-case `<JS>` and `@JS:` header wrappers work
@@ -100,9 +115,17 @@ stay aligned with upstream.
 - Rhino Java-wrapper quirks in `JsTest.javaStringInteropBoundary` (for example
   `chapter.title.length()` and Java `String.replace` overload ambiguity) are
   not emulated; QuickJS strings use standard JavaScript string semantics.
-- Upstream bundles `scripts/cryptojs.min.js` as a global `CryptoJS` scope
-  (`SharedJsScope`, `CryptoJsCompatibilityTest`). This crate provides
-  `java.*` crypto helpers but does not bundle CryptoJS; not ported.
+- `CryptoJsCompatibilityTest` shared-scope/cache/concurrency mechanics
+  (per-owner and per-thread CryptoJS scope reuse, compiled-script cache,
+  concurrent scope creation, `globalThis` state surviving across separate
+  eval entry points, and `JsSourceConfig`/`JsSourceEngine` extraction) are
+  Rhino/app-runtime scope features not exposed by the Rust API; this crate
+  creates a fresh QuickJS context per evaluation, so those tests are not
+  ported. Functional CryptoJS behavior is covered as noted above.
+- `SourceCompatibilityTest.ordinaryListSubclassesKeepExistingRuntimeMethods`
+  requires a host-injected Java object/list subclass bridge (`LegacyList`
+  with custom `legacyValue()` method), which the Rust `HostBridge` value model
+  does not expose to scripts; not ported.
 - `AnalyzeUrlNetworkOptionsTest` proxy stripping/conflict handling, per-URL DNS
   override, and cookie-domain reflection are not ported. The crate currently
   supports a source-wide proxy via `Config`, not the upstream internal
