@@ -159,7 +159,7 @@
   JsElement.prototype.className = function () { return this.attr('class'); };
   JsElement.prototype.tagName = function () { return N.tagName(this.__html); };
   JsElement.prototype.title = function () { return N.title(this.__html); };
-  JsElement.prototype.children = function () { return this.select('> *'); };
+  JsElement.prototype.children = function () { return this.select('children'); };
   JsElement.prototype.getElementsByTag = function (tag) { return this.select(String(tag)); };
   JsElement.prototype.getElementsByClass = function (cls) { return this.select('.' + String(cls).split(/\s+/).join('.')); };
   JsElement.prototype.getElementById = function (id) { return this.select('#' + id).first(); };
@@ -233,6 +233,81 @@
     var out = [];
     for (var i = 0; i < this.length; i++) out.push(String(this[i].text() || ''));
     return out;
+  };
+  JsElements.prototype.toArray = function () {
+    var out = [];
+    for (var i = 0; i < this.length; i++) out.push(this[i]);
+    return out;
+  };
+  JsElements.prototype.join = function (separator) {
+    return this.toArray().join(separator);
+  };
+  JsElements.prototype.forEach = function (callback, thisArg) {
+    for (var i = 0; i < this.length; i++) callback.call(thisArg, this[i], i, this);
+  };
+  JsElements.prototype.filter = function (callback, thisArg) {
+    var out = [];
+    for (var i = 0; i < this.length; i++) {
+      if (callback.call(thisArg, this[i], i, this)) out.push(this[i]);
+    }
+    return new JsElements(out);
+  };
+  JsElements.prototype.map = function (callback, thisArg) {
+    var out = [];
+    for (var i = 0; i < this.length; i++) out.push(callback.call(thisArg, this[i], i, this));
+    return out;
+  };
+  JsElements.prototype.some = function (callback, thisArg) {
+    for (var i = 0; i < this.length; i++) {
+      if (callback.call(thisArg, this[i], i, this)) return true;
+    }
+    return false;
+  };
+  JsElements.prototype.every = function (callback, thisArg) {
+    for (var i = 0; i < this.length; i++) {
+      if (!callback.call(thisArg, this[i], i, this)) return false;
+    }
+    return true;
+  };
+  JsElements.prototype.find = function (callback, thisArg) {
+    for (var i = 0; i < this.length; i++) {
+      if (callback.call(thisArg, this[i], i, this)) return this[i];
+    }
+    return undefined;
+  };
+  JsElements.prototype.findIndex = function (callback, thisArg) {
+    for (var i = 0; i < this.length; i++) {
+      if (callback.call(thisArg, this[i], i, this)) return i;
+    }
+    return -1;
+  };
+  JsElements.prototype.slice = function (start, end) {
+    var len = this.length;
+    var begin = start === undefined ? 0 : Number(start);
+    var finish = end === undefined ? len : Number(end);
+    if (begin < 0) begin = Math.max(len + begin, 0);
+    if (finish < 0) finish = Math.max(len + finish, 0);
+    begin = Math.min(begin, len);
+    finish = Math.min(finish, len);
+    var out = [];
+    for (var i = begin; i < finish; i++) out.push(this[i]);
+    return new JsElements(out);
+  };
+  JsElements.prototype.concat = function () {
+    var out = this.toArray();
+    for (var i = 0; i < arguments.length; i++) {
+      var arg = arguments[i];
+      if (arg && typeof arg.length === 'number' && typeof arg !== 'string') {
+        for (var j = 0; j < arg.length; j++) out.push(arg[j]);
+      } else out.push(arg);
+    }
+    return new JsElements(out);
+  };
+  JsElements.prototype.indexOf = function (item, fromIndex) {
+    var start = fromIndex === undefined ? 0 : Number(fromIndex);
+    if (start < 0) start = Math.max(this.length + start, 0);
+    for (var i = start; i < this.length; i++) if (this[i] === item) return i;
+    return -1;
   };
   JsElements.prototype.toString = function () { return this.outerHtml(); };
   JsElements.prototype.__toOutput = function () { return this.outerHtml(); };

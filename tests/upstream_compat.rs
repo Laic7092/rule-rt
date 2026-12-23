@@ -118,6 +118,11 @@ fn serve(captured: Arc<Mutex<Vec<Captured>>>) -> (u16, thread::JoinHandle<()>) {
                     "text/html; charset=utf-8",
                     br#"<html><body><div id="content">Hello</div></body></html>"#.to_vec(),
                 )
+            } else if path.starts_with("/chain") {
+                (
+                    "text/html; charset=utf-8",
+                    br#"<html><body><div id="sitebox"><dl><dt><a href="/book/1">Book One</a><a href="/book/2">Book Two</a></dt><dd class="ch"><a href="/ch/1">Chapter 1</a></dd></dl></div></body></html>"#.to_vec(),
+                )
             } else if path.starts_with("/selector") {
                 (
                     "text/html; charset=utf-8",
@@ -789,4 +794,54 @@ fn js_java_helpers_okhttp_and_packages_compat() {
         books[0].name,
         "true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true"
     );
+}
+
+#[test]
+fn legacy_chain_list_js_replace_url_first_and_lookbehind_regex() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (port, _handle) = serve(captured);
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "chain-compat",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/chain",
+        "ruleSearch": {{
+            "bookList": "id.sitebox@dl",
+            "name": "dt a.0@text",
+            "author": "@js:java.getElements('dt a').filter(function(e){{ return e.attr('href') === '/book/1'; }}).text()",
+            "kind": "@js:java.getElements('a').filter(function(e){{ return e.attr('href') === '/book/1'; }}).first().text()",
+            "lastChapter": "@js:'Book 1'.replace(/\\(/g, '')\n##1##N",
+            "bookUrl": "dt a@href",
+            "intro": "dt a.0@href##(?<=/)book##BOOK"
+        }},
+        "ruleBookInfo": {{
+            "name": "dt a.0@text",
+            "tocUrl": "a@href"
+        }}
+    }}"##
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    assert_eq!(source.report().mode, RunMode::NeedsJs);
+    assert!(
+        source.report().issues.is_empty(),
+        "{:?}",
+        source.report().issues
+    );
+    let books = source.search("x", 1).unwrap();
+    assert_eq!(books.len(), 1, "{books:?}");
+    assert_eq!(books[0].name, "Book One");
+    assert_eq!(books[0].author, "Book One");
+    assert_eq!(books[0].kind, "Book One");
+    assert_eq!(books[0].last_chapter, "Book N");
+    assert_eq!(books[0].intro, "/BOOK/1");
+    assert_eq!(books[0].book_url, format!("http://127.0.0.1:{port}/book/1"));
+
+    let info = source
+        .info(&format!("http://127.0.0.1:{port}/chain"))
+        .unwrap();
+    assert_eq!(info.name, "Book One");
+    assert_eq!(info.toc_url, format!("http://127.0.0.1:{port}/book/1"));
 }

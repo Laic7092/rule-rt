@@ -169,7 +169,6 @@ pub(crate) struct ContentPlan {
     pub title: Option<RulePlan>,
     pub next_content_url: Option<RulePlan>,
     pub replace_regex: Option<RegexReplace>,
-    pub source_regex: Option<String>,
     pub image_style: Option<String>,
     pub image_decode_js: Option<String>,
     pub image_decode: Option<RulePlan>,
@@ -1143,12 +1142,6 @@ fn compile_content_plan(
             capabilities,
         ),
         replace_regex,
-        source_regex: rule
-            .source_regex
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
         image_style: rule
             .image_style
             .as_deref()

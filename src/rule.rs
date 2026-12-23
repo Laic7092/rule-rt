@@ -145,13 +145,16 @@ impl RulePlan {
                     issues.extend(plan.issues.clone());
                     Box::new(plan)
                 });
+            let (script_core, transform, regex_issues, regex_capabilities) = split_regex(&script);
+            issues.extend(regex_issues);
+            capabilities.extend(regex_capabilities);
             return Self {
                 raw: raw.to_string(),
                 expr: Expr::Js {
                     prefix: prefix_plan,
-                    script,
+                    script: script_core.to_string(),
                 },
-                transform: None,
+                transform,
                 issues,
                 capabilities,
                 puts: Vec::new(),
@@ -221,6 +224,24 @@ impl RulePlan {
         }
         value = value.map(|text| unescape_html_entities(&text));
         Ok(value.filter(|text| !text.is_empty()))
+    }
+
+    /// Evaluate a URL field like upstream `AnalyzeRule.getString(rule, isUrl = true)`:
+    /// multi-match selector results only use the first value instead of being
+    /// joined with newlines.
+    pub fn eval_string_first(
+        &self,
+        item: &Item<'_>,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        let value = self.eval_string(item, base_url, vars)?;
+        Ok(value.and_then(|text| {
+            text.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_string)
+        }))
     }
 
     pub fn select_list<'a>(
@@ -341,10 +362,29 @@ impl RegexReplace {
             out.push_str(&tail);
             return Ok(out);
         }
-        let regex = Regex::new(&normalized).map_err(|error| Error::InvalidRule {
-            rule: raw_pattern.to_string(),
-            reason: format!("invalid regex: {error}"),
-        })?;
+        let regex = match Regex::new(&normalized) {
+            Ok(regex) => regex,
+            Err(error) => {
+                #[cfg(feature = "js")]
+                {
+                    return crate::replace::replace_all_with_js(text, &normalized, replacement)
+                        .map_err(|why| Error::InvalidRule {
+                            rule: raw_pattern.to_string(),
+                            reason: format!(
+                                "invalid regex: {error}; JavaScript fallback failed: {why}"
+                            ),
+                        });
+                }
+                #[cfg(not(feature = "js"))]
+                {
+                    let _ = replacement;
+                    return Err(Error::InvalidRule {
+                        rule: raw_pattern.to_string(),
+                        reason: format!("invalid regex: {error}"),
+                    });
+                }
+            }
+        };
         if let Some(inner) = parse_negative_lookahead(&normalized) {
             if inner.is_match(text) {
                 return Ok(text.to_string());
@@ -567,6 +607,16 @@ fn eval_xpath_string(
     }
 }
 
+fn list_css_steps(css: &CssRule) -> Vec<CssSelector> {
+    let mut steps = css.steps.clone();
+    if css.explicit_extractor && !css.extractor.trim().is_empty() {
+        if let Ok(step) = CssSelector::parse(&css.extractor) {
+            steps.push(step);
+        }
+    }
+    steps
+}
+
 fn select_leaf_list<'a>(
     leaf: &Leaf,
     body: &'a ParsedBody,
@@ -602,19 +652,12 @@ fn select_leaf_list<'a>(
         }
         Leaf::Css(css) => match body {
             ParsedBody::Html(doc) => {
-                if css.steps.is_empty() {
+                let steps = list_css_steps(css);
+                if steps.is_empty() {
                     return Ok(Vec::new());
                 }
-                let elements = select_from_document(doc, &css.steps);
-                if css.explicit_extractor {
-                    Ok(elements
-                        .into_iter()
-                        .filter_map(|el| dom::extract_element(&el, &css.extractor))
-                        .map(|value| Item::Text(Cow::Owned(value)))
-                        .collect())
-                } else {
-                    Ok(elements.into_iter().map(Item::Element).collect())
-                }
+                let elements = select_from_document(doc, &steps);
+                Ok(elements.into_iter().map(Item::Element).collect())
             }
             _ => Ok(Vec::new()),
         },
@@ -622,19 +665,12 @@ fn select_leaf_list<'a>(
             ParsedBody::Json(value) => json_rule_list(value, json),
             ParsedBody::Html(doc) => match css {
                 Ok(css) => {
-                    if css.steps.is_empty() {
+                    let steps = list_css_steps(css);
+                    if steps.is_empty() {
                         return Ok(Vec::new());
                     }
-                    let elements = select_from_document(doc, &css.steps);
-                    if css.explicit_extractor {
-                        Ok(elements
-                            .into_iter()
-                            .filter_map(|el| dom::extract_element(&el, &css.extractor))
-                            .map(|value| Item::Text(Cow::Owned(value)))
-                            .collect())
-                    } else {
-                        Ok(elements.into_iter().map(Item::Element).collect())
-                    }
+                    let elements = select_from_document(doc, &steps);
+                    Ok(elements.into_iter().map(Item::Element).collect())
                 }
                 Err(reason) => Err(Error::InvalidRule {
                     rule: json.to_string(),
@@ -882,28 +918,20 @@ fn eval_js_list<'a>(
 ) -> Result<Vec<Item<'a>>> {
     let input = if let Some(prefix) = prefix {
         let items = prefix.select_list(body, base_url, vars)?;
-        if !items.is_empty() {
-            let html = items
-                .iter()
-                .map(|item| match item {
-                    Item::Element(element) => dom::outer_html(element),
-                    Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
-                    Item::Json(value) => (*value).to_string(),
-                    Item::OwnedJson(value) => value.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if looks_like_html(&html) {
-                JsInput::Html(html)
-            } else {
-                JsInput::Text(html)
-            }
+        let html = items
+            .iter()
+            .map(|item| match item {
+                Item::Element(element) => dom::outer_html(element),
+                Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
+                Item::Json(value) => (*value).to_string(),
+                Item::OwnedJson(value) => value.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if looks_like_html(&html) {
+            JsInput::Html(html)
         } else {
-            match body {
-                ParsedBody::Html(doc) => JsInput::Html(dom::outer_html(&doc.root_element())),
-                ParsedBody::Json(value) => JsInput::Json(value.clone()),
-                ParsedBody::Text(text) => JsInput::Text(text.clone()),
-            }
+            JsInput::Text(html)
         }
     } else {
         match body {
@@ -1398,10 +1426,20 @@ fn split_regex(
                 negative_lookahead = parse_negative_lookahead(&normalized);
                 last_occurrence = parse_last_occurrence(&normalized);
                 if negative_lookahead.is_none() && last_occurrence.is_none() {
-                    issues.push(RuleIssue {
-                        kind: RuleIssueKind::InvalidRule,
-                        message: format!("invalid regex `{pattern}`: {error}"),
-                    });
+                    let mut js_fallback = false;
+                    #[cfg(feature = "js")]
+                    {
+                        if crate::replace::validate_js_regex(&normalized).is_ok() {
+                            capabilities.insert(Capability::Js);
+                            js_fallback = true;
+                        }
+                    }
+                    if !js_fallback {
+                        issues.push(RuleIssue {
+                            kind: RuleIssueKind::InvalidRule,
+                            message: format!("invalid regex `{pattern}`: {error}"),
+                        });
+                    }
                 }
                 None
             }
@@ -1488,6 +1526,14 @@ fn find_top_level_pair(input: &str, pair: &str) -> Option<usize> {
             } else if ch == active {
                 quote = None;
             }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
             continue;
         }
         match ch {

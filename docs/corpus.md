@@ -36,23 +36,32 @@ capability usage, issue fields, parse/compile errors, and unsupported examples.
 `tests/corpus.rs` asserts that the saved corpus compiles without errors and
 without unexpected unsupported sources.
 
-## Live smoke checks
+## Full live pipeline checks
 
-`examples/corpus_smoke.rs` runs `search -> info -> toc -> content` against live
-sites with a per-request timeout. Pick source files from the current
-`corpus/shuyuan/` directory:
+`examples/corpus_smoke.rs` is the strict full-pipeline live test. It runs
+`search -> info -> toc -> content` for every source and fails on empty or
+obviously wrong intermediate results (0 books, an error-page title from
+`info`, 0 chapters, chapters without a title/URL, or empty content). It exits
+non-zero when any source fails unless the failure is explicitly allow-listed
+with `--allow <source-name-substring>` for a known external site problem.
+
+Directory arguments or JSON files containing one source or an array of sources
+are accepted, so a shared collection URL can be tested after downloading it:
 
 ```sh
-cargo run --example corpus_smoke -- <search-key> \
-  corpus/shuyuan/<source-a>.json \
-  corpus/shuyuan/<source-b>.json
+curl -sS -o /tmp/collection.json \
+  https://shuyuan-api.yiove.com/import/book-source-collection/<id>
+cargo run --example corpus_smoke -- --key 剑来 /tmp/collection.json
 ```
 
-Live site behavior varies with network and anti-bot protection. Failures are
-reported as typed errors or captured source issues; they are not silently
-treated as successful parsing.
+`--timeout <seconds>` changes the per-request timeout. `--allow` can be
+repeated and should only be used for externally broken sites, with the reason
+recorded in the test notes. Random samples are useful for discovery, not as a
+regression baseline: every discovered engine gap must become a deterministic
+test in `tests/` (see `tests/live_pipeline.rs` for the full search/info/toc/
+content regression pipeline).
 
-## Compatibility semantics validated by corpus work
+## Compatibility semantics covered by local tests
 
 These are durable engine behaviors, not sample-specific results:
 

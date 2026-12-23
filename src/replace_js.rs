@@ -19,6 +19,24 @@ pub struct ReplaceRuleStep {
     pub is_script: bool,
 }
 
+pub(crate) fn validate_regex(pattern: &str, flags: &str) -> Result<(), String> {
+    let runtime = Runtime::new().map_err(|error| format!("初始化脚本引擎失败: {error}"))?;
+    runtime.set_max_stack_size(JS_MAX_STACK_SIZE);
+    runtime.set_memory_limit(JS_MEMORY_LIMIT);
+    let context =
+        Context::full(&runtime).map_err(|error| format!("初始化脚本上下文失败: {error}"))?;
+    let script = format!(
+        "new RegExp({}, {})",
+        json_literal(&serde_json::Value::String(pattern.to_string())),
+        json_literal(&serde_json::Value::String(flags.to_string()))
+    );
+    context.with(|ctx| {
+        ctx.eval::<rquickjs::Value, _>(script.as_bytes())
+            .map(|_| ())
+            .map_err(|error| format!("无效的 JavaScript 正则: {error}"))
+    })
+}
+
 pub fn apply_rules(text: &str, rules: &[ReplaceRuleStep]) -> Result<String, String> {
     apply_rules_with_timeout(text, rules, DEFAULT_SCRIPT_TIMEOUT)
 }

@@ -278,6 +278,12 @@ fn run_rule(text: &str, rule: &ReplaceRule) -> Result<String, String> {
 /// Runs one Java-style replace through the JavaScript processor. Used when the
 /// Rust regex engine rejects a rule pattern, so `##` rules keep working
 /// instead of silently returning the input unchanged.
+#[cfg(feature = "js")]
+pub(crate) fn validate_js_regex(pattern: &str) -> Result<(), String> {
+    let (body, flags) = js_pattern(pattern)?;
+    crate::replace_js::validate_regex(&body, &flags)
+}
+
 pub fn replace_all_with_js(text: &str, pattern: &str, replacement: &str) -> Result<String, String> {
     let (pattern, flags) = js_pattern(pattern)?;
     #[cfg(feature = "js")]
@@ -339,12 +345,35 @@ fn js_pattern(pattern: &str) -> Result<(String, String), String> {
         unicode = true;
     }
     body.push_str(rest);
+    let body = translate_java_whitespace_escapes(&body);
     let mut all = String::from("g");
     all.push_str(&flags);
     if unicode {
         all.push('u');
     }
     Ok((body, all))
+}
+
+fn translate_java_whitespace_escapes(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push_str("\\\\"),
+            Some('h') => out.push_str(r"[^\S\r\n]"),
+            Some('H') => out.push_str(r"[\S\r\n]"),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn split_inline_flags(pattern: &str) -> Result<(String, String), String> {

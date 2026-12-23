@@ -204,6 +204,7 @@ type InlineFilter = (Option<Arc<Selector>>, Filter);
 #[derive(Debug, Clone)]
 pub struct CssSelector {
     selector: Option<Arc<Selector>>,
+    children_only: bool,
     contains: Vec<ContainsCheck>,
     inline_filters: Vec<InlineFilter>,
     filters: Vec<Filter>,
@@ -292,7 +293,12 @@ struct ContainsCheck {
 impl CssSelector {
     pub fn parse(raw: &str) -> std::result::Result<Self, String> {
         let (base, index) = extract_selector_index(raw.trim());
-        let mut text = normalize_legacy_selector(&base);
+        let children_only = base.trim() == "children";
+        let mut text = if children_only {
+            String::new()
+        } else {
+            normalize_legacy_selector(&base)
+        };
         text = normalize_attribute_values(&text);
         let (text_without_contains, contains) = extract_contains(&text);
         let (text_without_filters, inline_filters) = extract_inline_filters(&text_without_contains);
@@ -319,6 +325,7 @@ impl CssSelector {
 
         Ok(Self {
             selector,
+            children_only,
             contains,
             inline_filters,
             filters,
@@ -327,7 +334,8 @@ impl CssSelector {
     }
 
     pub fn is_current(&self) -> bool {
-        self.selector.is_none()
+        !self.children_only
+            && self.selector.is_none()
             && self.contains.is_empty()
             && self.inline_filters.is_empty()
             && self.filters.is_empty()
@@ -335,13 +343,20 @@ impl CssSelector {
     }
 
     pub fn select_document<'a>(&self, doc: &'a Html) -> Vec<ElementRef<'a>> {
-        let base: Vec<ElementRef<'a>> = match &self.selector {
-            Some(selector) => doc.select(selector).collect(),
-            None => doc
-                .root_element()
-                .descendants()
+        let base: Vec<ElementRef<'a>> = if self.children_only {
+            doc.root_element()
+                .children()
                 .filter_map(ElementRef::wrap)
-                .collect(),
+                .collect()
+        } else {
+            match &self.selector {
+                Some(selector) => doc.select(selector).collect(),
+                None => doc
+                    .root_element()
+                    .descendants()
+                    .filter_map(ElementRef::wrap)
+                    .collect(),
+            }
         };
         self.apply(base)
     }
@@ -350,16 +365,20 @@ impl CssSelector {
         if self.is_current() {
             return vec![element];
         }
-        let base: Vec<ElementRef<'a>> = match &self.selector {
-            Some(selector) => {
-                let mut matches = Vec::new();
-                if selector.matches(&element) {
-                    matches.push(element);
+        let base: Vec<ElementRef<'a>> = if self.children_only {
+            element.children().filter_map(ElementRef::wrap).collect()
+        } else {
+            match &self.selector {
+                Some(selector) => {
+                    let mut matches = Vec::new();
+                    if selector.matches(&element) {
+                        matches.push(element);
+                    }
+                    matches.extend(element.select(selector));
+                    matches
                 }
-                matches.extend(element.select(selector));
-                matches
+                None => element.descendants().filter_map(ElementRef::wrap).collect(),
             }
-            None => element.descendants().filter_map(ElementRef::wrap).collect(),
         };
         self.apply(base)
     }

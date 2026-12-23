@@ -614,7 +614,7 @@ impl CompiledSource {
             .unwrap_or_default();
         let word_count = self.eval_on_body(&plan.word_count, body, field_base, vars)?;
         let toc_raw = self
-            .eval_on_body(&plan.toc_url, body, field_base, vars)?
+            .eval_on_body_first(&plan.toc_url, body, field_base, vars)?
             .unwrap_or_default();
         let download_raw = self
             .eval_on_body(&plan.download_urls, body, field_base, vars)?
@@ -889,28 +889,11 @@ impl CompiledSource {
             );
             let original_body = ParsedBody::parse(&fetched.body);
             let field_base = self.field_base(&fetched.final_url);
-            let source_body = if let Some(pattern) = plan.source_regex.as_deref() {
-                match regex::Regex::new(pattern) {
-                    Ok(regex) => {
-                        let source_text = match &original_body {
-                            ParsedBody::Html(doc) => crate::dom::serialize_document(doc),
-                            ParsedBody::Json(value) => value.to_string(),
-                            ParsedBody::Text(text) => text.clone(),
-                        };
-                        match regex.captures(&source_text) {
-                            Some(captures) => captures
-                                .get(1)
-                                .or_else(|| captures.get(0))
-                                .map(|m| ParsedBody::parse(m.as_str())),
-                            None => None,
-                        }
-                    }
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
-            let working_body = source_body.as_ref().unwrap_or(&original_body);
+            // Upstream only uses `contentRule.sourceRegex` to sniff/short-circuit a
+            // WebView response; normal HTTP content parsing uses the response body
+            // as-is. Extracting just the regex match here would truncate the HTML
+            // to the opening tag (for example `<div id="txt"`).
+            let working_body = &original_body;
             let web_body = if let Some(web_js) = self
                 .source
                 .rule_content
@@ -1250,7 +1233,7 @@ impl CompiledSource {
             let update_time = self.eval_field(&plan.fields.update_time, item, field_base, vars)?;
             let word_count = self.eval_field(&plan.fields.word_count, item, field_base, vars)?;
             let raw_book_url = self
-                .eval_field(&plan.fields.book_url, item, field_base, vars)?
+                .eval_field_first(&plan.fields.book_url, item, field_base, vars)?
                 .unwrap_or_default();
             let raw_cover_url = self
                 .eval_field(&plan.fields.cover_url, item, field_base, vars)?
@@ -1276,6 +1259,25 @@ impl CompiledSource {
         Ok(books)
     }
 
+    pub(crate) fn eval_field_first(
+        &self,
+        rule: &Option<RulePlan>,
+        item: &Item<'_>,
+        base_url: impl AsRef<str>,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        let Some(rule) = rule else {
+            return Ok(None);
+        };
+        crate::cancel::check()?;
+        let base_url = base_url.as_ref();
+        self.apply_puts(rule, item, base_url, vars)?;
+        Ok(rule
+            .eval_string_first(item, base_url, vars)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()))
+    }
+
     pub(crate) fn eval_field(
         &self,
         rule: &Option<RulePlan>,
@@ -1291,6 +1293,26 @@ impl CompiledSource {
         self.apply_puts(rule, item, base_url, vars)?;
         Ok(rule
             .eval_string(item, base_url, vars)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()))
+    }
+
+    pub(crate) fn eval_on_body_first(
+        &self,
+        rule: &Option<RulePlan>,
+        body: &ParsedBody,
+        base_url: impl AsRef<str>,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        let Some(rule) = rule else {
+            return Ok(None);
+        };
+        crate::cancel::check()?;
+        let base_url = base_url.as_ref();
+        let item = body_root_item(body);
+        self.apply_puts(rule, &item, base_url, vars)?;
+        Ok(rule
+            .eval_string_first(&item, base_url, vars)?
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()))
     }
