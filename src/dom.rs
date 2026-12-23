@@ -12,6 +12,141 @@ pub enum ParsedBody {
     Text(String),
 }
 
+fn find_tag_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(active) = quote {
+            if byte == active {
+                quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_ascii_case_insensitive(haystack: &str, start: usize, needle: &str) -> Option<usize> {
+    let haystack_bytes = haystack.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() || start >= haystack_bytes.len() {
+        return None;
+    }
+    let mut i = start;
+    while i + needle_bytes.len() <= haystack_bytes.len() {
+        if haystack_bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Jsoup accepts XML-style self-closing syntax on ordinary HTML elements.
+/// html5ever ignores the slash on non-void tags, so expand those tags before
+/// parsing to preserve Jsoup's direct-text and sibling semantics.
+fn preprocess_legacy_self_closing(input: &str) -> Cow<'_, str> {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    if !input.contains("/>") {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 64);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<!--") {
+            let end = input[i + 4..]
+                .find("-->")
+                .map(|offset| i + 4 + offset + 3)
+                .unwrap_or(bytes.len());
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] != b'<' {
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let next = bytes.get(i + 1).copied();
+        if matches!(next, Some(b'!') | Some(b'?') | Some(b'/')) {
+            let Some(end) = find_tag_end(input, i + 1) else {
+                out.push_str(&input[i..]);
+                break;
+            };
+            out.push_str(&input[i..=end]);
+            i = end + 1;
+            continue;
+        }
+        let Some(first) = next else {
+            out.push('<');
+            i += 1;
+            continue;
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_' || first == b':') {
+            out.push('<');
+            i += 1;
+            continue;
+        }
+        let Some(tag_end) = find_tag_end(input, i + 1) else {
+            out.push_str(&input[i..]);
+            break;
+        };
+        let name_end = input[i + 1..=tag_end]
+            .bytes()
+            .position(|b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
+            .map(|offset| i + 1 + offset)
+            .unwrap_or(tag_end);
+        let tag_name = &input[i + 1..name_end];
+        let lower_name = tag_name.to_ascii_lowercase();
+        let before_end = &input[i..tag_end];
+        let self_closing = before_end.trim_end().ends_with('/');
+        if self_closing && !VOID.contains(&lower_name.as_str()) {
+            let slash = input[i..tag_end]
+                .rfind('/')
+                .map(|offset| i + offset)
+                .unwrap_or(tag_end);
+            out.push_str(input[i..slash].trim_end());
+            out.push('>');
+            out.push_str("</");
+            out.push_str(tag_name);
+            out.push('>');
+            i = tag_end + 1;
+            continue;
+        }
+        out.push_str(&input[i..=tag_end]);
+        i = tag_end + 1;
+        if lower_name == "script" || lower_name == "style" {
+            let closing = format!("</{lower_name}");
+            if let Some(pos) = find_ascii_case_insensitive(input, i, &closing) {
+                out.push_str(&input[i..pos]);
+                i = pos;
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+pub(crate) fn parse_document(input: &str) -> Html {
+    let normalized = preprocess_legacy_self_closing(input);
+    Html::parse_document(&normalized)
+}
+
+pub(crate) fn parse_fragment(input: &str) -> Html {
+    let normalized = preprocess_legacy_self_closing(input);
+    Html::parse_fragment(&normalized)
+}
+
 impl ParsedBody {
     pub fn parse(body: &str) -> Self {
         let trimmed = body.trim_start_matches('\u{feff}').trim();
@@ -23,7 +158,7 @@ impl ParsedBody {
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
             return Self::Text(body.to_string());
         }
-        Self::Html(Html::parse_document(body))
+        Self::Html(parse_document(body))
     }
 
     pub fn as_html(&self) -> Option<&Html> {
@@ -725,7 +860,7 @@ pub fn select_outer_htmls(html: &str, selector: &str) -> Vec<String> {
     let Ok(css) = CssSelector::parse(selector) else {
         return Vec::new();
     };
-    let doc = Html::parse_document(html);
+    let doc = parse_document(html);
     let elements = if css.is_current() {
         doc.root_element()
             .children()
@@ -738,7 +873,7 @@ pub fn select_outer_htmls(html: &str, selector: &str) -> Vec<String> {
 }
 
 pub fn split_top_level_elements(html: &str) -> Vec<String> {
-    let fragment = Html::parse_fragment(html);
+    let fragment = parse_fragment(html);
     let root = fragment.root_element();
     let mut out: Vec<String> = root
         .children()
@@ -749,7 +884,7 @@ pub fn split_top_level_elements(html: &str) -> Vec<String> {
         let first = &out[0];
         let lower = first.to_ascii_lowercase();
         if lower.starts_with("<html") || lower.starts_with("<!doctype") {
-            let doc = Html::parse_document(html);
+            let doc = parse_document(html);
             let body = doc.root_element();
             let nested: Vec<String> = body
                 .children()
@@ -770,7 +905,7 @@ pub fn decode_html_entity(entity: &str) -> Option<String> {
     if !entity.starts_with('&') || !entity.ends_with(';') || entity.len() < 3 {
         return None;
     }
-    let fragment = Html::parse_fragment(&format!("<span>{entity}</span>"));
+    let fragment = parse_fragment(&format!("<span>{entity}</span>"));
     let root = fragment.root_element();
     let span = root.children().find_map(ElementRef::wrap)?;
     let decoded = span.text().collect::<String>();
@@ -778,34 +913,34 @@ pub fn decode_html_entity(entity: &str) -> Option<String> {
 }
 
 pub fn html_node_text(html: &str) -> String {
-    let doc = Html::parse_document(html);
+    let doc = parse_document(html);
     let root = content_root(&doc);
     element_text(&root)
 }
 
 pub fn html_node_own_text(html: &str) -> String {
-    let doc = Html::parse_document(html);
+    let doc = parse_document(html);
     let root = content_root(&doc);
     let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
     own_text(&first)
 }
 
 pub fn html_node_inner(html: &str) -> String {
-    let doc = Html::parse_document(html);
+    let doc = parse_document(html);
     let root = content_root(&doc);
     let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
     inner_html(&first)
 }
 
 pub fn html_node_attr(html: &str, name: &str) -> String {
-    let doc = Html::parse_document(html);
+    let doc = parse_document(html);
     let root = content_root(&doc);
     let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
     first.value().attr(name).unwrap_or_default().to_string()
 }
 
 pub fn html_node_tag(html: &str) -> String {
-    let doc = Html::parse_document(html);
+    let doc = parse_document(html);
     let root = content_root(&doc);
     let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
     first.value().name().to_string()
@@ -819,7 +954,7 @@ fn content_root(doc: &Html) -> ElementRef<'_> {
 }
 
 pub fn html_node_title(html: &str) -> String {
-    let doc = Html::parse_document(html);
+    let doc = parse_document(html);
     doc.select(&Selector::parse("title").expect("valid title selector"))
         .next()
         .map(|el| el.text().collect::<String>())
@@ -845,24 +980,17 @@ pub fn own_text(el: &ElementRef<'_>) -> String {
 }
 
 pub fn text_nodes(el: &ElementRef<'_>) -> String {
-    fn walk(el: &ElementRef<'_>, out: &mut Vec<String>) {
-        for child in el.children() {
-            if let Some(text) = child.value().as_text() {
-                let trimmed = text.text.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_string());
-                }
-            } else if let Some(child_el) = ElementRef::wrap(child) {
-                let name = child_el.value().name();
-                if name == "script" || name == "style" {
-                    continue;
-                }
-                walk(&child_el, out);
+    // Jsoup's Element.textNodes() returns direct child text nodes only.
+    // The extractor trims each node and joins non-empty values with newlines.
+    let mut out = Vec::new();
+    for child in el.children() {
+        if let Some(text) = child.value().as_text() {
+            let trimmed = text.text.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
             }
         }
     }
-    let mut out = Vec::new();
-    walk(el, &mut out);
     out.join("\n")
 }
 
@@ -1089,7 +1217,7 @@ pub fn html_to_xml(html: &str) -> String {
         out.push('>');
     }
 
-    let document = Html::parse_document(html);
+    let document = parse_document(html);
     let mut out = String::with_capacity(html.len() + 256);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
     write_element(document.root_element(), &mut out);

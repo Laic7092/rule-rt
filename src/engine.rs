@@ -1028,7 +1028,7 @@ fn extract_media_resources(
     title: Option<String>,
 ) -> Vec<MediaResource> {
     let mut urls = Vec::new();
-    let doc = scraper::Html::parse_fragment(text);
+    let doc = crate::dom::parse_fragment(text);
     let attr_names: &[&str] = match kind {
         MediaKind::Image => &[
             "src",

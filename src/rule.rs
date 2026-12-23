@@ -473,14 +473,14 @@ fn eval_css_string(css: &CssRule, item: &Item<'_>, _base_url: &str) -> Option<St
             )
         }
         Item::Markup(markup) => {
-            let doc = Html::parse_fragment(markup);
+            let doc = dom::parse_fragment(markup);
             eval_css_on_document(&doc, css)
         }
         Item::Text(text) => {
             if css.steps.is_empty() {
                 return non_empty(text.to_string());
             }
-            let doc = Html::parse_fragment(text);
+            let doc = dom::parse_fragment(text);
             eval_css_on_document(&doc, css)
         }
         Item::Json(_) | Item::OwnedJson(_) => None,
