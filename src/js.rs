@@ -3,6 +3,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cbc::cipher::{
+    block_padding::{NoPadding, Pkcs7, ZeroPadding},
+    BlockDecryptMut, BlockEncryptMut, KeyIvInit,
+};
+use chrono::{TimeZone, Utc};
 use rquickjs::{Context, Ctx, Function, Object, Runtime, Value as JsValue};
 use serde_json::json;
 use sha1::Sha1;
@@ -956,6 +961,37 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
         )
         .map_err(js_err)?;
 
+    native
+        .set(
+            "symmetric",
+            Function::new(ctx.clone(), |payload: String| -> String {
+                symmetric_js(&payload)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "timeFormatUTC",
+            Function::new(
+                ctx.clone(),
+                |timestamp: f64, format: String, sh: i64| -> String {
+                    java_time_format_utc(timestamp, &format, sh)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "toNumChapter",
+            Function::new(ctx.clone(), |input: String| -> String {
+                java_to_num_chapter(&input)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+
     globals.set("__native", native).map_err(js_err)?;
     if let Some(state) = state {
         let source_info = json!({
@@ -1191,6 +1227,440 @@ fn hmac_bytes(alg: &str, key: &[u8], message: &[u8]) -> Vec<u8> {
 
 fn js_err(error: impl std::fmt::Display) -> Error {
     Error::Js(error.to_string())
+}
+
+#[derive(Clone, Copy)]
+enum CipherMode {
+    Ecb,
+    Cbc,
+}
+
+#[derive(Clone, Copy)]
+enum CipherPadding {
+    Pkcs7,
+    None,
+    Zero,
+}
+
+macro_rules! block_crypt {
+    ($cipher:ty, $encrypt:expr, $mode:expr, $padding:expr, $key:expr, $iv:expr, $data:expr) => {{
+        let block = <$cipher as cbc::cipher::BlockSizeUser>::block_size();
+        let data: &[u8] = $data;
+        let key: &[u8] = $key;
+        let mut iv: Vec<u8> = $iv.to_vec();
+        iv.resize(block, 0);
+        let bad = |e: &dyn std::fmt::Display| format!("{e}");
+        use cbc::cipher::KeyInit as _;
+        if $encrypt {
+            let mut buf = data.to_vec();
+            buf.resize(data.len() + block, 0);
+            let len = data.len();
+            let out: std::result::Result<&[u8], _> = match ($mode, $padding) {
+                (CipherMode::Cbc, CipherPadding::Pkcs7) => {
+                    cbc::Encryptor::<$cipher>::new_from_slices(key, &iv)
+                        .map_err(|e| bad(&e))?
+                        .encrypt_padded_mut::<Pkcs7>(&mut buf, len)
+                }
+                (CipherMode::Cbc, CipherPadding::None) => {
+                    cbc::Encryptor::<$cipher>::new_from_slices(key, &iv)
+                        .map_err(|e| bad(&e))?
+                        .encrypt_padded_mut::<NoPadding>(&mut buf, len)
+                }
+                (CipherMode::Cbc, CipherPadding::Zero) => {
+                    cbc::Encryptor::<$cipher>::new_from_slices(key, &iv)
+                        .map_err(|e| bad(&e))?
+                        .encrypt_padded_mut::<ZeroPadding>(&mut buf, len)
+                }
+                (CipherMode::Ecb, CipherPadding::Pkcs7) => {
+                    ecb::Encryptor::<$cipher>::new_from_slice(key)
+                        .map_err(|e| bad(&e))?
+                        .encrypt_padded_mut::<Pkcs7>(&mut buf, len)
+                }
+                (CipherMode::Ecb, CipherPadding::None) => {
+                    ecb::Encryptor::<$cipher>::new_from_slice(key)
+                        .map_err(|e| bad(&e))?
+                        .encrypt_padded_mut::<NoPadding>(&mut buf, len)
+                }
+                (CipherMode::Ecb, CipherPadding::Zero) => {
+                    ecb::Encryptor::<$cipher>::new_from_slice(key)
+                        .map_err(|e| bad(&e))?
+                        .encrypt_padded_mut::<ZeroPadding>(&mut buf, len)
+                }
+            };
+            out.map(|s| s.to_vec()).map_err(|e| bad(&e))
+        } else {
+            let mut buf = data.to_vec();
+            let out: std::result::Result<&[u8], _> = match ($mode, $padding) {
+                (CipherMode::Cbc, CipherPadding::Pkcs7) => {
+                    cbc::Decryptor::<$cipher>::new_from_slices(key, &iv)
+                        .map_err(|e| bad(&e))?
+                        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+                }
+                (CipherMode::Cbc, CipherPadding::None) => {
+                    cbc::Decryptor::<$cipher>::new_from_slices(key, &iv)
+                        .map_err(|e| bad(&e))?
+                        .decrypt_padded_mut::<NoPadding>(&mut buf)
+                }
+                (CipherMode::Cbc, CipherPadding::Zero) => {
+                    cbc::Decryptor::<$cipher>::new_from_slices(key, &iv)
+                        .map_err(|e| bad(&e))?
+                        .decrypt_padded_mut::<ZeroPadding>(&mut buf)
+                }
+                (CipherMode::Ecb, CipherPadding::Pkcs7) => {
+                    ecb::Decryptor::<$cipher>::new_from_slice(key)
+                        .map_err(|e| bad(&e))?
+                        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+                }
+                (CipherMode::Ecb, CipherPadding::None) => {
+                    ecb::Decryptor::<$cipher>::new_from_slice(key)
+                        .map_err(|e| bad(&e))?
+                        .decrypt_padded_mut::<NoPadding>(&mut buf)
+                }
+                (CipherMode::Ecb, CipherPadding::Zero) => {
+                    ecb::Decryptor::<$cipher>::new_from_slice(key)
+                        .map_err(|e| bad(&e))?
+                        .decrypt_padded_mut::<ZeroPadding>(&mut buf)
+                }
+            };
+            out.map(|s| s.to_vec()).map_err(|e| bad(&e))
+        }
+    }};
+}
+
+fn symmetric_crypt(
+    encrypt: bool,
+    transformation: &str,
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    let mut parts = transformation
+        .split('/')
+        .map(|part| part.trim().to_ascii_uppercase());
+    let algorithm = parts.next().unwrap_or_default();
+    let mode = match parts.next().as_deref() {
+        Some("CBC") => CipherMode::Cbc,
+        Some("ECB") | Some("") | None => CipherMode::Ecb,
+        Some(other) => return Err(format!("unsupported cipher mode {other}")),
+    };
+    let padding = match parts.next().as_deref() {
+        Some("NOPADDING") => CipherPadding::None,
+        Some("ZEROPADDING") => CipherPadding::Zero,
+        _ => CipherPadding::Pkcs7,
+    };
+    match algorithm.as_str() {
+        "AES" => match key.len() {
+            16 => block_crypt!(aes::Aes128, encrypt, mode, padding, key, iv, data),
+            24 => block_crypt!(aes::Aes192, encrypt, mode, padding, key, iv, data),
+            32 => block_crypt!(aes::Aes256, encrypt, mode, padding, key, iv, data),
+            n => Err(format!("invalid AES key length {n}")),
+        },
+        "DES" => block_crypt!(
+            des::Des,
+            encrypt,
+            mode,
+            padding,
+            &key[..key.len().min(8)],
+            iv,
+            data
+        ),
+        "DESEDE" | "TRIPLEDES" | "3DES" => {
+            let mut key24 = key.to_vec();
+            if key24.len() == 16 {
+                key24.extend_from_slice(&key[..8]);
+            }
+            key24.truncate(24);
+            block_crypt!(des::TdesEde3, encrypt, mode, padding, &key24, iv, data)
+        }
+        other => Err(format!("unsupported cipher algorithm {other}")),
+    }
+}
+
+fn crypto_bytes(value: Option<&serde_json::Value>, bytes_flag: bool) -> Vec<u8> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    if bytes_flag {
+        if let Some(array) = value.as_array() {
+            return array
+                .iter()
+                .filter_map(|item| item.as_u64().map(|v| (v & 0xff) as u8))
+                .collect();
+        }
+    }
+    if let Some(text) = value.as_str() {
+        return text.as_bytes().to_vec();
+    }
+    if let Some(array) = value.as_array() {
+        return array
+            .iter()
+            .filter_map(|item| item.as_u64().map(|v| (v & 0xff) as u8))
+            .collect();
+    }
+    Vec::new()
+}
+
+fn symmetric_js(payload_json: &str) -> String {
+    let envelope = (|| -> std::result::Result<String, String> {
+        let payload: serde_json::Value =
+            serde_json::from_str(payload_json).map_err(|e| e.to_string())?;
+        let op = payload.get("op").and_then(|v| v.as_str()).unwrap_or("dec");
+        let transformation = payload
+            .get("transformation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let key_bytes_flag = payload
+            .get("key_is_bytes")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let iv_bytes_flag = payload
+            .get("iv_is_bytes")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let data_bytes_flag = payload
+            .get("data_is_bytes")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let key = crypto_bytes(payload.get("key"), key_bytes_flag);
+        let iv = crypto_bytes(payload.get("iv"), iv_bytes_flag);
+        let format = payload
+            .get("format")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto");
+        if op == "enc" {
+            let data = crypto_bytes(payload.get("data"), data_bytes_flag);
+            let out = symmetric_crypt(true, transformation, &key, &iv, &data)?;
+            let encoded = if format == "hex" {
+                hex::encode(out)
+            } else {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(out)
+            };
+            return Ok(encoded);
+        }
+        let raw = payload
+            .get("data")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let bytes = if data_bytes_flag || format == "raw" {
+            crypto_bytes(payload.get("data"), data_bytes_flag)
+        } else if format == "hex" {
+            hex::decode(&raw).map_err(|e| e.to_string())?
+        } else if format == "auto"
+            && !raw.is_empty()
+            && raw.len().is_multiple_of(2)
+            && raw.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            hex::decode(&raw).map_err(|e| e.to_string())?
+        } else {
+            decode_base64_bytes(&raw)
+        };
+        let out = symmetric_crypt(false, transformation, &key, &iv, &bytes)?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    })();
+    match envelope {
+        Ok(value) => json!({"ok": true, "value": value}).to_string(),
+        Err(error) => json!({"ok": false, "error": error}).to_string(),
+    }
+}
+
+fn java_time_format_utc(timestamp: f64, format: &str, sh: i64) -> String {
+    let timestamp = if timestamp.is_finite() {
+        timestamp as i64
+    } else {
+        0
+    };
+    let secs = if !(-1_000_000_000_000..=1_000_000_000_000).contains(&timestamp) {
+        timestamp / 1000
+    } else {
+        timestamp
+    };
+    let fmt = if format.is_empty() {
+        "%Y-%m-%d %H:%M".to_string()
+    } else {
+        java_date_format_to_chrono(format)
+    };
+    let Some(moment) = Utc.timestamp_opt(secs, 0).single() else {
+        return String::new();
+    };
+    let shifted = moment + chrono::Duration::hours(sh);
+    shifted.format(&fmt).to_string()
+}
+
+fn java_date_format_to_chrono(format: &str) -> String {
+    let mut out = String::with_capacity(format.len() * 2);
+    let chars: Vec<char> = format.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            if let Some(end) = chars[i + 1..].iter().position(|&ch| ch == '\'') {
+                let literal: String = chars[i + 1..i + 1 + end].iter().collect();
+                out.push_str(&literal);
+                i = i + 1 + end + 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let mut j = i + 1;
+        while j < chars.len() && chars[j] == c {
+            j += 1;
+        }
+        let replacement = match c {
+            'y' => "%Y",
+            'M' => "%m",
+            'd' => "%d",
+            'H' => "%H",
+            'm' => "%M",
+            's' => "%S",
+            'S' => "%f",
+            'E' => "%A",
+            'a' => "%p",
+            'G' => "%E",
+            'w' => "%W",
+            'D' => "%j",
+            'z' | 'Z' => "%z",
+            _ => {
+                let literal: String = chars[i..j].iter().collect();
+                out.push_str(&literal);
+                i = j;
+                continue;
+            }
+        };
+        out.push_str(replacement);
+        i = j;
+    }
+    out
+}
+
+fn full_to_half(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            if c == '\u{3000}' {
+                ' '
+            } else if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+                char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn chinese_num_to_int(input: &str) -> i32 {
+    fn value(c: char) -> Option<i32> {
+        match c {
+            '零' | '〇' => Some(0),
+            '一' | '壹' => Some(1),
+            '二' | '贰' | '两' => Some(2),
+            '三' | '叁' => Some(3),
+            '四' | '肆' => Some(4),
+            '五' | '伍' => Some(5),
+            '六' | '陆' => Some(6),
+            '七' | '柒' => Some(7),
+            '八' | '捌' => Some(8),
+            '九' | '玖' => Some(9),
+            '十' | '拾' => Some(10),
+            '百' | '佰' => Some(100),
+            '千' | '仟' => Some(1000),
+            '万' => Some(10_000),
+            '亿' => Some(100_000_000),
+            _ => None,
+        }
+    }
+    let chars: Vec<char> = input.chars().collect();
+    if chars.is_empty() {
+        return -1;
+    }
+    let all_digits = chars.iter().all(|c| {
+        matches!(
+            c,
+            '零' | '〇'
+                | '一'
+                | '壹'
+                | '二'
+                | '贰'
+                | '三'
+                | '叁'
+                | '四'
+                | '肆'
+                | '五'
+                | '伍'
+                | '六'
+                | '陆'
+                | '七'
+                | '柒'
+                | '八'
+                | '捌'
+                | '九'
+                | '玖'
+        )
+    });
+    if chars.len() > 1 && all_digits {
+        let mut digits = String::new();
+        for c in &chars {
+            let Some(v) = value(*c) else { return -1 };
+            digits.push(char::from_digit(v as u32, 10).unwrap_or('0'));
+        }
+        return digits.parse().unwrap_or(-1);
+    }
+    let mut result = 0i32;
+    let mut tmp = 0i32;
+    let mut billion = 0i32;
+    for (i, c) in chars.iter().enumerate() {
+        let Some(num) = value(*c) else {
+            return -1;
+        };
+        if num == 100_000_000 {
+            result = (result + tmp) * num;
+            billion = billion * num + result;
+            result = 0;
+            tmp = 0;
+        } else if num == 10_000 {
+            result = (result + tmp) * num;
+            tmp = 0;
+        } else if num >= 10 {
+            if tmp == 0 {
+                tmp = 1;
+            }
+            result += num * tmp;
+            tmp = 0;
+        } else {
+            tmp = if i >= 2 && i == chars.len() - 1 && value(chars[i - 1]).unwrap_or(0) > 10 {
+                num * value(chars[i - 1]).unwrap_or(1) / 10
+            } else {
+                tmp * 10 + num
+            };
+        }
+    }
+    result + tmp + billion
+}
+
+fn string_to_int(input: &str) -> i32 {
+    let normalized: String = full_to_half(input)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    normalized
+        .parse::<i32>()
+        .unwrap_or_else(|_| chinese_num_to_int(&normalized))
+}
+
+fn java_to_num_chapter(input: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"(第)(.+?)(章)").expect("valid chapter regex"));
+    if let Some(caps) = re.captures(input) {
+        let number = string_to_int(caps.get(2).map(|m| m.as_str()).unwrap_or(""));
+        let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+        format!("{prefix}{number}{suffix}")
+    } else {
+        input.to_string()
+    }
 }
 
 fn decode_base64_bytes(text: &str) -> Vec<u8> {

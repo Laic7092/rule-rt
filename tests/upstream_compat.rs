@@ -689,3 +689,36 @@ fn xpath_content_call_slash_template_and_invalid_base_url() {
         .iter()
         .any(|issue| issue.field == "bookSourceUrl"));
 }
+
+#[test]
+fn js_time_chapter_and_symmetric_crypto_helpers() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (port, _handle) = serve(captured);
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "js-ext",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/selector",
+        "ruleSearch": {{
+            "bookList": "div.book",
+            "name": "@js:java.toNumChapter('第十二章')",
+            "author": "@js:java.toNumChapter('第12章')",
+            "intro": "@js:String(java.createSymmetricCrypto('AES/ECB/PKCS5Padding','1234567890abcdef','').encryptHex('abc'))",
+            "lastChapter": "@js:String(java.createSymmetricCrypto('DESede/CBC/PKCS5Padding','0821CAAD409B84020821CAAD','').decryptStr('tJzEHmM1hTDNyM9hQ+3rdQ=='))",
+            "updateTime": "@js:java.timeFormatUTC(0, 'yyyy-MM-dd HH:mm:ss', 8)",
+            "bookUrl": "a#book@href"
+        }}
+    }}"##
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    assert_eq!(source.report().mode, RunMode::NeedsJs);
+    let books = source.search("x", 1).unwrap();
+    assert_eq!(books[0].name, "第12章");
+    assert_eq!(books[0].author, "第12章");
+    assert_eq!(books[0].intro, "008a30f11b63572c2da1fad67b18eb66");
+    assert_eq!(books[0].last_chapter, "测试文本");
+    assert_eq!(books[0].update_time, "1970-01-01 08:00:00");
+}

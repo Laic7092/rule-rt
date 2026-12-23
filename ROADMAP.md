@@ -44,7 +44,7 @@ media and file descriptors; corpus scan and upstream reference workflows.
 
 ## v1.0 — Stable library surface
 
-- Stable Rust API, CLI, and separate C ABI/FFI layer.
+- Stable Rust API and diagnostic CLI.
 - Feature flags for transport/JS runtime and a minimal host example.
 - Corpus regression suite, differential checks where useful, fuzz/property
   tests, and standalone benchmarks.
@@ -54,6 +54,7 @@ media and file descriptors; corpus scan and upstream reference workflows.
 - JVM, Rhino, or Android emulation; arbitrary Java reflection.
 - Bundled browser/WebView, UI, bookshelf, players, renderer, or downloader.
 - 1:1 Java API parity or preserving the old `legado-engine` ABI.
+- C ABI/FFI bindings for now; revisit only after the Rust API stabilizes.
 
 ## Milestone exit criteria
 

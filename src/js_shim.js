@@ -50,6 +50,51 @@
     return out;
   }
 
+  function isByteSequence(value) {
+    return Array.isArray(value) || (value && typeof value === 'object' && typeof value.length === 'number' && typeof value !== 'string');
+  }
+  function toByteArray(value) {
+    if (typeof value === 'string') return stringToBytes(value);
+    var out = [];
+    if (value && typeof value.length === 'number') {
+      for (var i = 0; i < value.length; i++) out.push(Number(value[i]) & 255);
+    }
+    return out;
+  }
+  function SymmetricCrypto(transformation, key, iv) {
+    this.__transformation = String(transformation == null ? '' : transformation);
+    this.__key = key;
+    this.__iv = iv;
+  }
+  SymmetricCrypto.prototype.__run = function (op, data, format) {
+    var keyIsBytes = isByteSequence(this.__key);
+    var ivIsBytes = isByteSequence(this.__iv);
+    var dataIsBytes = isByteSequence(data);
+    var keyValue = keyIsBytes ? toByteArray(this.__key) : String(this.__key == null ? '' : this.__key);
+    var ivValue = ivIsBytes ? toByteArray(this.__iv) : String(this.__iv == null ? '' : this.__iv);
+    var dataValue = dataIsBytes ? toByteArray(data) : String(data == null ? '' : data);
+    var payload = JSON.stringify({
+      op: op,
+      transformation: this.__transformation,
+      key: keyValue,
+      iv: ivValue,
+      data: dataValue,
+      key_is_bytes: keyIsBytes,
+      iv_is_bytes: ivIsBytes,
+      data_is_bytes: dataIsBytes,
+      format: format
+    });
+    var env = parseJson(N.symmetric(payload), { ok: false, error: 'symmetric crypto failed' });
+    if (!env.ok) throw new Error(env.error || 'symmetric crypto failed');
+    return String(env.value == null ? '' : env.value);
+  };
+  SymmetricCrypto.prototype.encrypt = function (data) { return this.__run('enc', data, 'base64'); };
+  SymmetricCrypto.prototype.encryptBase64 = function (data) { return this.__run('enc', data, 'base64'); };
+  SymmetricCrypto.prototype.encryptHex = function (data) { return this.__run('enc', data, 'hex'); };
+  SymmetricCrypto.prototype.decrypt = function (data) { return this.__run('dec', data, 'auto'); };
+  SymmetricCrypto.prototype.decryptStr = function (data) { return this.__run('dec', data, 'auto'); };
+  SymmetricCrypto.prototype.setIv = function (iv) { this.__iv = iv; return this; };
+
   function JsElement(html) {
     this.__html = String(html == null ? '' : html);
   }
@@ -606,8 +651,37 @@
       var d = new Date(Number(t) || Date.now());
       function p(n) { return (n < 10 ? '0' : '') + n; }
       return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+    },
+    timeFormatUTC: function (t, format, sh) {
+      return String(N.timeFormatUTC(Number(t) || 0, String(format == null ? '' : format), sh === undefined ? 8 : Math.trunc(Number(sh) || 0)));
+    },
+    toNumChapter: function (s) {
+      if (s === null || s === undefined) return null;
+      return String(N.toNumChapter(String(s)));
+    },
+    createSymmetricCrypto: function (transformation, key, iv) {
+      return new SymmetricCrypto(transformation, key, iv);
+    },
+    aesEncodeToBase64String: function (data, key, transformation, iv) {
+      return new SymmetricCrypto(transformation, key, iv).encryptBase64(data);
+    },
+    aesEncodeToString: function (data, key, transformation, iv) {
+      return new SymmetricCrypto(transformation, key, iv).encryptHex(data);
+    },
+    aesBase64DecodeToString: function (data, key, transformation, iv) {
+      return new SymmetricCrypto(transformation, key, iv).decryptStr(data);
+    },
+    aesDecodeToString: function (data, key, transformation, iv) {
+      return new SymmetricCrypto(transformation, key, iv).decryptStr(data);
+    },
+    createAsymmetricCrypto: function () {
+      throw new Error('java.createAsymmetricCrypto is not supported in this build');
     }
   };
+  java.desEncodeToBase64String = java.aesEncodeToBase64String;
+  java.desEncodeToString = java.aesEncodeToString;
+  java.desBase64DecodeToString = java.aesBase64DecodeToString;
+  java.desDecodeToString = java.aesDecodeToString;
   // java.get is overloaded: 2+ args => HTTP GET, 1 arg => cache.
   java.lang = { String: JavaString, Thread: { sleep: function (ms) { N.sleep(Number(ms) || 0); } } };
   java.util = {
