@@ -16,7 +16,7 @@ use crate::event::{EngineEvent, SharedEventSink};
 use crate::host::{HostBridge, HttpRequest, HttpTransport};
 use crate::rate_limit::RateLimiter;
 use crate::spec::BookSource;
-use crate::store::SharedCookieStore;
+use crate::store::{SharedCacheStore, SharedCookieStore};
 
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
 
@@ -42,6 +42,7 @@ pub(crate) struct HttpSession {
     default_timeout: Duration,
     rate_limiter: RateLimiter,
     cookie_store: Option<SharedCookieStore>,
+    cache_store: Option<SharedCacheStore>,
     event_sink: Option<SharedEventSink>,
 }
 
@@ -184,8 +185,27 @@ impl HttpSession {
             default_timeout: timeout,
             rate_limiter: RateLimiter::new(source_url, concurrent_rate),
             cookie_store,
+            cache_store: None,
             event_sink,
         })
+    }
+
+    pub(crate) fn attach_cache_store(&mut self, cache: SharedCacheStore) {
+        self.cache_store = Some(cache);
+    }
+
+    fn login_headers_for(&self, url: &str) -> HashMap<String, String> {
+        let Some(cache) = &self.cache_store else {
+            return HashMap::new();
+        };
+        if !is_login_header_site(&self.source_url, url) {
+            return HashMap::new();
+        }
+        let key = format!("loginHeader_{}", self.source_url);
+        let Some(raw) = cache.get(&crate::store::source_namespace(&self.source_url), &key) else {
+            return HashMap::new();
+        };
+        parse_source_headers(Some(&raw))
     }
 
     pub fn request_options(
@@ -293,6 +313,7 @@ impl HttpSession {
         if let Some(script) = &self.header_js {
             merged_headers.extend(crate::js::eval_source_header(script, &self.source_url));
         }
+        merged_headers.extend(self.login_headers_for(url));
         merged_headers.extend(headers.clone());
         if let Some(store) = &self.cookie_store {
             let has_cookie = merged_headers
@@ -504,6 +525,7 @@ impl HttpSession {
         if let Some(script) = &self.header_js {
             headers.extend(crate::js::eval_source_header(script, &self.source_url));
         }
+        headers.extend(self.login_headers_for(url));
         let cookie = self.cookie_get(url);
         if !cookie.trim().is_empty() {
             headers.insert("Cookie".to_string(), cookie);
@@ -570,6 +592,49 @@ impl HttpSession {
             Backend::Unavailable => false,
         }
     }
+}
+
+fn effective_domain(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() || host == "localhost" {
+        return Some(host);
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() <= 2 {
+        return Some(host);
+    }
+    let last = labels[labels.len() - 1];
+    let second = labels[labels.len() - 2];
+    let multi_suffix = matches!(
+        (second, last),
+        (
+            "com" | "net" | "org" | "gov" | "edu" | "co" | "ac",
+            "cn" | "uk" | "jp" | "au" | "hk" | "tw" | "sg" | "br" | "nz" | "kr" | "in"
+        )
+    );
+    let take = if multi_suffix { 3 } else { 2 };
+    Some(labels[labels.len() - take..].join("."))
+}
+
+fn is_login_header_site(source_key: &str, target_url: &str) -> bool {
+    let Some(source_domain) = effective_domain(source_key) else {
+        return true;
+    };
+    let target = target_url.trim();
+    if !target.to_ascii_lowercase().starts_with("http") {
+        return true;
+    }
+    let Some(target_domain) = effective_domain(target) else {
+        return true;
+    };
+    target_domain.eq_ignore_ascii_case(&source_domain)
 }
 
 #[cfg(feature = "http")]

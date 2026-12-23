@@ -7,6 +7,7 @@ use cbc::cipher::{
     BlockDecryptMut, BlockEncryptMut, KeyIvInit,
 };
 use chrono::{TimeZone, Utc};
+use rquickjs::context::EvalOptions;
 use rquickjs::{Context, Ctx, Function, Object, Runtime, Value as JsValue};
 use serde_json::json;
 use sha1::Sha1;
@@ -1468,7 +1469,11 @@ fn run_script(ctx: &Ctx<'_>, script: &str) -> Result<String> {
 }
 
 fn eval_raw<'js>(ctx: &Ctx<'js>, code: &str) -> std::result::Result<JsValue<'js>, String> {
-    match ctx.eval::<JsValue, _>(code.to_string()) {
+    // rquickjs evaluates strict-mode scripts by default; upstream Rhino runs
+    // legacy source scripts in sloppy mode (implicit globals, `with`, etc.).
+    let mut options: EvalOptions = Default::default();
+    options.strict = false;
+    match ctx.eval_with_options::<JsValue, _>(code.to_string(), options) {
         Ok(value) => Ok(value),
         Err(error) => {
             let caught = ctx.catch();

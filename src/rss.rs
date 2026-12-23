@@ -467,52 +467,46 @@ impl CompiledRssSource {
     pub fn sort_entries(&self) -> Result<Vec<ExploreEntry>> {
         let _runtime = self.runtime(None, 1, None);
         crate::cancel::check()?;
-        let raw = self.source.sort_url.as_deref().map(str::trim).unwrap_or("");
-        if raw.is_empty() {
-            return Ok(Vec::new());
+        let configured = self.source.sort_url.as_deref().unwrap_or("");
+        let resolved = self.resolve_sort_url_value(configured)?;
+        let text = resolved.unwrap_or_default();
+        let trimmed = text.trim();
+        if trimmed.starts_with('[') {
+            let value = crate::json_lenient::parse_lenient_json(trimmed)?;
+            return serde_json::from_value(value).map_err(Error::from);
         }
-        let text = if let Some(script) = crate::rule::extract_js_script(raw) {
-            crate::js::eval_js(
-                &script,
+        Ok(parse_rss_sort_entries(
+            trimmed,
+            self.source.source_url.trim(),
+        ))
+    }
+
+    fn resolve_sort_url_value(&self, configured: &str) -> Result<Option<String>> {
+        let eval = |script: &str| -> Result<Option<String>> {
+            if script.trim().is_empty() {
+                return Ok(None);
+            }
+            match crate::js::eval_js(
+                script,
                 &JsInput::Text(String::new()),
                 self.source.source_url.trim(),
                 &HashMap::new(),
-            )?
-        } else {
-            raw.to_string()
-        };
-        let text = text.trim();
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-        if text.starts_with('[') {
-            let value: serde_json::Value = serde_json::from_str(text)?;
-            return serde_json::from_value(value).map_err(Error::from);
-        }
-        let mut entries = Vec::new();
-        for chunk in text.split("&&") {
-            for line in chunk.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let (title, url) = match line.split_once("::") {
-                    Some((title, url)) => (
-                        title.trim().to_string(),
-                        Some(url.trim().to_string()).filter(|value| !value.is_empty()),
-                    ),
-                    None => (line.to_string(), None),
-                };
-                if !title.is_empty() {
-                    entries.push(ExploreEntry {
-                        title,
-                        url,
-                        ..Default::default()
-                    });
-                }
+            ) {
+                Ok(value) => Ok(Some(value)),
+                Err(Error::Cancelled) => Err(Error::Cancelled),
+                Err(_) => Ok(None),
             }
+        };
+        if let Some(script) = configured.strip_prefix("@js:") {
+            return eval(script);
         }
-        Ok(entries)
+        if let Some(rest) = configured.strip_prefix("<js>") {
+            let Some(close) = rest.rfind("</js>") else {
+                return Ok(None);
+            };
+            return eval(&rest[..close]);
+        }
+        Ok(Some(configured.to_string()))
     }
 
     pub fn articles(
@@ -789,6 +783,39 @@ impl CompiledRssSource {
         }
         Ok((text, next_urls))
     }
+}
+
+fn parse_rss_sort_entries(value: &str, source_url: &str) -> Vec<ExploreEntry> {
+    let mut entries = Vec::new();
+    for chunk in value.split("&&") {
+        for item in chunk.lines() {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let Some((title, url)) = item.split_once("::") else {
+                continue;
+            };
+            let title = title.trim();
+            let url = url.trim();
+            if url.is_empty() {
+                continue;
+            }
+            entries.push(ExploreEntry {
+                title: title.to_string(),
+                url: Some(url.to_string()),
+                ..Default::default()
+            });
+        }
+    }
+    if entries.is_empty() {
+        entries.push(ExploreEntry {
+            title: String::new(),
+            url: Some(source_url.to_string()),
+            ..Default::default()
+        });
+    }
+    entries
 }
 
 fn resolve_url(base: &Url, value: &str) -> String {

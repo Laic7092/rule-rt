@@ -758,13 +758,24 @@ impl CompiledSource {
                 let raw_url = self
                     .eval_field(&plan.chapter_url, item, &field_base, &mut vars)?
                     .unwrap_or_default();
-                let chapter_url = self.resolve_url_string(&field_base, &raw_url);
                 let update_time = self
                     .eval_field(&plan.update_time, item, &field_base, &mut vars)?
                     .unwrap_or_default();
                 let is_volume = self
                     .eval_field(&plan.is_volume, item, &field_base, &mut vars)?
                     .is_some_and(|value| truthy(&value));
+                let chapter_url =
+                    if is_volume && (raw_url.is_empty() || raw_url.starts_with(&title)) {
+                        if raw_url.is_empty() {
+                            // Upstream uses a synthetic URL starting with the volume
+                            // title when a volume rule returns no chapter URL.
+                            format!("{title}{}", chapters.len())
+                        } else {
+                            raw_url.clone()
+                        }
+                    } else {
+                        self.resolve_url_string(&field_base, &raw_url)
+                    };
                 let is_vip = self
                     .eval_field(&plan.is_vip, item, &field_base, &mut vars)?
                     .is_some_and(|value| truthy(&value));
@@ -850,15 +861,21 @@ impl CompiledSource {
     pub fn content_outcome(&self, book: &Book, chapter: &Chapter) -> Result<ContentOutcome> {
         let _runtime = self.runtime(None, 1, Some(book), Some(chapter));
         ensure_book_source_type(&self.source, true)?;
-        let plan = self
-            .content
-            .as_ref()
-            .ok_or(Error::MissingRule("ruleContent"))?;
-        let content_rule = plan
-            .content
-            .as_ref()
-            .ok_or(Error::MissingRule("ruleContent.content"))?
-            .clone();
+        if chapter.is_volume && chapter.url.starts_with(&chapter.title) {
+            return Ok(ContentOutcome::default());
+        }
+        let Some(plan) = self.content.as_ref() else {
+            return Ok(ContentOutcome {
+                text: chapter.url.clone(),
+                ..Default::default()
+            });
+        };
+        let Some(content_rule) = plan.content.clone() else {
+            return Ok(ContentOutcome {
+                text: chapter.url.clone(),
+                ..Default::default()
+            });
+        };
         let content_rule = Some(content_rule);
 
         let mut current_url = self.resolve_url_string(&self.source_base, &chapter.url);

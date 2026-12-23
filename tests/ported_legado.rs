@@ -549,9 +549,6 @@ fn ported_brotli_response_is_transparently_decompressed() {
 // ---------------------------------------------------------------------------
 // app/src/test/java/io/legado/app/SourceCompatibilityTest.kt (JS helpers)
 // ---------------------------------------------------------------------------
-// Upstream also wraps these calls in `with (java) { ... }`. QuickJS rejects
-// `with` syntax, so that Rhino-only scope form is tracked in
-// docs/upstream-test-coverage.md rather than emulated.
 
 #[test]
 fn ported_js_crypto_methods_remain_callable_through_eval_and_dynamic_call() {
@@ -803,4 +800,174 @@ fn ported_summary_keeps_every_regex_list_match() {
         )
         .unwrap();
     assert_eq!(result.counts, [(1, 2), (3, 4)].into_iter().collect());
+}
+
+// ---------------------------------------------------------------------------
+// app/src/test/java/io/legado/app/model/webBook/WebBookTest.kt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ported_volume_placeholder_stays_empty_when_content_rule_is_absent() {
+    let source = compile_for_port(1, json!({ "bookSourceName": "Test source" }));
+    let book = Book {
+        book_url: "https://source.example/book/1".to_string(),
+        name: "Book".to_string(),
+        ..Default::default()
+    };
+    let chapter = Chapter {
+        url: "Volume 1#0".to_string(),
+        title: "Volume 1".to_string(),
+        is_volume: true,
+        ..Default::default()
+    };
+    let outcome = source.content_outcome(&book, &chapter).unwrap();
+    assert_eq!(outcome.text, "");
+}
+
+#[test]
+fn ported_ordinary_chapter_returns_its_url_when_content_rule_is_absent() {
+    let source = compile_for_port(1, json!({ "bookSourceName": "Test source" }));
+    let book = Book {
+        book_url: "https://source.example/book/1".to_string(),
+        name: "Book".to_string(),
+        ..Default::default()
+    };
+    let chapter = Chapter {
+        url: "https://source.example/chapter/1".to_string(),
+        title: "Chapter 1".to_string(),
+        ..Default::default()
+    };
+    let outcome = source.content_outcome(&book, &chapter).unwrap();
+    assert_eq!(outcome.text, "https://source.example/chapter/1");
+}
+
+#[test]
+fn ported_volume_chapters_without_url_get_title_placeholder_and_skip_content() {
+    let (port, _captured) = serve(|request| match request.path.as_str() {
+        "/toc" => ResponseSpec::html(
+            r#"<html><body><ul>
+                <li class="volume"><span class="vol">true</span><a>Volume 1</a></li>
+                <li><span class="vol"></span><a href="/chapter/1">Chapter 1</a></li>
+            </ul></body></html>"#,
+        ),
+        _ => ResponseSpec::html("<html><body>missing</body></html>"),
+    });
+    let source = compile_for_port(
+        port,
+        json!({
+            "bookSourceName": "Volume source",
+            "ruleToc": {
+                "chapterList": "li",
+                "chapterName": "a@text",
+                "chapterUrl": "a@href",
+                "isVolume": "span.vol@text"
+            }
+        }),
+    );
+    let book = Book {
+        book_url: format!("http://127.0.0.1:{port}/book/1"),
+        toc_url: format!("http://127.0.0.1:{port}/toc"),
+        name: "Book".to_string(),
+        ..Default::default()
+    };
+    let chapters = source.toc(&book).unwrap();
+    assert_eq!(chapters.len(), 2);
+    assert!(chapters[0].is_volume);
+    assert!(
+        chapters[0].url.starts_with("Volume 1"),
+        "url={}",
+        chapters[0].url
+    );
+    assert!(!chapters[1].is_volume);
+    assert_eq!(
+        chapters[1].url,
+        format!("http://127.0.0.1:{port}/chapter/1")
+    );
+    assert_eq!(
+        source.content_outcome(&book, &chapters[0]).unwrap().text,
+        ""
+    );
+}
+
+// ---------------------------------------------------------------------------
+// app/src/test/java/io/legado/app/JsTest.kt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ported_js_regex_replacement_example() {
+    let books = search_html(
+        "<html><body><span class=\"title\">筳彩涫第七百一十四章 人头树鮺舦綸</span></body></html>",
+        json!({
+            "bookList": "body",
+            "name": r#"span.title@text@js:s=result.match(/(.{1,6}?)(第.*)/); n=s[2].length-parseInt(6-s[1].length); s[2].substr(0,n);"#,
+            "bookUrl": "@js:'/book/1'"
+        }),
+    );
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("第七百一十四章 人头树")
+    );
+}
+
+#[test]
+fn ported_chapter_title_is_visible_to_content_javascript() {
+    let (_, _, content) = run_content_pipeline(
+        "<html><body><div id=\"content\">正文</div></body></html>",
+        json!({
+            "content": "@js:String(java.getString('#content@text')) + '|' + chapter.title + '|' + book.name"
+        }),
+        "测试书籍",
+    );
+    assert_eq!(content, "正文|第一章|测试书籍");
+}
+
+#[test]
+fn ported_js_crypto_methods_are_callable_inside_with_and_nested_eval_scopes() {
+    let books = search_html(
+        "<html><body>fixture</body></html>",
+        json!({
+            "bookList": "body",
+            "name": r#"@js:(function () {
+                const directType = typeof java.createSymmetricCrypto;
+                const directCall = java.createSymmetricCrypto(
+                    'AES/CBC/PKCS5Padding',
+                    '0123456789abcdef',
+                    'abcdef0123456789'
+                ) != null;
+                const evalType = (function() {
+                    with (java) {
+                        return eval('typeof createSymmetricCrypto');
+                    }
+                })();
+                const evalCall = (function() {
+                    with (java) {
+                        return eval("createSymmetricCrypto('AES/CBC/PKCS5Padding', " +
+                            "'0123456789abcdef', 'abcdef0123456789') != null");
+                    }
+                })();
+                const nested = (function() {
+                    with (java) {
+                        return eval("eval(\"var crypto = createSymmetricCrypto; " +
+                            "[typeof createSymmetricCrypto, typeof crypto, " +
+                            "crypto('AES/CBC/PKCS5Padding', '0123456789abcdef', " +
+                            "'abcdef0123456789') != null].join(':')\")");
+                    }
+                })();
+                const method = java['create' + 'SymmetricCrypto'];
+                const dynamic = [typeof method, method.call(
+                    java,
+                    'AES/CBC/PKCS5Padding',
+                    '0123456789abcdef',
+                    'abcdef0123456789'
+                ) != null].join(':');
+                return [directType, directCall, evalType, evalCall].join(':')
+                    + '|' + nested + '|' + dynamic;
+            })()"#,
+            "bookUrl": "@js:'/book/1'"
+        }),
+    );
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("function:true:function:true|function:function:true|function:true")
+    );
 }

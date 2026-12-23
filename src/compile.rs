@@ -378,7 +378,8 @@ pub(crate) fn compile_source(
     let cache = host
         .cache_store()
         .unwrap_or_else(|| std::sync::Arc::new(MemoryCacheStore::default()));
-    let http = HttpSession::new(&source, timeout, proxy, &host)?;
+    let mut http = HttpSession::new(&source, timeout, proxy, &host)?;
+    http.attach_cache_store(cache.clone());
     let mut issues = report.issues;
     let source_base = match source.base_url() {
         Ok(url) => url,
@@ -761,15 +762,16 @@ pub(crate) fn compile_rss_source(
     let cache = host
         .cache_store()
         .unwrap_or_else(|| std::sync::Arc::new(MemoryCacheStore::default()));
-    let http = HttpSession::new_from_parts(
+    let mut http = HttpSession::new_from_parts(
         source.header.as_deref(),
         source.enabled_cookie_jar,
         source.concurrent_rate.as_deref(),
-        &source_url,
+        &source.source_url,
         timeout,
         proxy,
         &host,
     )?;
+    http.attach_cache_store(cache.clone());
     let source_projection = BookSource {
         book_source_name: source.source_name.clone(),
         book_source_url: source.source_url.clone(),

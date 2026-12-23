@@ -30,8 +30,8 @@ stay aligned with upstream.
   - `@@$.literal` keeps direct access to JSONPath-like keys
   - Jsoup elements keep legacy `attr/text/html/length/tagName/index` access
     through `java.getElements()`
-  - crypto helper calls work through direct, `eval`, nested `eval`, and
-    dynamic method calls (the `with (java)` form is tracked below)
+  - crypto helper calls work through direct, `eval`, nested `eval`, `with
+    (java)` scopes, and dynamic method calls
   - header maps/JSON strings and wrapped header scripts
   - brotli, gzip, and raw-deflate responses are transparently decompressed
   - covered by `tests/ported_legado.rs` (plus existing header tests in
@@ -53,6 +53,35 @@ stay aligned with upstream.
   - JS Base64 content extraction and `{{book.name}}` replacement retain content
   - covered by `tests/ported_legado.rs`
 
+### Content/URL/page semantics
+
+- `app/src/test/java/io/legado/app/model/webBook/WebBookTest.kt`
+  - volume chapters whose URL starts with their title return empty content
+  - missing/empty `ruleContent.content` returns the chapter URL
+  - toc volume chapters without a URL get the upstream title+index placeholder
+  - covered by `tests/ported_legado.rs`
+- `app/src/test/java/io/legado/app/model/analyzeRule/AnalyzeUrlLoginHeaderContractTest.kt`
+  and `BaseSource.getHeaderMap` / `putLoginHeader`
+  - cached login headers are applied to HTTP requests
+  - login headers override source headers and are overridden by URL option headers
+  - login headers are restricted to the source's effective domain
+  - covered by `tests/host_bridge.rs`
+- `app/src/test/java/io/legado/app/JsTest.kt`
+  - regex match/substr replacement example and `chapter.title` bindings
+  - scripts run in sloppy mode like Rhino, so implicit globals and `with`
+    scopes work
+  - covered by `tests/ported_legado.rs`
+- `app/src/test/java/io/legado/app/model/rss/RssContentPaginationTest.kt`
+  - historical media articles stay single-page after the source type changes
+  - multiple first-page next links are merged in rule order
+  - covered by `tests/rss_pipeline.rs` (main pagination/loop/media cases were
+    already covered there)
+- `app/src/test/java/io/legado/app/help/source/RssSortUrlsTest.kt`
+  - multi-category parsing, `@js:` / `<js>` script results, malformed/empty
+    fallback to source URL, and script-exception fallback
+  - covered by `tests/rss_pipeline.rs`; automatic persistence/cache of script
+    results is left to the host cache and not auto-written by the engine
+
 ### Review rule semantics
 
 - `app/src/test/java/io/legado/app/model/analyzeRule/ReviewRuleParserFallbackTest.kt`
@@ -68,9 +97,6 @@ stay aligned with upstream.
 
 ### Rule runtime gaps exposed by upstream tests
 
-- `with` scope syntax (`with (java) { ... }`) is rejected by QuickJS; upstream
-  Rhino tests use it to verify Java helper resolution inside `with`. Direct,
-  `eval`, nested `eval`, and dynamic method calls are covered instead.
 - Rhino Java-wrapper quirks in `JsTest.javaStringInteropBoundary` (for example
   `chapter.title.length()` and Java `String.replace` overload ambiguity) are
   not emulated; QuickJS strings use standard JavaScript string semantics.
@@ -85,8 +111,13 @@ stay aligned with upstream.
   for missing required count/content JSONPaths; the Rust API has no AppLog
   equivalent, so the empty-results behavior is ported without log-count
   assertions.
-- `JsTest` `$=result` Rhino scope shorthand and Java collection subclass custom
-  methods are Rhino/Java wrapping features, not implemented in QuickJS.
+- `RssContentPaginationTest` internal `getNextPageUrl=false` is not a public
+  host API; source-structure/editor wiring assertions are app-layer and not
+  ported. Script result caching for RSS `sortUrl` is not auto-persisted by the
+  engine.
+- `JsTest` `$=result` Rhino scope shorthand, Java collection subclass custom
+  methods, and Rhino Java String wrapper overload ambiguity are Rhino/Java
+  wrapping features, not implemented in QuickJS.
 
 ### Application/layer scope
 

@@ -75,6 +75,14 @@ fn route(path: &str) -> (&'static str, String) {
         let body = r#"<html><body><article>https://media.example/item</article><a class="next" href="/article/2">next</a></body></html>"#;
         return ("text/html; charset=utf-8", body.to_string());
     }
+    if path == "/article/multi" {
+        let body = r#"<html><body><article>one</article><a class="next" href="/article/2">two</a><a class="next" href="/article/3">three</a></body></html>"#;
+        return ("text/html; charset=utf-8", body.to_string());
+    }
+    if path == "/article/3" {
+        let body = r#"<html><body><article>three</article><a class="next" href="/ignored">ignored</a></body></html>"#;
+        return ("text/html; charset=utf-8", body.to_string());
+    }
     ("text/plain; charset=utf-8", format!("missing: {path}"))
 }
 
@@ -242,4 +250,129 @@ fn rss_rules_can_use_javascript_and_article_context() {
     };
     let content = source.content(&article).unwrap();
     assert!(content.starts_with("read:JSON ONE"), "got {content}");
+}
+
+// ---------------------------------------------------------------------------
+// Ported from app/src/test/java/io/legado/app/model/rss/RssContentPaginationTest.kt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ported_rss_historical_media_article_does_not_paginate_after_source_type_changes() {
+    let (port, _handle) = serve();
+    let engine = Engine::new(Config::default()).unwrap();
+    let raw = format!(
+        r#"{{
+            "sourceUrl": "http://127.0.0.1:{port}/feed.xml",
+            "sourceName": "Text RSS",
+            "ruleContent": "article@text",
+            "nextContentUrl": ".next@href"
+        }}"#
+    );
+    let source = engine.compile_rss_json(&raw).unwrap();
+    let article = RssArticle {
+        origin: format!("http://127.0.0.1:{port}/feed.xml"),
+        title: "Historical Media".to_string(),
+        link: format!("http://127.0.0.1:{port}/article/audio"),
+        article_type: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        source.content(&article).unwrap(),
+        "https://media.example/item"
+    );
+}
+
+#[test]
+fn ported_rss_multiple_first_page_links_are_fetched_once_in_rule_order() {
+    let (port, _handle) = serve();
+    let engine = Engine::new(Config::default()).unwrap();
+    let raw = format!(
+        r#"{{
+            "sourceUrl": "http://127.0.0.1:{port}/feed.xml",
+            "sourceName": "Multi Next RSS",
+            "ruleContent": "article@text",
+            "nextContentUrl": ".next@href"
+        }}"#
+    );
+    let source = engine.compile_rss_json(&raw).unwrap();
+    let article = RssArticle {
+        origin: format!("http://127.0.0.1:{port}/feed.xml"),
+        title: "Multi".to_string(),
+        link: format!("http://127.0.0.1:{port}/article/multi"),
+        ..Default::default()
+    };
+    assert_eq!(source.content(&article).unwrap(), "one\ntwo\nthree");
+}
+
+// ---------------------------------------------------------------------------
+// Ported from app/src/test/java/io/legado/app/help/source/RssSortUrlsTest.kt
+// ---------------------------------------------------------------------------
+
+fn rss_sort_entries(sort_url: &str) -> Vec<(String, String)> {
+    let raw = format!(
+        r#"{{
+            "sourceUrl": "https://example.com/feed",
+            "sourceName": "RSS Sort",
+            "sortUrl": {}
+        }}"#,
+        serde_json::to_string(sort_url).unwrap()
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_rss_json(&raw)
+        .unwrap();
+    source
+        .sort_entries()
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.title, entry.url.unwrap_or_default()))
+        .collect()
+}
+
+#[test]
+fn ported_rss_sort_urls_parse_multi_category_values() {
+    let entries = rss_sort_entries(
+        "News::https://example.com/news&&Books::https://example.com/books\r\nAudio::https://example.com/audio",
+    );
+    assert_eq!(
+        entries,
+        vec![
+            ("News".to_string(), "https://example.com/news".to_string()),
+            ("Books".to_string(), "https://example.com/books".to_string()),
+            ("Audio".to_string(), "https://example.com/audio".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn ported_rss_sort_urls_script_result_and_fallbacks() {
+    assert_eq!(
+        rss_sort_entries("@js:'One::https://example.com/one&&Two::https://example.com/two'",),
+        vec![
+            ("One".to_string(), "https://example.com/one".to_string()),
+            ("Two".to_string(), "https://example.com/two".to_string()),
+        ]
+    );
+    assert_eq!(
+        rss_sort_entries("<js>return 'One::https://example.com/one'</js>"),
+        vec![("One".to_string(), "https://example.com/one".to_string())]
+    );
+    assert_eq!(
+        rss_sort_entries("@js:throw new Error('script failed')"),
+        vec![("".to_string(), "https://example.com/feed".to_string())]
+    );
+    assert_eq!(
+        rss_sort_entries("<js>return 'Ignored::https://example.com/ignored'"),
+        vec![("".to_string(), "https://example.com/feed".to_string())]
+    );
+    for invalid in ["", "missing separator"] {
+        assert_eq!(
+            rss_sort_entries(invalid),
+            vec![("".to_string(), "https://example.com/feed".to_string())]
+        );
+    }
+    assert_eq!(
+        rss_sort_entries("@js:return ''"),
+        vec![("".to_string(), "https://example.com/feed".to_string())]
+    );
 }

@@ -98,10 +98,20 @@ These are durable engine behaviors, not sample-specific results:
 - QuickJS sandbox for `@js:` / `<js>` / `jsLib` / `init` / `preUpdateJs` /
   `webJs`: `java.*`, `Packages.*` shims, DOM/Jsoup methods, http helpers,
   cookies, source/book/chapter variables, cache, crypto/encoding helpers;
+  scripts run in sloppy mode like Rhino (implicit globals and `with` scopes);
   whole-page HTML content reaches a no-prefix JS rule as a string like
   upstream, while selected elements stay DOM wrappers
+- login headers stored by `source.putLoginHeader` are cached per source, applied
+  to same-effective-domain HTTP requests, override source headers, and are
+  overridden by URL option headers
 - content `ruleContent.replaceRegex` accepts either a bare regex or a full
   `##pattern##replacement` rule, including `{{...}}` templates
+- volume chapters whose URL starts with their title return empty content; when
+  `ruleContent.content` is absent/empty, ordinary chapters return their URL;
+  toc volume chapters without URLs get the upstream title+index placeholder
+- RSS `sortUrl` supports multi-category `title::url` values and `@js:`/`<js>`
+  scripts, falling back to a default entry for the source URL on empty,
+  malformed, or failing scripts; media articles remain single-page
 - HTTP transparent decompression for gzip, brotli, and both zlib-wrapped and
   raw deflate responses
 - multi-match CSS/XPath/JSONPath string rules join with newline like upstream;

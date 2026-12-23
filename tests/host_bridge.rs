@@ -486,3 +486,102 @@ fn explore_lenient_json_fields_and_info_map_binding() {
     let books = js_source.explore(&second[0], 1).unwrap();
     assert_eq!(books[0].name, "2:Explore Book");
 }
+
+// ---------------------------------------------------------------------------
+// Ported behavior from AnalyzeUrlLoginHeaderContractTest.kt and
+// BaseSource.getHeaderMap / putLoginHeader: login headers are cached per
+// source, override source headers, are overridden by URL option headers, and
+// are only sent to the source's own effective domain.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn login_header_is_scoped_to_the_source_site_and_respects_header_precedence() {
+    let transport = MockTransport::new();
+    let host = HostBridge::new().with_transport(Arc::new(transport.clone()));
+    let engine = Engine::new(Config::default().with_host(host)).unwrap();
+
+    let raw = json!({
+        "bookSourceName": "login-header",
+        "bookSourceUrl": "http://source.example.com",
+        "header": r#"@js:(function(){ source.putLoginHeader('{"Authorization":"Bearer token","X-Login":"login"}'); return '{"X-Source":"source"}'; })()"#,
+        "searchUrl": r#"/search,{"headers":{"X-Login":"option"}}"#,
+        "ruleSearch": {
+            "bookList": "div.book",
+            "name": "a.name@text",
+            "bookUrl": "a.name@href"
+        }
+    });
+    let source = engine.compile_json(&raw.to_string()).unwrap();
+    let books = source.search("x", 1).unwrap();
+    assert_eq!(books[0].name, "Mock Book");
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers.get("Authorization").map(String::as_str),
+        Some("Bearer token")
+    );
+    assert_eq!(
+        requests[0].headers.get("X-Login").map(String::as_str),
+        Some("option")
+    );
+    assert_eq!(
+        requests[0].headers.get("X-Source").map(String::as_str),
+        Some("source")
+    );
+
+    // Cross-site requests keep source headers but never carry the login header.
+    let cross = engine
+        .compile_json(
+            &json!({
+                "bookSourceName": "login-header-cross",
+                "bookSourceUrl": "http://source.example.com",
+                "header": r#"@js:(function(){ source.putLoginHeader('{"Authorization":"Bearer token","X-Login":"login"}'); return '{"X-Source":"source"}'; })()"#,
+                "searchUrl": "http://cdn.other.net/search",
+                "ruleSearch": {
+                    "bookList": "div.book",
+                    "name": "a.name@text",
+                    "bookUrl": "a.name@href"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    cross.search("x", 1).unwrap();
+    let requests = transport.requests();
+    let cross_request = requests.last().unwrap();
+    assert_eq!(cross_request.url, "http://cdn.other.net/search");
+    assert!(!cross_request.headers.contains_key("Authorization"));
+    assert!(!cross_request.headers.contains_key("X-Login"));
+    assert_eq!(
+        cross_request.headers.get("X-Source").map(String::as_str),
+        Some("source")
+    );
+}
+
+#[test]
+fn login_header_put_during_rule_evaluation_applies_to_later_requests() {
+    let transport = MockTransport::new();
+    let host = HostBridge::new().with_transport(Arc::new(transport.clone()));
+    let engine = Engine::new(Config::default().with_host(host)).unwrap();
+    let raw = json!({
+        "bookSourceName": "login-header-persist",
+        "bookSourceUrl": "http://example.test",
+        "searchUrl": "/search",
+        "ruleSearch": {
+            "bookList": "div.book",
+            "name": "@js:source.putLoginHeader('{\"Authorization\":\"Bearer later\"}'); result.text()",
+            "bookUrl": "a.name@href"
+        }
+    });
+    let source = engine.compile_json(&raw.to_string()).unwrap();
+    source.search("x", 1).unwrap();
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].headers.contains_key("Authorization"));
+    source.search("x", 2).unwrap();
+    let requests = transport.requests();
+    assert_eq!(
+        requests[1].headers.get("Authorization").map(String::as_str),
+        Some("Bearer later")
+    );
+}
