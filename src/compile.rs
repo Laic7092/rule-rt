@@ -12,6 +12,7 @@ use crate::rule::{template_contains_js, RegexReplace, RuleIssueKind, RulePlan};
 use crate::spec::{
     BookInfoRule, BookSource, ContentRule, MediaConfig, ReviewRule, RssSource, SearchRule, TocRule,
 };
+use crate::store::{MemoryCacheStore, MemoryVariableStore, SharedCacheStore, SharedVariableStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,9 +56,8 @@ pub struct CompiledRssSource {
     pub(crate) report: CompileReport,
     pub(crate) http: HttpSession,
     pub(crate) host: HostBridge,
-    pub(crate) variables:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-    pub(crate) cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub(crate) variables: SharedVariableStore,
+    pub(crate) cache: SharedCacheStore,
     pub(crate) cancel: CancelToken,
     pub(crate) plan: RssPlan,
 }
@@ -82,9 +82,8 @@ pub struct CompiledSource {
     pub(crate) report: CompileReport,
     pub(crate) http: HttpSession,
     pub(crate) host: HostBridge,
-    pub(crate) variables:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-    pub(crate) cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub(crate) variables: SharedVariableStore,
+    pub(crate) cache: SharedCacheStore,
     pub(crate) cancel: CancelToken,
     pub(crate) search: Option<SearchPlan>,
     pub(crate) explore: Option<SearchPlan>,
@@ -353,6 +352,12 @@ pub(crate) fn compile_source(
         issues,
     };
 
+    let variables = host
+        .variable_store()
+        .unwrap_or_else(|| std::sync::Arc::new(MemoryVariableStore::new()));
+    let cache = host
+        .cache_store()
+        .unwrap_or_else(|| std::sync::Arc::new(MemoryCacheStore::default()));
     let http = HttpSession::new(&source, timeout, proxy, &host)?;
     let mut issues = report.issues;
     let source_base = match source.base_url() {
@@ -373,8 +378,8 @@ pub(crate) fn compile_source(
         report,
         http,
         host,
-        variables: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        variables,
+        cache,
         cancel: CancelToken::new(),
         search,
         explore,
@@ -401,6 +406,32 @@ impl CompiledSource {
         let _guard = crate::cancel::enter(token.clone());
         token.check()?;
         f(self)
+    }
+
+    /// Read a source-scoped cache entry from the configured CacheStore.
+    pub fn cache_get(&self, key: &str) -> Option<String> {
+        self.cache.get(
+            &crate::store::source_namespace(&self.source.book_source_url),
+            key,
+        )
+    }
+
+    /// Write a source-scoped cache entry with an optional TTL.
+    pub fn cache_set(&self, key: &str, value: &str, ttl: Option<Duration>) {
+        self.cache.set(
+            &crate::store::source_namespace(&self.source.book_source_url),
+            key,
+            value,
+            ttl,
+        );
+    }
+
+    /// Remove a source-scoped cache entry.
+    pub fn cache_remove(&self, key: &str) -> bool {
+        self.cache.remove(
+            &crate::store::source_namespace(&self.source.book_source_url),
+            key,
+        )
     }
 
     pub fn source(&self) -> &BookSource {
@@ -577,6 +608,12 @@ pub(crate) fn compile_rss_source(
         capabilities: capabilities.into_iter().collect(),
         issues,
     };
+    let variables = host
+        .variable_store()
+        .unwrap_or_else(|| std::sync::Arc::new(MemoryVariableStore::new()));
+    let cache = host
+        .cache_store()
+        .unwrap_or_else(|| std::sync::Arc::new(MemoryCacheStore::default()));
     let http = HttpSession::new_from_parts(
         source.header.as_deref(),
         source.enabled_cookie_jar,
@@ -624,8 +661,8 @@ pub(crate) fn compile_rss_source(
         report,
         http,
         host,
-        variables: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        variables,
+        cache,
         cancel: CancelToken::new(),
         plan,
     })

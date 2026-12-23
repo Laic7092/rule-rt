@@ -6,7 +6,11 @@ plugged in through `HostBridge`, attached to `Config`:
 ```rust
 let config = Config::default()
     .with_transport(Arc::new(MyTransport))
-    .with_browser(Arc::new(MyBrowser));
+    .with_browser(Arc::new(MyBrowser))
+    .with_variable_store(Arc::new(MyVariableStore))
+    .with_cache_store(Arc::new(MyCacheStore))
+    .with_cookie_store(Arc::new(MyCookieStore))
+    .with_event_sink(Arc::new(MyEventSink));
 let engine = Engine::new(config)?;
 ```
 
@@ -18,13 +22,53 @@ optional body bytes, timeout, and redirect policy. `HttpResponse` returns raw
 body bytes, status, final URL, and headers.
 
 The engine still performs source header rules, retries, charset decoding,
-URL-option handling, and JS HTTP helpers through the active transport. For
-custom transports, the transport owns network cookie handling; implement
-`cookie_header` / `set_cookie` so JS `cookie.getCookie` / `setCookie` helpers
-see the same session.
+URL-option handling, and JS HTTP helpers through the active transport. Without
+an injected `CookieStore`, custom transports own network cookie handling;
+implement `cookie_header` / `set_cookie` so JS `cookie.getCookie` / `setCookie`
+see the same session. With a `CookieStore`, the engine handles HTTP cookie
+injection and `Set-Cookie` persistence itself.
 
 The default path keeps using `reqwest` (rustls, cookie jar, gzip/brotli/deflate).
 No `reqwest` type appears in the host bridge API.
+
+## Persistence stores
+
+All three stores are optional injectable traits on `HostBridge` / `Config`.
+When omitted, the engine uses per-compiled-source in-memory defaults.
+
+- `VariableStore`: namespaced `get/set/remove/list` for source variables,
+  source KV, and book/chapter variables. Namespaces are stable strings such as
+  `source:<sourceUrl>`, `book:<sourceUrl>:<bookUrl>`, and
+  `chapter:<sourceUrl>:<chapterUrl>`. `MemoryVariableStore` is a ready
+  in-memory implementation.
+- `CacheStore`: namespaced `get/set(namespace, key, value, ttl)/remove/clear`.
+  `MemoryCacheStore` supports capacity-bounded LRU eviction, default/explicit
+  TTL, and clear. `CompiledSource` / `CompiledRssSource` also expose
+  `cache_get`, `cache_set(key, value, ttl)`, and `cache_remove`.
+- `CookieStore`: `cookie_header`, `set_cookie`, `clear_cookies`. When
+  supplied, it replaces transport-local cookie helpers for engine HTTP and
+  browser responses, injects cookies into outgoing requests, records
+  `Set-Cookie` response headers, and persists sessions across compiled source
+  instances. `MemoryCookieStore` is available for host use.
+
+Response/offline caching remains a transport concern: a custom `HttpTransport`
+can serve cached/offline responses or combine with the engine cache.
+
+## Structured events
+
+`EventSink::emit(EngineEvent)` receives structured events for:
+
+- HTTP requests (`http_started`, `http_finished` with method, URL, status,
+  error, elapsed time)
+- Browser capability calls (`browser_started`, `browser_finished`,
+  `verification_code_requested`)
+- JavaScript `log`/console output (`js_log`)
+- Page progress (`progress` for search/explore/info/toc/content/RSS content)
+- Warnings returned by review/RSS/TOC/content rule execution
+
+Events derive `Serialize` with a tagged `type` field, so hosts can forward them
+to logs, progress UI, or task orchestration. Emission is synchronous on the
+calling thread and optional; an unconsumed event sink adds no queue.
 
 ## Browser capability
 

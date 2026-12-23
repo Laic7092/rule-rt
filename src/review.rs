@@ -89,6 +89,12 @@ impl CompiledSource {
                 return Err(error);
             }
             warnings.push(format!("review summary list: {error}"));
+            crate::event::warnings(
+                &self.host,
+                "review_summary",
+                &self.source.book_source_url,
+                &warnings,
+            );
             return Ok(ReviewSummary {
                 warnings,
                 ..Default::default()
@@ -102,6 +108,12 @@ impl CompiledSource {
                     return Err(error);
                 }
                 warnings.push(format!("review summary list: {error}"));
+                crate::event::warnings(
+                    &self.host,
+                    "review_summary",
+                    &self.source.book_source_url,
+                    &warnings,
+                );
                 return Ok(ReviewSummary {
                     warnings,
                     ..Default::default()
@@ -158,6 +170,12 @@ impl CompiledSource {
             }
         }
         crate::cancel::check()?;
+        crate::event::warnings(
+            &self.host,
+            "review_summary",
+            &self.source.book_source_url,
+            &warnings,
+        );
         Ok(ReviewSummary {
             counts,
             keys,
@@ -272,6 +290,12 @@ impl CompiledSource {
             }
         });
         crate::cancel::check()?;
+        crate::event::warnings(
+            &self.host,
+            "review_detail",
+            &self.source.book_source_url,
+            &warnings,
+        );
         Ok(ReviewDetailPage {
             items,
             next_url,

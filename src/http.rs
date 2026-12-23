@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
 use reqwest::cookie::{CookieStore, Jar};
@@ -8,9 +8,11 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 
 use crate::error::{Error, Result};
+use crate::event::{EngineEvent, SharedEventSink};
 use crate::host::{HostBridge, HttpRequest, HttpTransport};
 use crate::rate_limit::RateLimiter;
 use crate::spec::BookSource;
+use crate::store::SharedCookieStore;
 
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
 
@@ -32,6 +34,8 @@ pub(crate) struct HttpSession {
     source_url: String,
     default_timeout: Duration,
     rate_limiter: RateLimiter,
+    cookie_store: Option<SharedCookieStore>,
+    event_sink: Option<SharedEventSink>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -105,11 +109,13 @@ impl HttpSession {
             .entry("Accept-Language".to_string())
             .or_insert_with(|| "zh-CN,zh;q=0.9,en;q=0.7".to_string());
 
+        let cookie_store = host.cookie_store();
+        let event_sink = host.event_sink();
         let backend = if let Some(transport) = host.transport() {
             Backend::Host(transport)
         } else {
             let cookie_enabled = enabled_cookie_jar.unwrap_or(true);
-            let jar = cookie_enabled.then(|| Arc::new(Jar::default()));
+            let jar = (cookie_store.is_none() && cookie_enabled).then(|| Arc::new(Jar::default()));
             let proxy = proxy.map(str::to_string);
             let mut headers = HeaderMap::new();
             for (name, value) in &default_headers {
@@ -157,6 +163,8 @@ impl HttpSession {
             source_url: source_url.to_string(),
             default_timeout: timeout,
             rate_limiter: RateLimiter::new(source_url, concurrent_rate),
+            cookie_store,
+            event_sink,
         })
     }
 
@@ -195,6 +203,52 @@ impl HttpSession {
     ) -> Result<FetchedBytes> {
         crate::cancel::check()?;
         self.rate_limiter.acquire()?;
+        let method_label = method.trim().to_ascii_uppercase();
+        let started = Instant::now();
+        crate::event::emit(
+            self.event_sink.as_ref(),
+            EngineEvent::HttpStarted {
+                source_url: self.source_url.clone(),
+                method: method_label.clone(),
+                url: url.to_string(),
+            },
+        );
+        let result = self.request_bytes_inner(method, url, headers, body, options);
+        match &result {
+            Ok(response) => crate::event::emit(
+                self.event_sink.as_ref(),
+                EngineEvent::HttpFinished {
+                    source_url: self.source_url.clone(),
+                    method: method_label,
+                    url: response.final_url.clone(),
+                    status: Some(response.status),
+                    error: None,
+                    elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                },
+            ),
+            Err(error) => crate::event::emit(
+                self.event_sink.as_ref(),
+                EngineEvent::HttpFinished {
+                    source_url: self.source_url.clone(),
+                    method: method_label,
+                    url: url.to_string(),
+                    status: None,
+                    error: Some(error.to_string()),
+                    elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                },
+            ),
+        }
+        result
+    }
+
+    fn request_bytes_inner(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &HashMap<String, String>,
+        body: Option<&str>,
+        options: RequestOptions<'_>,
+    ) -> Result<FetchedBytes> {
         let RequestOptions {
             retry,
             timeout_ms,
@@ -220,6 +274,17 @@ impl HttpSession {
             merged_headers.extend(crate::js::eval_source_header(script, &self.source_url));
         }
         merged_headers.extend(headers.clone());
+        if let Some(store) = &self.cookie_store {
+            let has_cookie = merged_headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("cookie"));
+            if !has_cookie {
+                let cookie = store.cookie_header(url);
+                if !cookie.trim().is_empty() {
+                    merged_headers.insert("Cookie".to_string(), cookie);
+                }
+            }
+        }
         let timeout = timeout_ms
             .filter(|ms| *ms > 0)
             .map(|ms| Duration::from_millis(ms.min(120_000)))
@@ -259,6 +324,14 @@ impl HttpSession {
                             crate::cancel::check()?;
                             let status = response.status();
                             let final_url = response.url().to_string();
+                            if let Some(store) = &self.cookie_store {
+                                for value in response.headers().get_all(reqwest::header::SET_COOKIE)
+                                {
+                                    if let Ok(cookie) = value.to_str() {
+                                        store.set_cookie(&final_url, cookie);
+                                    }
+                                }
+                            }
                             let response_headers = response
                                 .headers()
                                 .iter()
@@ -333,6 +406,13 @@ impl HttpSession {
                             } else {
                                 response.final_url
                             };
+                            if let Some(store) = &self.cookie_store {
+                                for (name, value) in &response.headers {
+                                    if name.eq_ignore_ascii_case("set-cookie") {
+                                        store.set_cookie(&final_url, value);
+                                    }
+                                }
+                            }
                             return Ok(FetchedBytes {
                                 final_url,
                                 body: response.body,
@@ -376,6 +456,9 @@ impl HttpSession {
     }
 
     pub fn cookie_get(&self, url: &str) -> String {
+        if let Some(store) = &self.cookie_store {
+            return store.cookie_header(url);
+        }
         match &self.backend {
             Backend::Reqwest { jar, .. } => {
                 let Some(jar) = jar else {
@@ -393,6 +476,10 @@ impl HttpSession {
     }
 
     pub fn cookie_set(&self, url: &str, cookie: &str) -> bool {
+        if let Some(store) = &self.cookie_store {
+            store.set_cookie(url, cookie);
+            return true;
+        }
         match &self.backend {
             Backend::Reqwest { jar, .. } => {
                 let Some(jar) = jar else {

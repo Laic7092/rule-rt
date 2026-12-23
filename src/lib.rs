@@ -9,6 +9,7 @@ mod compile;
 mod dom;
 mod engine;
 mod error;
+mod event;
 mod host;
 mod http;
 mod js;
@@ -18,6 +19,7 @@ mod review;
 mod rss;
 mod rule;
 mod spec;
+mod store;
 mod task;
 
 pub use cancel::CancelToken;
@@ -27,6 +29,7 @@ pub use compile::{
 pub use dom::{Item, ParsedBody};
 pub use engine::{Config, Engine};
 pub use error::{Error, Result};
+pub use event::{EngineEvent, EventSink};
 pub use host::{
     BrowserCapability, BrowserRequest, BrowserResponse, HostBridge, HttpRequest, HttpResponse,
     HttpTransport,
@@ -37,5 +40,9 @@ pub use spec::{
     MediaConfig, MediaKind, MediaResource, ReviewDetailPage, ReviewItem, ReviewPageLocals,
     ReviewRule, ReviewSummary, RssArticle, RssFeed, RssSource, SearchBook, SearchRule, TocOutcome,
     TocRule,
+};
+pub use store::{
+    CacheStore, CookieStore, MemoryCacheStore, MemoryCookieStore, MemoryVariableStore,
+    VariableStore,
 };
 pub use task::TaskScope;

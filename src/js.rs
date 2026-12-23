@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cbc::cipher::{
@@ -20,14 +19,15 @@ use crate::host::{BrowserRequest, HostBridge};
 use crate::http::HttpSession;
 use crate::rule::RulePlan;
 use crate::spec::{Book, BookSource, Chapter, RssArticle};
+use crate::store::{SharedCacheStore, SharedVariableStore};
 
 #[derive(Clone)]
 pub struct RuntimeState {
     pub http: HttpSession,
     pub host: HostBridge,
     pub source: BookSource,
-    pub variables: Arc<Mutex<HashMap<String, String>>>,
-    pub cache: Arc<Mutex<HashMap<String, String>>>,
+    pub variables: SharedVariableStore,
+    pub cache: SharedCacheStore,
     pub key: Option<String>,
     pub page: i32,
     pub book: Option<Book>,
@@ -271,11 +271,9 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                             }
                         }
                         if let Some(script) = spec.js.as_deref() {
-                            let vars = state
-                                .variables
-                                .lock()
-                                .map(|v| v.clone())
-                                .unwrap_or_default();
+                            let vars = state.variables.list(&crate::store::source_namespace(
+                                &state.source.book_source_url,
+                            ));
                             if let Ok(output) = eval_js(
                                 script,
                                 &JsInput::Text(resolved_url.clone()),
@@ -330,8 +328,10 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                             {
                                 let vars = runtime_state
                                     .as_ref()
-                                    .and_then(|state| {
-                                        state.variables.lock().ok().map(|v| v.clone())
+                                    .map(|state| {
+                                        state.variables.list(&crate::store::source_namespace(
+                                            &state.source.book_source_url,
+                                        ))
                                     })
                                     .unwrap_or_default();
                                 match eval_js(
@@ -397,15 +397,26 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                         return json!({"ok": false, "error": "operation cancelled", "body": ""})
                             .to_string();
                     }
+                    let has_script = !script.trim().is_empty();
+                    let source_url = Some(state.source.book_source_url.clone());
+                    crate::event::browser_started(
+                        &state.host,
+                        source_url.clone(),
+                        &url,
+                        false,
+                        has_script,
+                    );
                     let request = BrowserRequest {
                         headers: state.http.request_headers_for(&url),
                         url: url.clone(),
                         html: (!html.is_empty()).then_some(html),
-                        script: (!script.trim().is_empty()).then_some(script),
+                        script: has_script.then_some(script),
                         cancel: crate::cancel::current(),
                         ..Default::default()
                     };
-                    match browser.render(request) {
+                    let rendered = browser.render(request);
+                    crate::event::browser_finished(&state.host, source_url, &url, &rendered);
+                    match rendered {
                         Ok(response) => {
                             let final_url = if response.final_url.trim().is_empty() {
                                 url
@@ -460,6 +471,14 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                         return json!({"ok": false, "error": "operation cancelled", "body": ""})
                             .to_string();
                     }
+                    let source_url = Some(state.source.book_source_url.clone());
+                    crate::event::browser_started(
+                        &state.host,
+                        source_url.clone(),
+                        &url,
+                        true,
+                        false,
+                    );
                     let request = BrowserRequest {
                         headers: state.http.request_headers_for(&url),
                         url: url.clone(),
@@ -469,7 +488,9 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                         cancel: crate::cancel::current(),
                         ..Default::default()
                     };
-                    match browser.open(request) {
+                    let opened = browser.open(request);
+                    crate::event::browser_finished(&state.host, source_url, &url, &opened);
+                    match opened {
                         Ok(response) => {
                             let final_url = if response.final_url.trim().is_empty() {
                                 url
@@ -510,6 +531,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                     return json!({"ok": false, "error": "browser capability is not configured"})
                         .to_string();
                 };
+                crate::event::verification_requested(
+                    &state.host,
+                    Some(state.source.book_source_url.clone()),
+                    &image_url,
+                );
                 match browser.verification_code(&image_url) {
                     Ok(code) => json!({"ok": true, "code": code}).to_string(),
                     Err(error) => json!({"ok": false, "error": error.to_string()}).to_string(),
@@ -624,12 +650,10 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                 state_clone
                     .as_ref()
                     .and_then(|state| {
-                        state
-                            .variables
-                            .lock()
-                            .ok()?
-                            .get("__source_variable")
-                            .cloned()
+                        state.variables.get(
+                            &crate::store::source_namespace(&state.source.book_source_url),
+                            "__source_variable",
+                        )
                     })
                     .unwrap_or_default()
             })
@@ -644,10 +668,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                 let Some(state) = state_clone.as_ref() else {
                     return false;
                 };
-                let Ok(mut vars) = state.variables.lock() else {
-                    return false;
-                };
-                vars.insert("__source_variable".to_string(), value);
+                state.variables.set(
+                    &crate::store::source_namespace(&state.source.book_source_url),
+                    "__source_variable",
+                    &value,
+                );
                 true
             })
             .map_err(js_err)?,
@@ -658,9 +683,12 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
         .set(
             "cacheGet",
             Function::new(ctx.clone(), move |key: String| -> Option<String> {
-                state_clone
-                    .as_ref()
-                    .and_then(|state| state.cache.lock().ok()?.get(&key).cloned())
+                state_clone.as_ref().and_then(|state| {
+                    state.cache.get(
+                        &crate::store::source_namespace(&state.source.book_source_url),
+                        &key,
+                    )
+                })
             })
             .map_err(js_err)?,
         )
@@ -673,10 +701,12 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                 let Some(state) = state_clone.as_ref() else {
                     return false;
                 };
-                let Ok(mut cache) = state.cache.lock() else {
-                    return false;
-                };
-                cache.insert(key, value);
+                state.cache.set(
+                    &crate::store::source_namespace(&state.source.book_source_url),
+                    &key,
+                    &value,
+                    None,
+                );
                 true
             })
             .map_err(js_err)?,
@@ -690,12 +720,10 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                 state_clone
                     .as_ref()
                     .and_then(|state| {
-                        state
-                            .variables
-                            .lock()
-                            .ok()?
-                            .get(&format!("__source_kv:{key}"))
-                            .cloned()
+                        state.variables.get(
+                            &crate::store::source_namespace(&state.source.book_source_url),
+                            &format!("__source_kv:{key}"),
+                        )
                     })
                     .unwrap_or_default()
             })
@@ -708,9 +736,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
             "sourcePut",
             Function::new(ctx.clone(), move |key: String, value: String| -> String {
                 if let Some(state) = state_clone.as_ref() {
-                    if let Ok(mut vars) = state.variables.lock() {
-                        vars.insert(format!("__source_kv:{key}"), value.clone());
-                    }
+                    state.variables.set(
+                        &crate::store::source_namespace(&state.source.book_source_url),
+                        &format!("__source_kv:{key}"),
+                        &value,
+                    );
                 }
                 value
             })
@@ -726,12 +756,13 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                     .as_ref()
                     .and_then(|state| {
                         let book = state.book.as_ref()?;
-                        state
-                            .variables
-                            .lock()
-                            .ok()?
-                            .get(&format!("__bookvar:{}:{key}", book.book_url))
-                            .cloned()
+                        state.variables.get(
+                            &crate::store::book_namespace(
+                                &state.source.book_source_url,
+                                &book.book_url,
+                            ),
+                            &key,
+                        )
                     })
                     .unwrap_or_default()
             })
@@ -749,12 +780,12 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                 let Some(book) = state.book.as_ref() else {
                     return false;
                 };
-                if let Ok(mut vars) = state.variables.lock() {
-                    vars.insert(format!("__bookvar:{}:{key}", book.book_url), value);
-                    true
-                } else {
-                    false
-                }
+                state.variables.set(
+                    &crate::store::book_namespace(&state.source.book_source_url, &book.book_url),
+                    &key,
+                    &value,
+                );
+                true
             })
             .map_err(js_err)?,
         )
@@ -768,12 +799,13 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                     .as_ref()
                     .and_then(|state| {
                         let chapter = state.chapter.as_ref()?;
-                        state
-                            .variables
-                            .lock()
-                            .ok()?
-                            .get(&format!("__chaptervar:{}:{key}", chapter.url))
-                            .cloned()
+                        state.variables.get(
+                            &crate::store::chapter_namespace(
+                                &state.source.book_source_url,
+                                &chapter.url,
+                            ),
+                            &key,
+                        )
                     })
                     .unwrap_or_default()
             })
@@ -791,12 +823,12 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                 let Some(chapter) = state.chapter.as_ref() else {
                     return false;
                 };
-                if let Ok(mut vars) = state.variables.lock() {
-                    vars.insert(format!("__chaptervar:{}:{key}", chapter.url), value);
-                    true
-                } else {
-                    false
-                }
+                state.variables.set(
+                    &crate::store::chapter_namespace(&state.source.book_source_url, &chapter.url),
+                    &key,
+                    &value,
+                );
+                true
             })
             .map_err(js_err)?,
         )
@@ -808,12 +840,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
             Function::new(ctx.clone(), move |key: String| -> bool {
                 state_clone
                     .as_ref()
-                    .and_then(|state| {
-                        state
-                            .cache
-                            .lock()
-                            .ok()
-                            .map(|mut cache| cache.remove(&key).is_some())
+                    .map(|state| {
+                        state.cache.remove(
+                            &crate::store::source_namespace(&state.source.book_source_url),
+                            &key,
+                        )
                     })
                     .unwrap_or(false)
             })
@@ -847,10 +878,23 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
         )
         .map_err(js_err)?;
 
+    let log_state = state.cloned();
     native
         .set(
             "log",
-            Function::new(ctx.clone(), |_message: String| {}).map_err(js_err)?,
+            Function::new(ctx.clone(), move |message: String| {
+                if let Some(state) = log_state.as_ref() {
+                    let sink = state.host.event_sink();
+                    crate::event::emit(
+                        sink.as_ref(),
+                        crate::event::EngineEvent::JsLog {
+                            source_url: Some(state.source.book_source_url.clone()),
+                            message,
+                        },
+                    );
+                }
+            })
+            .map_err(js_err)?,
         )
         .map_err(js_err)?;
     native

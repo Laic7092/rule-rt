@@ -30,6 +30,32 @@ impl CompiledRssSource {
         f(self)
     }
 
+    /// Read a source-scoped cache entry from the configured CacheStore.
+    pub fn cache_get(&self, key: &str) -> Option<String> {
+        self.cache.get(
+            &crate::store::source_namespace(&self.source.source_url),
+            key,
+        )
+    }
+
+    /// Write a source-scoped cache entry with an optional TTL.
+    pub fn cache_set(&self, key: &str, value: &str, ttl: Option<std::time::Duration>) {
+        self.cache.set(
+            &crate::store::source_namespace(&self.source.source_url),
+            key,
+            value,
+            ttl,
+        );
+    }
+
+    /// Remove a source-scoped cache entry.
+    pub fn cache_remove(&self, key: &str) -> bool {
+        self.cache.remove(
+            &crate::store::source_namespace(&self.source.source_url),
+            key,
+        )
+    }
+
     pub fn source(&self) -> &crate::spec::RssSource {
         &self.source
     }
@@ -66,11 +92,12 @@ impl CompiledRssSource {
         article: Option<&RssArticle>,
     ) -> HashMap<String, String> {
         let mut vars = HashMap::new();
-        if let Ok(stored) = self.variables.lock() {
-            for (name, value) in stored.iter() {
-                if !name.starts_with("__") {
-                    vars.insert(name.clone(), value.clone());
-                }
+        for (name, value) in self
+            .variables
+            .list(&crate::store::source_namespace(&self.source.source_url))
+        {
+            if !name.starts_with("__") {
+                vars.insert(name, value);
             }
         }
         if let Some(key) = key {
@@ -215,7 +242,13 @@ impl CompiledRssSource {
             crate::cancel::check()?;
             let mut browser_headers = self.http.request_headers_for(&url);
             browser_headers.extend(headers.clone());
-            let response = browser.render(BrowserRequest {
+            let source_url = Some(self.source.source_url.clone());
+            let has_script = spec
+                .web_js
+                .as_deref()
+                .is_some_and(|script| !script.trim().is_empty());
+            crate::event::browser_started(&self.host, source_url.clone(), &url, false, has_script);
+            let response_result = browser.render(BrowserRequest {
                 url: url.clone(),
                 method: Some(method.clone()),
                 headers: browser_headers,
@@ -224,7 +257,9 @@ impl CompiledRssSource {
                 timeout_ms: spec.timeout_ms,
                 cancel: crate::cancel::current(),
                 ..Default::default()
-            })?;
+            });
+            crate::event::browser_finished(&self.host, source_url, &url, &response_result);
+            let response = response_result?;
             crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
                 url
@@ -456,6 +491,12 @@ impl CompiledRssSource {
             articles.reverse();
         }
         crate::cancel::check()?;
+        crate::event::warnings(
+            &self.host,
+            "rss_articles",
+            &self.source.source_url,
+            &warnings,
+        );
         Ok(RssFeed {
             articles,
             next_url,
@@ -519,6 +560,12 @@ impl CompiledRssSource {
                         break;
                     }
                     let fetched = self.fetch_url(&current, &self.source_base, &vars)?;
+                    crate::event::progress(
+                        &self.host,
+                        "rss_content",
+                        &self.source.source_url,
+                        Some(texts.len() as i32 + 1),
+                    );
                     let base = self.field_base(&fetched.final_url);
                     visited.insert(fetched.final_url.clone());
                     let (text, next) = self.analyze_content_page(

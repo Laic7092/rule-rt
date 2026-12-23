@@ -58,6 +58,32 @@ impl Config {
         self.host = self.host.with_browser(browser);
         self
     }
+
+    pub fn with_variable_store(
+        mut self,
+        store: std::sync::Arc<dyn crate::store::VariableStore>,
+    ) -> Self {
+        self.host = self.host.with_variable_store(store);
+        self
+    }
+
+    pub fn with_cache_store(mut self, store: std::sync::Arc<dyn crate::store::CacheStore>) -> Self {
+        self.host = self.host.with_cache_store(store);
+        self
+    }
+
+    pub fn with_cookie_store(
+        mut self,
+        store: std::sync::Arc<dyn crate::store::CookieStore>,
+    ) -> Self {
+        self.host = self.host.with_cookie_store(store);
+        self
+    }
+
+    pub fn with_event_sink(mut self, sink: std::sync::Arc<dyn crate::event::EventSink>) -> Self {
+        self.host = self.host.with_event_sink(sink);
+        self
+    }
 }
 
 pub struct Engine {
@@ -133,11 +159,11 @@ impl CompiledSource {
         chapter: Option<&Chapter>,
     ) -> HashMap<String, String> {
         let mut vars = HashMap::new();
-        if let Ok(stored) = self.variables.lock() {
-            for (name, value) in stored.iter() {
-                if !name.starts_with("__") {
-                    vars.insert(name.clone(), value.clone());
-                }
+        for (name, value) in self.variables.list(&crate::store::source_namespace(
+            &self.source.book_source_url,
+        )) {
+            if !name.starts_with("__") {
+                vars.insert(name, value);
             }
         }
         if let Some(key) = key {
@@ -213,7 +239,13 @@ impl CompiledSource {
             crate::cancel::check()?;
             let mut browser_headers = self.http.request_headers_for(&url);
             browser_headers.extend(headers.clone());
-            let response = browser.render(BrowserRequest {
+            let source_url = Some(self.source.book_source_url.clone());
+            let has_script = spec
+                .web_js
+                .as_deref()
+                .is_some_and(|script| !script.trim().is_empty());
+            crate::event::browser_started(&self.host, source_url.clone(), &url, false, has_script);
+            let response_result = browser.render(BrowserRequest {
                 url: url.clone(),
                 method: Some(method.clone()),
                 headers: browser_headers,
@@ -222,7 +254,9 @@ impl CompiledSource {
                 timeout_ms: spec.timeout_ms,
                 cancel: crate::cancel::current(),
                 ..Default::default()
-            })?;
+            });
+            crate::event::browser_finished(&self.host, source_url, &url, &response_result);
+            let response = response_result?;
             crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
                 url
@@ -346,6 +380,12 @@ impl CompiledSource {
         let mut vars = self.operation_vars(None, page, None, None);
         let rendered = render_url_rule(template, self.source.book_source_url.trim(), &vars)?;
         let fetched = self.fetch_url(&rendered, &self.source_base, &vars)?;
+        crate::event::progress(
+            &self.host,
+            "explore",
+            &self.source.book_source_url,
+            Some(page),
+        );
         let body = ParsedBody::parse(&fetched.body);
         let field_base = self.field_base(&fetched.final_url);
         self.parse_books(plan, &body, &field_base, &mut vars)
@@ -370,6 +410,12 @@ impl CompiledSource {
 
         let rendered = render_url_rule(template, self.source.book_source_url.trim(), &vars)?;
         let fetched = self.fetch_url(&rendered, &self.source_base, &vars)?;
+        crate::event::progress(
+            &self.host,
+            "search",
+            &self.source.book_source_url,
+            Some(page),
+        );
         let body = ParsedBody::parse(&fetched.body);
         let field_base = self.field_base(&fetched.final_url);
         self.parse_books(plan, &body, &field_base, &mut vars)
@@ -386,6 +432,7 @@ impl CompiledSource {
         }
         let mut vars = self.operation_vars(None, 1, None, None);
         let fetched = self.fetch_url(book_url, &self.source_base, &vars)?;
+        crate::event::progress(&self.host, "info", &self.source.book_source_url, Some(1));
         let body = ParsedBody::parse(&fetched.body);
         let field_base = self.field_base(&fetched.final_url);
 
@@ -526,6 +573,12 @@ impl CompiledSource {
                 break;
             }
             let fetched = self.fetch_url(&current_url, &self.source_base, &vars)?;
+            crate::event::progress(
+                &self.host,
+                "toc",
+                &self.source.book_source_url,
+                Some(page as i32 + 1),
+            );
             let original_body = ParsedBody::parse(&fetched.body);
             let field_base = self.field_base(&fetched.final_url);
             let body = if let Some(init) = self
@@ -621,6 +674,7 @@ impl CompiledSource {
             current_url = next_url;
         }
 
+        crate::event::warnings(&self.host, "toc", &self.source.book_source_url, &warnings);
         Ok(TocOutcome {
             chapters,
             truncated,
@@ -665,6 +719,12 @@ impl CompiledSource {
                 break;
             }
             let fetched = self.fetch_url(&current_url, &self.source_base, &vars)?;
+            crate::event::progress(
+                &self.host,
+                "content",
+                &self.source.book_source_url,
+                Some(page as i32 + 1),
+            );
             let original_body = ParsedBody::parse(&fetched.body);
             let field_base = self.field_base(&fetched.final_url);
             let source_body = if let Some(pattern) = plan.source_regex.as_deref() {
@@ -764,6 +824,12 @@ impl CompiledSource {
             current_url = candidate;
         }
 
+        crate::event::warnings(
+            &self.host,
+            "content",
+            &self.source.book_source_url,
+            &warnings,
+        );
         Ok(ContentOutcome {
             text: texts.join("\n"),
             title,
@@ -805,7 +871,19 @@ impl CompiledSource {
             crate::cancel::check()?;
             let mut browser_headers = self.http.request_headers_for(&resolved);
             browser_headers.extend(headers.clone());
-            let response = browser.render(BrowserRequest {
+            let source_url = Some(self.source.book_source_url.clone());
+            let has_script = spec
+                .web_js
+                .as_deref()
+                .is_some_and(|script| !script.trim().is_empty());
+            crate::event::browser_started(
+                &self.host,
+                source_url.clone(),
+                &resolved,
+                false,
+                has_script,
+            );
+            let response_result = browser.render(BrowserRequest {
                 url: resolved.clone(),
                 method: Some(method),
                 headers: browser_headers,
@@ -814,7 +892,9 @@ impl CompiledSource {
                 timeout_ms: spec.timeout_ms,
                 cancel: crate::cancel::current(),
                 ..Default::default()
-            })?;
+            });
+            crate::event::browser_finished(&self.host, source_url, &resolved, &response_result);
+            let response = response_result?;
             crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
                 resolved

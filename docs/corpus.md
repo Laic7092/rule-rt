@@ -89,6 +89,8 @@ These are durable engine behaviors, not sample-specific results:
 
 - replaceable `HttpTransport` (default is still `reqwest`) with `HostBridge` / `Config::with_transport`
 - injectable `BrowserCapability` for `webView`, `java.webView`, `startBrowser*`, and verification codes
+- injectable `VariableStore`, `CacheStore` (TTL/LRU memory default), and `CookieStore` persistence
+- structured `EventSink` events for HTTP/browser calls, JS logs, page progress, verification requests, and warnings
 - `explore_entries()` / `explore()` category parsing and execution
 - raw byte fetch through `fetch_bytes()`
 - `ContentOutcome.media` descriptors for audio/image/video and `download_resources()` for file sources

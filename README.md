@@ -82,6 +82,11 @@ search / info / toc / content
     `java.startBrowser*/Await`, and `java.getVerificationCode`
   - browser/login rendering stays in the host; the engine only exposes
     capability requests and accepts rendered HTML/cookies/results back
+  - injectable persistence: `VariableStore` (source/book/chapter variables),
+    `CacheStore` (TTL/LRU memory default), `CookieStore` (shared HTTP/browser
+    session cookies)
+  - structured `EventSink` / `EngineEvent` stream for HTTP and browser
+    start/finish, JS logs, progress, verification requests, and warnings
 - `CompiledSource::fetch_bytes` fetches raw media/file bytes through the
   active transport (with source headers/cookies)
 - Legado URL options after `,`: `method`, `headers`, `body`, `charset`,

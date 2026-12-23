@@ -10,6 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+use crate::event::{EventSink, SharedEventSink};
+use crate::store::{
+    CacheStore, CookieStore, SharedCacheStore, SharedCookieStore, SharedVariableStore,
+    VariableStore,
+};
 
 /// A transport-level HTTP request handed to a host supplied [`HttpTransport`].
 #[derive(Debug, Clone, Default)]
@@ -113,6 +118,10 @@ pub trait BrowserCapability: Send + Sync {
 pub struct HostBridge {
     transport: Option<Arc<dyn HttpTransport>>,
     browser: Option<Arc<dyn BrowserCapability>>,
+    variable_store: Option<SharedVariableStore>,
+    cache_store: Option<SharedCacheStore>,
+    cookie_store: Option<SharedCookieStore>,
+    event_sink: Option<SharedEventSink>,
 }
 
 impl fmt::Debug for HostBridge {
@@ -120,6 +129,10 @@ impl fmt::Debug for HostBridge {
         f.debug_struct("HostBridge")
             .field("has_transport", &self.transport.is_some())
             .field("has_browser", &self.browser.is_some())
+            .field("has_variable_store", &self.variable_store.is_some())
+            .field("has_cache_store", &self.cache_store.is_some())
+            .field("has_cookie_store", &self.cookie_store.is_some())
+            .field("has_event_sink", &self.event_sink.is_some())
             .finish()
     }
 }
@@ -139,6 +152,30 @@ impl HostBridge {
         self
     }
 
+    /// Supply a persistent variable store shared across source instances.
+    pub fn with_variable_store(mut self, store: Arc<dyn VariableStore>) -> Self {
+        self.variable_store = Some(store as SharedVariableStore);
+        self
+    }
+
+    /// Supply a persistent cache store with TTL support.
+    pub fn with_cache_store(mut self, store: Arc<dyn CacheStore>) -> Self {
+        self.cache_store = Some(store as SharedCacheStore);
+        self
+    }
+
+    /// Supply a persistent cookie/session store.
+    pub fn with_cookie_store(mut self, store: Arc<dyn CookieStore>) -> Self {
+        self.cookie_store = Some(store as SharedCookieStore);
+        self
+    }
+
+    /// Receive structured events from HTTP, browser, JS, progress, and warnings.
+    pub fn with_event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
+        self.event_sink = Some(sink as SharedEventSink);
+        self
+    }
+
     pub fn transport(&self) -> Option<Arc<dyn HttpTransport>> {
         self.transport.clone()
     }
@@ -153,5 +190,21 @@ impl HostBridge {
 
     pub fn has_browser(&self) -> bool {
         self.browser.is_some()
+    }
+
+    pub(crate) fn variable_store(&self) -> Option<SharedVariableStore> {
+        self.variable_store.clone()
+    }
+
+    pub(crate) fn cache_store(&self) -> Option<SharedCacheStore> {
+        self.cache_store.clone()
+    }
+
+    pub(crate) fn cookie_store(&self) -> Option<SharedCookieStore> {
+        self.cookie_store.clone()
+    }
+
+    pub(crate) fn event_sink(&self) -> Option<SharedEventSink> {
+        self.event_sink.clone()
     }
 }
