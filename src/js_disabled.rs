@@ -69,6 +69,7 @@ impl RuntimeState {
 pub enum JsInput {
     Text(String),
     Html(String),
+    Elements(Vec<String>),
     Json(serde_json::Value),
 }
 

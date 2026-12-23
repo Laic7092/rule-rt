@@ -30,30 +30,41 @@ for (const name of await readdir(outDir)) {
 
 const probe = await getJson(`${API}/shuyuan/book-sources?page=1&page_size=1`);
 const total = Number(probe.total ?? 0);
-const totalPages = Math.max(1, Math.ceil(total / pageSize));
-const pagesNeeded = Math.min(totalPages, Math.max(1, Math.ceil((target * 3) / pageSize)));
-
-const pageSet = new Set();
-while (pageSet.size < pagesNeeded) {
-  pageSet.add(randomInt(1, totalPages + 1));
+if (!Number.isFinite(total) || total <= 0) {
+  throw new Error(`invalid total from API: ${probe.total}`);
 }
-const pages = [...pageSet].sort((a, b) => a - b);
-console.error(`sampling ${target} from total ${total} across random pages: ${pages.join(', ')}`);
-
-// Shuffle the selected pages so request volume is spread out.
-for (let i = pages.length - 1; i > 0; i--) {
-  const j = randomInt(0, i + 1);
-  [pages[i], pages[j]] = [pages[j], pages[i]];
+const sampleSize = Math.min(target, total);
+const selectedIndices = new Set();
+while (selectedIndices.size < sampleSize) {
+  selectedIndices.add(randomInt(0, total));
 }
+
+// Map each uniformly sampled global index to (page, offset) instead of
+// choosing random pages first. The old approach clustered samples within a
+// page and under-represented every other page.
+const positionsByPage = new Map();
+for (const index of [...selectedIndices].sort((a, b) => a - b)) {
+  const page = Math.floor(index / pageSize) + 1;
+  const offset = index % pageSize;
+  if (!positionsByPage.has(page)) positionsByPage.set(page, []);
+  positionsByPage.get(page).push({ index, offset });
+}
+const pages = [...positionsByPage.keys()].sort((a, b) => a - b);
+console.error(
+  `sampling ${sampleSize} uniformly from total ${total} across ${pages.length} random pages: ${pages.join(', ')}`,
+);
 
 const byId = new Map();
 for (const page of pages) {
   try {
     const data = await getJson(`${API}/shuyuan/book-sources?page=${page}&page_size=${pageSize}`);
-    for (const item of data.items ?? []) {
-      if (!byId.has(item.id)) byId.set(item.id, item);
+    const items = data.items ?? [];
+    for (const { index, offset } of positionsByPage.get(page)) {
+      const item = items[offset];
+      if (item) byId.set(item.id, item);
+      else console.error(`skip index ${index}: page ${page} offset ${offset} missing`);
     }
-    console.error(`page ${page}: ${data.items?.length ?? 0} items (candidates ${byId.size})`);
+    console.error(`page ${page}: ${items.length} items (selected ${byId.size})`);
   } catch (err) {
     console.error(`skip page ${page}: ${err.message}`);
   }
@@ -104,10 +115,11 @@ await writeFile(
   JSON.stringify(
     {
       fetchedAt: new Date().toISOString(),
-      mode: 'random',
+      mode: 'random-global-index',
       target,
       pageSize,
       total,
+      indices: [...selectedIndices].sort((a, b) => a - b),
       pages,
       candidateCount: candidates.length,
       count: index.length,

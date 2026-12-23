@@ -1352,6 +1352,17 @@ impl CompiledSource {
         if value.starts_with("data:") || value.starts_with("javascript:") {
             return value.to_string();
         }
+        let (url_part, options) = crate::request::split_url_options(value);
+        let suffix = &value[url_part.len()..];
+        if options.is_some() {
+            if Url::parse(url_part).is_ok() {
+                return value.to_string();
+            }
+            return base
+                .join(url_part)
+                .map(|url| format!("{url}{suffix}"))
+                .unwrap_or_else(|_| value.to_string());
+        }
         if Url::parse(value).is_ok() {
             return value.to_string();
         }

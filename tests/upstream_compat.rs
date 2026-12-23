@@ -101,6 +101,10 @@ fn serve(captured: Arc<Mutex<Vec<Captured>>>) -> (u16, thread::JoinHandle<()>) {
                     "text/html; charset=utf-8",
                     br#"<html><body><div class="book"><div id="x"><p class="a">A</p><p class="a">B</p><a id="book" href="/book/1">link</a><script>var secret = 1;</script></div></div></body></html>"#.to_vec(),
                 )
+            } else if path.starts_with("/multi-cookie") {
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nSet-Cookie: _a=1; Path=/\r\nSet-Cookie: _b=2; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.write_all(header.as_bytes());
+                continue;
             } else if path.starts_with("/okhttp") {
                 ("text/plain; charset=utf-8", b"okhttp-ok".to_vec())
             } else if path.starts_with("/info-var") {
@@ -844,4 +848,74 @@ fn legacy_chain_list_js_replace_url_first_and_lookbehind_regex() {
         .unwrap();
     assert_eq!(info.name, "Book One");
     assert_eq!(info.toc_url, format!("http://127.0.0.1:{port}/book/1"));
+}
+
+#[test]
+fn single_quoted_source_headers_are_parsed_leniently() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (port, _handle) = serve(captured.clone());
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "single-quoted-header",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "header": "{{'X-Lenient': 'yes', 'User-Agent': 'single-quote-agent'}}",
+        "searchUrl": "/selector",
+        "ruleSearch": {{
+            "bookList": "div.book",
+            "name": "p.a.0@text",
+            "bookUrl": "a#book@href"
+        }}
+    }}"##
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let books = source.search("x", 1).unwrap();
+    assert_eq!(books[0].name, "A");
+    let requests = captured.lock().unwrap();
+    let request = requests.first().expect("request captured");
+    assert_eq!(
+        request.headers.get("x-lenient").map(String::as_str),
+        Some("yes")
+    );
+    assert_eq!(
+        request.headers.get("user-agent").map(String::as_str),
+        Some("single-quote-agent")
+    );
+}
+
+#[test]
+fn str_response_headers_supports_named_multi_cookie_and_map_access() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (port, _handle) = serve(captured);
+    let script = r#"@js:(function () {
+        var r = java.get(String(source.getKey()) + '/multi-cookie', new java.util.HashMap());
+        var lst = r.headers('Set-Cookie');
+        var named = lst && lst.size() === 2
+            && String(lst.get(0)).indexOf('_a=1') === 0
+            && String(lst.get(1)).indexOf('_b=2') === 0;
+        var mp = r.headers();
+        var mapAccess = !!mp && String(mp.get('content-type')).indexOf('text/plain') >= 0;
+        return named + '|' + mapAccess;
+    })()"#;
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "str-response-headers",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/ex",
+        "ruleSearch": {{
+            "bookList": "div.book",
+            "name": {json_str},
+            "bookUrl": "#book@href"
+        }}
+    }}"##,
+        json_str = serde_json::to_string(script).unwrap()
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let books = source.search("x", 1).unwrap();
+    assert_eq!(books[0].name, "true|true");
 }

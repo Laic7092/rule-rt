@@ -352,16 +352,25 @@ impl HttpSession {
                                     }
                                 }
                             }
-                            let response_headers = response
-                                .headers()
-                                .iter()
-                                .filter_map(|(name, value)| {
-                                    value
-                                        .to_str()
-                                        .ok()
-                                        .map(|value| (name.as_str().to_string(), value.to_string()))
-                                })
-                                .collect();
+                            let mut response_headers = HashMap::new();
+                            for (name, value) in response.headers() {
+                                let Ok(value) = value.to_str() else {
+                                    continue;
+                                };
+                                let key = name.as_str().to_string();
+                                if key.eq_ignore_ascii_case("set-cookie")
+                                    && response_headers.contains_key(&key)
+                                {
+                                    let combined =
+                                        response_headers.entry(key).or_insert_with(String::new);
+                                    if !combined.is_empty() {
+                                        combined.push('\n');
+                                    }
+                                    combined.push_str(value);
+                                } else {
+                                    response_headers.insert(key, value.to_string());
+                                }
+                            }
                             let bytes = response.bytes().map_err(|error| {
                                 Error::Http(format!("read body from {url}: {error}"))
                             })?;
@@ -556,7 +565,12 @@ fn parse_source_headers(header: Option<&str>) -> HashMap<String, String> {
     };
     let value: serde_json::Value = match serde_json::from_str(raw) {
         Ok(value) => value,
-        Err(_) => return map,
+        Err(_) => match normalize_single_quoted_json(raw)
+            .and_then(|normalized| serde_json::from_str(&normalized).ok())
+        {
+            Some(value) => value,
+            None => return map,
+        },
     };
     let serde_json::Value::Object(entries) = value else {
         return map;
@@ -583,6 +597,75 @@ fn parse_source_headers(header: Option<&str>) -> HashMap<String, String> {
         map.insert(key, value);
     }
     map
+}
+
+/// Gson (used by upstream Legado) accepts single-quoted object keys and string
+/// values. Normalize that common header-map dialect into JSON before parsing.
+fn normalize_single_quoted_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') || !trimmed.contains('\'') {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        match quote {
+            None => {
+                if ch == '\'' {
+                    quote = Some('\'');
+                    out.push('"');
+                } else if ch == '"' {
+                    quote = Some('"');
+                    out.push('"');
+                } else {
+                    out.push(ch);
+                }
+            }
+            Some('\'') => {
+                if escaped {
+                    escaped = false;
+                    match ch {
+                        '\'' => out.push('\''),
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    }
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '\'' {
+                    quote = None;
+                    out.push('"');
+                } else if ch == '"' {
+                    out.push_str("\\\"");
+                } else {
+                    out.push(ch);
+                }
+            }
+            Some('"') => {
+                if escaped {
+                    escaped = false;
+                    out.push('\\');
+                    out.push(ch);
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                    out.push('"');
+                } else {
+                    out.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    Some(out)
 }
 
 fn decode_body(bytes: &[u8], content_type: Option<&str>, forced_charset: Option<&str>) -> String {

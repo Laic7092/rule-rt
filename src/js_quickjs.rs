@@ -142,6 +142,7 @@ fn active_content() -> Option<ContentScope> {
 pub enum JsInput {
     Text(String),
     Html(String),
+    Elements(Vec<String>),
     Json(serde_json::Value),
 }
 
@@ -201,6 +202,7 @@ pub fn eval_js_with_bindings(
     let context_html = match input {
         JsInput::Text(text) => text.clone(),
         JsInput::Html(html) => html.clone(),
+        JsInput::Elements(items) => items.join("\n"),
         JsInput::Json(value) => value.to_string(),
     };
     let _content = content_scope(&context_html, base_url, vars);
@@ -815,6 +817,37 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
+    native
+        .set(
+            "getStringIn",
+            Function::new(ctx.clone(), |rule: String, html: String| -> String {
+                get_string_from_html(&rule, &html).unwrap_or_default()
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "getStringListIn",
+            Function::new(ctx.clone(), |rule: String, html: String| -> String {
+                get_string_list_from_html(&rule, &html)
+                    .map(|values| serde_json::to_string(&values).unwrap_or_else(|_| "[]".into()))
+                    .unwrap_or_else(|_| "[]".to_string())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "getElementsIn",
+            Function::new(ctx.clone(), |rule: String, html: String| -> String {
+                get_elements_from_html(&rule, &html)
+                    .map(|values| serde_json::to_string(&values).unwrap_or_else(|_| "[]".into()))
+                    .unwrap_or_else(|_| "[]".to_string())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
 
     let state_clone = state.cloned();
     native
@@ -1346,6 +1379,18 @@ fn set_input(
             // element wrapper whose String() is the HTML itself.
             eval_raw(ctx, "(__wrapDom(__initialDomHtml))").map_err(Error::Js)?
         }
+        JsInput::Elements(items) => {
+            let html = items.join("\n");
+            globals
+                .set("__initialDomHtml", html)
+                .map_err(js_err)?;
+            let items_json = serde_json::to_string(items)
+                .map_err(|error| Error::Js(error.to_string()))?;
+            globals
+                .set("__initialDomElements", items_json)
+                .map_err(js_err)?;
+            eval_raw(ctx, "(__wrapDomElements(__initialDomElements))").map_err(Error::Js)?
+        }
         JsInput::Json(value) => ctx
             .json_parse(value.to_string())
             .map_err(|error| Error::Js(error.to_string()))?,
@@ -1442,10 +1487,19 @@ fn eval_raw<'js>(ctx: &Ctx<'js>, code: &str) -> std::result::Result<JsValue<'js>
 
 fn get_string_from_content(rule: &str) -> Option<String> {
     let content = active_content()?;
-    let body = ParsedBody::parse(&content.html);
+    get_string_from_html_in(rule, &content.html, &content)
+}
+
+fn get_string_from_html(rule: &str, html: &str) -> Option<String> {
+    let content = active_content()?;
+    get_string_from_html_in(rule, html, &content)
+}
+
+fn get_string_from_html_in(rule: &str, html: &str, content: &ContentScope) -> Option<String> {
+    let body = ParsedBody::parse(html);
     let item = body_item(&body);
     let plan = RulePlan::compile(rule);
-    let _scope = content_scope(&content.html, &content.base_url, &content.vars);
+    let _scope = content_scope(html, &content.base_url, &content.vars);
     plan.eval_string(&item, &content.base_url, &content.vars)
         .ok()
         .flatten()
@@ -1453,7 +1507,20 @@ fn get_string_from_content(rule: &str) -> Option<String> {
 
 fn get_string_list_from_content(rule: &str) -> Result<Vec<String>> {
     let content = active_content().ok_or_else(|| Error::Js("no content".to_string()))?;
-    let body = ParsedBody::parse(&content.html);
+    get_string_list_from_html_in(rule, &content.html, &content)
+}
+
+fn get_string_list_from_html(rule: &str, html: &str) -> Result<Vec<String>> {
+    let content = active_content().ok_or_else(|| Error::Js("no content".to_string()))?;
+    get_string_list_from_html_in(rule, html, &content)
+}
+
+fn get_string_list_from_html_in(
+    rule: &str,
+    html: &str,
+    content: &ContentScope,
+) -> Result<Vec<String>> {
+    let body = ParsedBody::parse(html);
     let plan = RulePlan::compile(rule);
     if let Some(value) = plan.eval_string(&body_item(&body), &content.base_url, &content.vars)? {
         if !value.trim().is_empty() {
@@ -1474,7 +1541,20 @@ fn get_string_list_from_content(rule: &str) -> Result<Vec<String>> {
 
 fn get_elements_from_content(rule: &str) -> Result<Vec<String>> {
     let content = active_content().ok_or_else(|| Error::Js("no content".to_string()))?;
-    let body = ParsedBody::parse(&content.html);
+    get_elements_from_html_in(rule, &content.html, &content)
+}
+
+fn get_elements_from_html(rule: &str, html: &str) -> Result<Vec<String>> {
+    let content = active_content().ok_or_else(|| Error::Js("no content".to_string()))?;
+    get_elements_from_html_in(rule, html, &content)
+}
+
+fn get_elements_from_html_in(
+    rule: &str,
+    html: &str,
+    content: &ContentScope,
+) -> Result<Vec<String>> {
+    let body = ParsedBody::parse(html);
     let plan = RulePlan::compile(rule);
     let items = plan.select_list(&body, &content.base_url, &content.vars)?;
     Ok(items

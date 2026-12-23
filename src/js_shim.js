@@ -171,7 +171,9 @@
     for (var i = 0; i < items.length; i++) {
       this[i] = (items[i] && items[i].__isElement) ? items[i] : new JsElement(items[i]);
     }
-    this.length = items.length;
+    Object.defineProperty(this, 'length', {
+      value: items.length, writable: true, enumerable: false, configurable: true
+    });
   }
   JsElements.prototype.size = function () { return this.length; };
   JsElements.prototype.isEmpty = function () { return this.length === 0; };
@@ -315,9 +317,26 @@
     var i = 0, self = this;
     return { next: function () { return i < self.length ? { value: self[i++], done: false } : { done: true }; } };
   };
+  (function (proto) {
+    var names = Object.getOwnPropertyNames(proto);
+    for (var i = 0; i < names.length; i++) {
+      if (names[i] === 'constructor') continue;
+      var desc = Object.getOwnPropertyDescriptor(proto, names[i]);
+      if (desc && desc.enumerable) {
+        desc.enumerable = false;
+        Object.defineProperty(proto, names[i], desc);
+      }
+    }
+  })(JsElements.prototype);
 
   function __wrapDom(html) { return new JsElement(html); }
   globalThis.__wrapDom = __wrapDom;
+  globalThis.__wrapDomElements = function (htmls) {
+    var arr = Array.isArray(htmls) ? htmls : parseJson(String(htmls || '[]'), []);
+    var items = [];
+    for (var i = 0; i < arr.length; i++) items.push(new JsElement(String(arr[i])));
+    return new JsElements(items);
+  };
   globalThis.JsElement = JsElement;
   globalThis.JsElements = JsElements;
 
@@ -410,10 +429,42 @@
   StrResponse.prototype.body = function () { return String(this.__env.body == null ? '' : this.__env.body); };
   StrResponse.prototype.url = function () { return String(this.__env.url || ''); };
   StrResponse.prototype.code = function () { return Number(this.__env.code || 0); };
-  StrResponse.prototype.headers = function () { return this.__env.headers || {}; };
+  StrResponse.prototype.headers = function (name) {
+    var headers = this.__env.headers || {};
+    if (name !== undefined && name !== null) {
+      var list = new ArrayList();
+      var needle = String(name).toLowerCase();
+      for (var k in headers) {
+        if (Object.prototype.hasOwnProperty.call(headers, k) && String(k).toLowerCase() === needle) {
+          var raw = String(headers[k] == null ? '' : headers[k]);
+          var parts = needle === 'set-cookie' ? raw.split('\n') : [raw];
+          for (var i = 0; i < parts.length; i++) {
+            if (parts[i] !== '') list.add(parts[i]);
+          }
+        }
+      }
+      return list;
+    }
+    var map = new HashMap();
+    for (var k2 in headers) {
+      if (Object.prototype.hasOwnProperty.call(headers, k2)) {
+        map.put(k2, String(headers[k2] == null ? '' : headers[k2]));
+      }
+    }
+    return map;
+  };
   StrResponse.prototype.header = function (name) {
-    var headers = this.headers();
-    for (var k in headers) if (String(k).toLowerCase() === String(name).toLowerCase()) return String(headers[k]);
+    var headers = this.__env.headers || {};
+    for (var k in headers) {
+      if (Object.prototype.hasOwnProperty.call(headers, k) && String(k).toLowerCase() === String(name).toLowerCase()) {
+        var raw = String(headers[k] == null ? '' : headers[k]);
+        if (String(name).toLowerCase() === 'set-cookie') {
+          var parts = raw.split('\n');
+          return parts[0] || '';
+        }
+        return raw;
+      }
+    }
     return '';
   };
   StrResponse.prototype.isSuccessful = function () { return this.code() >= 200 && this.code() < 300; };
@@ -735,10 +786,30 @@
         return new StrResponse({ ok: false, body: errorText(e), url: String(url), code: 200, headers: {} });
       }
     },
-    getString: function (rule) { return String(N.getString(String(rule)) || ''); },
-    getStringList: function (rule) { return parseJson(N.getStringList(String(rule)), []); },
-    getElement: function (rule) { return new JsElements(parseJson(N.getElements(String(rule)), [])); },
-    getElements: function (rule) { return new JsElements(parseJson(N.getElements(String(rule)), [])); },
+    getString: function (rule, content) {
+      if (arguments.length > 1 && content !== undefined && content !== null) {
+        return String(N.getStringIn(String(rule), String(content)) || '');
+      }
+      return String(N.getString(String(rule)) || '');
+    },
+    getStringList: function (rule, content) {
+      if (arguments.length > 1 && content !== undefined && content !== null) {
+        return parseJson(N.getStringListIn(String(rule), String(content)), []);
+      }
+      return parseJson(N.getStringList(String(rule)), []);
+    },
+    getElement: function (rule, content) {
+      if (arguments.length > 1 && content !== undefined && content !== null) {
+        return new JsElements(parseJson(N.getElementsIn(String(rule), String(content)), []));
+      }
+      return new JsElements(parseJson(N.getElements(String(rule)), []));
+    },
+    getElements: function (rule, content) {
+      if (arguments.length > 1 && content !== undefined && content !== null) {
+        return new JsElements(parseJson(N.getElementsIn(String(rule), String(content)), []));
+      }
+      return new JsElements(parseJson(N.getElements(String(rule)), []));
+    },
     put: function (k, v) { N.cacheSet(String(k), String(v == null ? '' : v)); return true; },
     log: function (msg) { N.log(String(msg)); },
     toast: function () {},

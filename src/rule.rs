@@ -237,10 +237,13 @@ impl RulePlan {
     ) -> Result<Option<String>> {
         let value = self.eval_string(item, base_url, vars)?;
         Ok(value.and_then(|text| {
-            text.lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .map(str::to_string)
+            let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+            // A URL rule may carry a multiline `,{...}` request-options block.
+            // Splitting on the first newline would truncate it at the opening brace.
+            if first_line.ends_with(',') || first_line.ends_with(",{") || text.contains(",\n{") {
+                return Some(text.trim().to_string());
+            }
+            Some(first_line.to_string())
         }))
     }
 
@@ -905,8 +908,22 @@ fn eval_js_leaf(
             Item::OwnedJson(value) => JsInput::Json(value.clone()),
         }
     };
-    let output = js::eval_js(script, &input, base_url, vars)?;
+    let rendered_script = if script.contains("{{") || script.contains("@get:") {
+        eval_template(script, item, base_url, vars)?
+    } else {
+        script.to_string()
+    };
+    let output = js::eval_js(&rendered_script, &input, base_url, vars)?;
     Ok((!output.is_empty()).then_some(output))
+}
+
+fn plan_is_dom_selector(plan: &RulePlan) -> bool {
+    match &plan.expr {
+        Expr::Leaf(Leaf::Css(_)) => true,
+        Expr::Leaf(Leaf::Flexible { css, .. }) => css.is_ok(),
+        Expr::Chain { parts, .. } => !parts.is_empty() && parts.iter().all(plan_is_dom_selector),
+        _ => false,
+    }
 }
 
 fn eval_js_list<'a>(
@@ -918,7 +935,13 @@ fn eval_js_list<'a>(
 ) -> Result<Vec<Item<'a>>> {
     let input = if let Some(prefix) = prefix {
         let items = prefix.select_list(body, base_url, vars)?;
-        let html = items
+        let has_dom_elements = items
+            .iter()
+            .any(|item| matches!(item, Item::Element(_) | Item::Markup(_)))
+            || (items.is_empty()
+                && matches!(body, ParsedBody::Html(_))
+                && plan_is_dom_selector(prefix));
+        let rendered = items
             .iter()
             .map(|item| match item {
                 Item::Element(element) => dom::outer_html(element),
@@ -926,12 +949,16 @@ fn eval_js_list<'a>(
                 Item::Json(value) => (*value).to_string(),
                 Item::OwnedJson(value) => value.to_string(),
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if looks_like_html(&html) {
-            JsInput::Html(html)
+            .collect::<Vec<_>>();
+        if has_dom_elements {
+            JsInput::Elements(rendered)
         } else {
-            JsInput::Text(html)
+            let html = rendered.join("\n");
+            if looks_like_html(&html) {
+                JsInput::Html(html)
+            } else {
+                JsInput::Text(html)
+            }
         }
     } else {
         match body {
@@ -940,7 +967,17 @@ fn eval_js_list<'a>(
             ParsedBody::Text(text) => JsInput::Text(text.clone()),
         }
     };
-    let output = js::eval_js(script, &input, base_url, vars)?;
+    let rendered_script = if script.contains("{{") || script.contains("@get:") {
+        let template_item = match body {
+            ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+            ParsedBody::Json(value) => Item::Json(value),
+            ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
+        };
+        eval_template(script, &template_item, base_url, vars)?
+    } else {
+        script.to_string()
+    };
+    let output = js::eval_js(&rendered_script, &input, base_url, vars)?;
     Ok(parse_js_list_items(&output))
 }
 

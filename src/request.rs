@@ -105,7 +105,7 @@ impl UrlSpec {
     }
 }
 
-fn split_url_options(raw: &str) -> (&str, Option<Value>) {
+pub(crate) fn split_url_options(raw: &str) -> (&str, Option<Value>) {
     let mut search = 0usize;
     while let Some(rel) = raw[search..].find(',') {
         let idx = search + rel;
