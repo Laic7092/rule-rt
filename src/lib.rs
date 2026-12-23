@@ -4,6 +4,7 @@
 //! them, using a native rule engine plus a small QuickJS sandbox for sources
 //! whose rules require JavaScript. It does not emulate a JVM, Rhino, or Android.
 
+mod cancel;
 mod compile;
 mod dom;
 mod engine;
@@ -11,12 +12,15 @@ mod error;
 mod host;
 mod http;
 mod js;
+mod rate_limit;
 mod request;
 mod review;
 mod rss;
 mod rule;
 mod spec;
+mod task;
 
+pub use cancel::CancelToken;
 pub use compile::{
     Capability, CompileReport, CompiledRssSource, CompiledSource, Issue, IssueKind, RunMode,
 };
@@ -34,3 +38,4 @@ pub use spec::{
     ReviewRule, ReviewSummary, RssArticle, RssFeed, RssSource, SearchBook, SearchRule, TocOutcome,
     TocRule,
 };
+pub use task::TaskScope;

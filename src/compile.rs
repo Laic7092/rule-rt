@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::cancel::CancelToken;
 use crate::error::Result;
 use crate::host::HostBridge;
 use crate::http::HttpSession;
@@ -57,6 +58,7 @@ pub struct CompiledRssSource {
     pub(crate) variables:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     pub(crate) cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub(crate) cancel: CancelToken,
     pub(crate) plan: RssPlan,
 }
 
@@ -83,6 +85,7 @@ pub struct CompiledSource {
     pub(crate) variables:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     pub(crate) cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub(crate) cancel: CancelToken,
     pub(crate) search: Option<SearchPlan>,
     pub(crate) explore: Option<SearchPlan>,
     pub(crate) info: Option<InfoPlan>,
@@ -372,6 +375,7 @@ pub(crate) fn compile_source(
         host,
         variables: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        cancel: CancelToken::new(),
         search,
         explore,
         info,
@@ -382,6 +386,23 @@ pub(crate) fn compile_source(
 }
 
 impl CompiledSource {
+    /// Source-scoped cancellation token. Cancelling it aborts in-flight
+    /// operations that check cancellation (HTTP retries, pagination, JS loops).
+    pub fn cancellation(&self) -> CancelToken {
+        self.cancel.clone()
+    }
+
+    /// Run a closure with an additional cancellation token for this call only.
+    pub fn with_cancel<T>(
+        &self,
+        token: &CancelToken,
+        f: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = crate::cancel::enter(token.clone());
+        token.check()?;
+        f(self)
+    }
+
     pub fn source(&self) -> &BookSource {
         &self.source
     }
@@ -559,6 +580,7 @@ pub(crate) fn compile_rss_source(
     let http = HttpSession::new_from_parts(
         source.header.as_deref(),
         source.enabled_cookie_jar,
+        source.concurrent_rate.as_deref(),
         &source_url,
         timeout,
         proxy,
@@ -604,6 +626,7 @@ pub(crate) fn compile_rss_source(
         host,
         variables: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        cancel: CancelToken::new(),
         plan,
     })
 }

@@ -13,6 +13,7 @@ use serde_json::json;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
+use crate::cancel::CancelToken;
 use crate::dom::{self, Item, ParsedBody};
 use crate::error::{Error, Result};
 use crate::host::{BrowserRequest, HostBridge};
@@ -32,10 +33,12 @@ pub struct RuntimeState {
     pub book: Option<Book>,
     pub chapter: Option<Chapter>,
     pub rss_article: Option<RssArticle>,
+    pub cancel: CancelToken,
 }
 
 pub struct RuntimeGuard {
     previous: Option<RuntimeState>,
+    _cancel_guard: crate::cancel::CancelGuard,
 }
 
 impl Drop for RuntimeGuard {
@@ -46,8 +49,12 @@ impl Drop for RuntimeGuard {
 
 impl RuntimeState {
     pub fn enter(self) -> RuntimeGuard {
+        let _cancel_guard = crate::cancel::enter(self.cancel.clone());
         let previous = ACTIVE_RUNTIME.with(|cell| cell.borrow_mut().replace(self));
-        RuntimeGuard { previous }
+        RuntimeGuard {
+            previous,
+            _cancel_guard,
+        }
     }
 }
 
@@ -140,6 +147,7 @@ pub fn eval_js(
     base_url: &str,
     vars: &HashMap<String, String>,
 ) -> Result<String> {
+    crate::cancel::check()?;
     let runtime_state = active_runtime();
     let context_html = match input {
         JsInput::Text(text) => text.clone(),
@@ -152,10 +160,12 @@ pub fn eval_js(
     runtime.set_max_stack_size(1024 * 1024);
     runtime.set_memory_limit(64 * 1024 * 1024);
     let deadline = Instant::now() + JS_TIMEOUT;
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        crate::cancel::is_cancelled() || Instant::now() >= deadline
+    })));
     let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
 
-    context.with(|ctx| {
+    let result = context.with(|ctx| {
         install_host(&ctx, runtime_state.as_ref())?;
         eval_raw(&ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
         let source = runtime_state.as_ref();
@@ -174,7 +184,11 @@ pub fn eval_js(
         }
         set_input(&ctx, input, base_url, vars, runtime_state.as_ref())?;
         run_script(&ctx, script)
-    })
+    });
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    result
 }
 
 pub fn eval_url_script(
@@ -183,15 +197,18 @@ pub fn eval_url_script(
     vars: &HashMap<String, String>,
     result_input: &str,
 ) -> Result<String> {
+    crate::cancel::check()?;
     let runtime_state = active_runtime();
     let _content = content_scope("", base_url, vars);
     let runtime = Runtime::new().map_err(|error| Error::Js(error.to_string()))?;
     runtime.set_max_stack_size(1024 * 1024);
     runtime.set_memory_limit(64 * 1024 * 1024);
     let deadline = Instant::now() + JS_TIMEOUT;
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        crate::cancel::is_cancelled() || Instant::now() >= deadline
+    })));
     let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
-    context.with(|ctx| {
+    let result = context.with(|ctx| {
         install_host(&ctx, runtime_state.as_ref())?;
         eval_raw(&ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
         if let Some(source) = runtime_state.as_ref() {
@@ -213,7 +230,11 @@ pub fn eval_url_script(
             runtime_state.as_ref(),
         )?;
         run_script(&ctx, script)
-    })
+    });
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    result
 }
 
 fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
@@ -364,11 +385,24 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                         return json!({"ok": false, "error": "browser capability is not configured"})
                             .to_string();
                     };
+                    if crate::cancel::is_cancelled() {
+                        return json!({"ok": false, "error": "operation cancelled", "body": ""})
+                            .to_string();
+                    }
+                    if let Err(error) = state.http.acquire_rate_limit() {
+                        return json!({"ok": false, "error": error.to_string(), "body": ""})
+                            .to_string();
+                    }
+                    if crate::cancel::is_cancelled() {
+                        return json!({"ok": false, "error": "operation cancelled", "body": ""})
+                            .to_string();
+                    }
                     let request = BrowserRequest {
                         headers: state.http.request_headers_for(&url),
                         url: url.clone(),
                         html: (!html.is_empty()).then_some(html),
                         script: (!script.trim().is_empty()).then_some(script),
+                        cancel: crate::cancel::current(),
                         ..Default::default()
                     };
                     match browser.render(request) {
@@ -414,12 +448,25 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
                         return json!({"ok": false, "error": "browser capability is not configured"})
                             .to_string();
                     };
+                    if crate::cancel::is_cancelled() {
+                        return json!({"ok": false, "error": "operation cancelled", "body": ""})
+                            .to_string();
+                    }
+                    if let Err(error) = state.http.acquire_rate_limit() {
+                        return json!({"ok": false, "error": error.to_string(), "body": ""})
+                            .to_string();
+                    }
+                    if crate::cancel::is_cancelled() {
+                        return json!({"ok": false, "error": "operation cancelled", "body": ""})
+                            .to_string();
+                    }
                     let request = BrowserRequest {
                         headers: state.http.request_headers_for(&url),
                         url: url.clone(),
                         html: (!html.is_empty()).then_some(html),
                         title: (!title.is_empty()).then_some(title),
                         wait_for_user: true,
+                        cancel: crate::cancel::current(),
                         ..Default::default()
                     };
                     match browser.open(request) {

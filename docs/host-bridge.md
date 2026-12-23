@@ -43,6 +43,24 @@ final URL, status, headers, and cookies to apply to the source session.
 Without a configured `BrowserCapability`, browser-dependent operations return a
 typed `UnsupportedRule` error instead of silently degrading.
 
+## Cancellation and concurrency control
+
+- `CancelToken` is cloneable and supports parent/child cancellation and
+  cancellation-aware `sleep`. `CompiledSource::cancellation()` and
+  `CompiledRssSource::cancellation()` expose source-scoped tokens;
+  `with_cancel(&token, |source| ...)` adds a call-scoped token.
+- Cancellation is checked before and between retries, rate-limit waits,
+  pagination pages, rule-list items, and by the QuickJS interrupt handler, so
+  cancelled operations return `Error::Cancelled` instead of continuing.
+- `HttpRequest.cancel` and `BrowserRequest.cancel` carry the active token to
+  host capabilities. The default blocking transport is stopped between
+  attempts and checked before/after each request; hosts can use the token to
+  abort in-flight work promptly.
+- `concurrentRate` follows upstream window semantics and is shared per source
+  URL across compiled instances. `TaskScope::map` runs work with bounded
+  parallelism, preserves input order, fails fast on the first error, and
+  propagates scope cancellation to every task.
+
 ## Media descriptors
 
 The engine extracts and resolves media but never plays, renders, decodes, or

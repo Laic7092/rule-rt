@@ -20,6 +20,9 @@ pub struct HttpRequest {
     pub body: Option<Vec<u8>>,
     pub timeout: Option<Duration>,
     pub follow_redirects: bool,
+    /// Active cancellation token, when the request runs under a cancelled
+    /// engine operation. Host transports may check it to abort promptly.
+    pub cancel: Option<crate::CancelToken>,
 }
 
 /// A transport-level HTTP response returned by a host supplied [`HttpTransport`].
@@ -67,6 +70,8 @@ pub struct BrowserRequest {
     /// verification before returning the page.
     pub wait_for_user: bool,
     pub timeout_ms: Option<u64>,
+    /// Active cancellation token for this browser operation.
+    pub cancel: Option<crate::CancelToken>,
 }
 
 /// Browser/WebView capability response.

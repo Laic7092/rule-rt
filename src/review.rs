@@ -57,6 +57,7 @@ impl CompiledSource {
         book: &Book,
         chapter: &Chapter,
     ) -> Result<ReviewSummary> {
+        crate::cancel::check()?;
         let Some(plan) = self.review.as_ref() else {
             return Ok(ReviewSummary::default());
         };
@@ -84,15 +85,22 @@ impl CompiledSource {
         let parsed = ParsedBody::parse(body);
         let root = body_root_item(&parsed);
         if let Err(error) = self.apply_puts(list_rule, &root, base_url, &mut vars) {
+            if matches!(error, Error::Cancelled) {
+                return Err(error);
+            }
             warnings.push(format!("review summary list: {error}"));
             return Ok(ReviewSummary {
                 warnings,
                 ..Default::default()
             });
         }
+        crate::cancel::check()?;
         let items = match list_rule.select_list(&parsed, base_url, &vars) {
             Ok(items) => items,
             Err(error) => {
+                if matches!(error, Error::Cancelled) {
+                    return Err(error);
+                }
                 warnings.push(format!("review summary list: {error}"));
                 return Ok(ReviewSummary {
                     warnings,
@@ -100,9 +108,11 @@ impl CompiledSource {
                 });
             }
         };
+        crate::cancel::check()?;
         let mut counts = BTreeMap::new();
         let mut keys = BTreeMap::new();
         for (offset, item) in items.iter().enumerate() {
+            crate::cancel::check()?;
             let fallback_index = (offset + 1) as i32;
             let index_raw = self.review_eval_value(
                 &plan.summary_paragraph_index,
@@ -147,6 +157,7 @@ impl CompiledSource {
                 keys.insert(paragraph_index, key);
             }
         }
+        crate::cancel::check()?;
         Ok(ReviewSummary {
             counts,
             keys,
@@ -162,6 +173,7 @@ impl CompiledSource {
         para_data: &str,
         page: &str,
     ) -> Result<ReviewDetailPage> {
+        crate::cancel::check()?;
         let Some(plan) = self.review.as_ref() else {
             return Err(Error::MissingRule("ruleReview"));
         };
@@ -228,8 +240,10 @@ impl CompiledSource {
             }
             None => Vec::new(),
         };
+        crate::cancel::check()?;
         let mut items = Vec::new();
         for item in &list_items {
+            crate::cancel::check()?;
             if let Some(parsed_item) =
                 self.review_parse_item(plan, item, base_url, &vars, false, &mut warnings)
             {
@@ -257,6 +271,7 @@ impl CompiledSource {
                 Some(self.resolve_url_string(&base, raw))
             }
         });
+        crate::cancel::check()?;
         Ok(ReviewDetailPage {
             items,
             next_url,
@@ -272,6 +287,7 @@ impl CompiledSource {
         chapter: &Chapter,
         locals: &ReviewPageLocals,
     ) -> Result<Vec<ReviewItem>> {
+        crate::cancel::check()?;
         let Some(plan) = self.review.as_ref() else {
             return Ok(Vec::new());
         };
@@ -299,6 +315,7 @@ impl CompiledSource {
         let mut warnings = Vec::new();
         let mut replies = Vec::new();
         for item in &list {
+            crate::cancel::check()?;
             if let Some(reply) =
                 self.review_parse_item(plan, item, base_url, &vars, true, &mut warnings)
             {
@@ -311,6 +328,7 @@ impl CompiledSource {
                 reason: "review reply parsing produced no items".to_string(),
             });
         }
+        crate::cancel::check()?;
         Ok(replies)
     }
 
@@ -323,6 +341,9 @@ impl CompiledSource {
         is_reply: bool,
         warnings: &mut Vec<String>,
     ) -> Option<ReviewItem> {
+        if crate::cancel::is_cancelled() {
+            return None;
+        }
         let (id_rule, avatar_rule, name_rule, badge_rule, content_rule) = if is_reply {
             (
                 &plan.reply_id,
@@ -377,6 +398,7 @@ impl CompiledSource {
                     Ok(reply_items) => {
                         let mut replies = Vec::new();
                         for reply_item in &reply_items {
+                            crate::cancel::check().ok()?;
                             if let Some(reply) = self
                                 .review_parse_item(plan, reply_item, base_url, vars, true, warnings)
                             {
@@ -507,6 +529,7 @@ impl CompiledSource {
             book: Some(book.clone()),
             chapter: Some(chapter.clone()),
             rss_article: None,
+            cancel: self.cancel.clone(),
         }
         .enter()
     }

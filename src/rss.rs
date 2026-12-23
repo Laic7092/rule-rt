@@ -14,6 +14,22 @@ use crate::spec::{ExploreEntry, RssArticle, RssFeed};
 const MAX_CONTENT_PAGES: usize = 10;
 
 impl CompiledRssSource {
+    /// RSS source-scoped cancellation token.
+    pub fn cancellation(&self) -> crate::CancelToken {
+        self.cancel.clone()
+    }
+
+    /// Run a closure with an additional cancellation token for this call only.
+    pub fn with_cancel<T>(
+        &self,
+        token: &crate::CancelToken,
+        f: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = crate::cancel::enter(token.clone());
+        token.check()?;
+        f(self)
+    }
+
     pub fn source(&self) -> &crate::spec::RssSource {
         &self.source
     }
@@ -38,6 +54,7 @@ impl CompiledRssSource {
             book: None,
             chapter: None,
             rss_article: article.cloned(),
+            cancel: self.cancel.clone(),
         }
         .enter()
     }
@@ -109,6 +126,7 @@ impl CompiledRssSource {
         vars: &mut HashMap<String, String>,
     ) -> Result<()> {
         for (key, put_rule) in &rule.puts {
+            crate::cancel::check()?;
             let plan = RulePlan::compile(put_rule);
             let value = plan.eval_string(item, base_url, vars)?.unwrap_or_default();
             vars.insert(key.clone(), value);
@@ -126,6 +144,7 @@ impl CompiledRssSource {
         let Some(rule) = rule else {
             return Ok(None);
         };
+        crate::cancel::check()?;
         self.apply_puts(rule, item, base_url, vars)?;
         Ok(rule
             .eval_string(item, base_url, vars)?
@@ -143,6 +162,7 @@ impl CompiledRssSource {
         let Some(rule) = rule else {
             return Ok(None);
         };
+        crate::cancel::check()?;
         let item = body_root_item(body);
         self.apply_puts(rule, &item, base_url, vars)?;
         Ok(rule
@@ -164,6 +184,7 @@ impl CompiledRssSource {
         base: &Url,
         vars: &HashMap<String, String>,
     ) -> Result<crate::http::Fetched> {
+        crate::cancel::check()?;
         let spec = UrlSpec::parse(raw_url.trim());
         let mut url = resolve_url(base, &spec.url);
         if let Some(script) = spec.js.as_deref() {
@@ -182,12 +203,16 @@ impl CompiledRssSource {
             &mut headers,
             spec.charset.as_deref(),
         );
+        crate::cancel::check()?;
         let raw_hex = spec.response_type.is_some();
         let mut fetched = if spec.web_view {
             let browser = self.host.browser().ok_or_else(|| Error::UnsupportedRule {
                 rule: "webView".to_string(),
                 reason: "webView requests require a host BrowserCapability".to_string(),
             })?;
+            crate::cancel::check()?;
+            self.http.acquire_rate_limit()?;
+            crate::cancel::check()?;
             let mut browser_headers = self.http.request_headers_for(&url);
             browser_headers.extend(headers.clone());
             let response = browser.render(BrowserRequest {
@@ -197,8 +222,10 @@ impl CompiledRssSource {
                 body: body.clone(),
                 script: spec.web_js.clone(),
                 timeout_ms: spec.timeout_ms,
+                cancel: crate::cancel::current(),
                 ..Default::default()
             })?;
+            crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
                 url
             } else {
@@ -232,6 +259,7 @@ impl CompiledRssSource {
                 },
             )?
         };
+        crate::cancel::check()?;
         if let Some(script) = spec.body_js.as_deref().filter(|_| !raw_hex) {
             let output = crate::js::eval_js(
                 script,
@@ -247,6 +275,7 @@ impl CompiledRssSource {
     /// Parse the RSS source `sortUrl` into category entries.
     pub fn sort_entries(&self) -> Result<Vec<ExploreEntry>> {
         let _runtime = self.runtime(None, 1, None);
+        crate::cancel::check()?;
         let raw = self.source.sort_url.as_deref().map(str::trim).unwrap_or("");
         if raw.is_empty() {
             return Ok(Vec::new());
@@ -303,6 +332,7 @@ impl CompiledRssSource {
         key: Option<&str>,
     ) -> Result<RssFeed> {
         let _runtime = self.runtime(key, page, None);
+        crate::cancel::check()?;
         let mut vars = self.operation_vars(key, page, None);
         let rendered = render_url_rule(sort_url, self.source.source_url.trim(), &vars)?;
         let target = resolve_url(&self.source_base, &rendered);
@@ -357,6 +387,7 @@ impl CompiledRssSource {
 
         let mut articles = Vec::new();
         for item in &items {
+            crate::cancel::check()?;
             let mut article = RssArticle {
                 origin: self.source.source_url.clone(),
                 sort: sort_name.to_string(),
@@ -424,6 +455,7 @@ impl CompiledRssSource {
         if self.plan.reverse {
             articles.reverse();
         }
+        crate::cancel::check()?;
         Ok(RssFeed {
             articles,
             next_url,
@@ -448,6 +480,7 @@ impl CompiledRssSource {
     }
 
     pub fn content(&self, article: &RssArticle) -> Result<String> {
+        crate::cancel::check()?;
         if self.plan.content.is_none() {
             return Ok(article
                 .content
@@ -481,6 +514,7 @@ impl CompiledRssSource {
             if next_urls.len() == 1 {
                 let mut current = next_urls[0].clone();
                 while !current.is_empty() && visited.insert(current.clone()) {
+                    crate::cancel::check()?;
                     if texts.len() >= MAX_CONTENT_PAGES {
                         break;
                     }
@@ -499,6 +533,7 @@ impl CompiledRssSource {
                 }
             } else {
                 for next in next_urls {
+                    crate::cancel::check()?;
                     if texts.len() >= MAX_CONTENT_PAGES {
                         break;
                     }

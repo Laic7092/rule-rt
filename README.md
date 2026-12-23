@@ -102,6 +102,13 @@ search / info / toc / content
   (10-page cap with `nextUrl` and `truncated` report)
 - `explore_entries()` / `explore(entry, page)` for JSON and `title::url`
   explore categories, including `{{page}}` and URL options
+- `CancelToken` cooperative cancellation: source-scoped `cancellation()`,
+  per-call `with_cancel()`, cancellation-aware retry/rate-limit waits, QuickJS
+  loop interruption, and `HttpRequest.cancel` / `BrowserRequest.cancel` for
+  host transports
+- source `concurrentRate` enforcement (`<interval_ms>` or
+  `<limit>/<interval_ms>`) shared per source URL, plus bounded-concurrency
+  `TaskScope` with fail-fast cancellation and ordered results
 - RSS source pipeline (`compile_rss_json` / `compile_rss`):
   - `CompiledRssSource::sort_entries()` for RSS categories
   - `articles()` / `articles_for_entry()` for rule-based feeds and the

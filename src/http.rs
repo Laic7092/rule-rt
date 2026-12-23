@@ -9,6 +9,7 @@ use reqwest::redirect::Policy;
 
 use crate::error::{Error, Result};
 use crate::host::{HostBridge, HttpRequest, HttpTransport};
+use crate::rate_limit::RateLimiter;
 use crate::spec::BookSource;
 
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
@@ -30,6 +31,7 @@ pub(crate) struct HttpSession {
     header_js: Option<String>,
     source_url: String,
     default_timeout: Duration,
+    rate_limiter: RateLimiter,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -68,6 +70,7 @@ impl HttpSession {
         Self::new_from_parts(
             source.header.as_deref(),
             source.enabled_cookie_jar,
+            source.concurrent_rate.as_deref(),
             &source.book_source_url,
             timeout,
             proxy,
@@ -78,6 +81,7 @@ impl HttpSession {
     pub(crate) fn new_from_parts(
         header: Option<&str>,
         enabled_cookie_jar: Option<bool>,
+        concurrent_rate: Option<&str>,
         source_url: &str,
         timeout: Duration,
         proxy: Option<&str>,
@@ -152,6 +156,7 @@ impl HttpSession {
             header_js,
             source_url: source_url.to_string(),
             default_timeout: timeout,
+            rate_limiter: RateLimiter::new(source_url, concurrent_rate),
         })
     }
 
@@ -188,6 +193,8 @@ impl HttpSession {
         body: Option<&str>,
         options: RequestOptions<'_>,
     ) -> Result<FetchedBytes> {
+        crate::cancel::check()?;
+        self.rate_limiter.acquire()?;
         let RequestOptions {
             retry,
             timeout_ms,
@@ -231,6 +238,7 @@ impl HttpSession {
                 };
                 let mut last_error = None;
                 for attempt in 0..=retries {
+                    crate::cancel::check()?;
                     let mut request = client.request(method_parsed.clone(), url);
                     if let Some(ms) = timeout_ms.filter(|ms| *ms > 0) {
                         request = request.timeout(Duration::from_millis(ms.min(120_000)));
@@ -248,6 +256,7 @@ impl HttpSession {
                     }
                     match request.send() {
                         Ok(response) => {
+                            crate::cancel::check()?;
                             let status = response.status();
                             let final_url = response.url().to_string();
                             let response_headers = response
@@ -266,9 +275,9 @@ impl HttpSession {
                             let retryable_status =
                                 !status.is_success() && !(300..400).contains(&status.as_u16());
                             if retryable_status && attempt < retries {
-                                std::thread::sleep(Duration::from_millis(
+                                crate::cancel::sleep(Duration::from_millis(
                                     100 * (attempt as u64 + 1),
-                                ));
+                                ))?;
                                 continue;
                             }
                             return Ok(FetchedBytes {
@@ -279,11 +288,12 @@ impl HttpSession {
                             });
                         }
                         Err(error) => {
+                            crate::cancel::check()?;
                             last_error = Some(error.to_string());
                             if attempt < retries {
-                                std::thread::sleep(Duration::from_millis(
+                                crate::cancel::sleep(Duration::from_millis(
                                     100 * (attempt as u64 + 1),
-                                ));
+                                ))?;
                             }
                         }
                     }
@@ -296,6 +306,7 @@ impl HttpSession {
             Backend::Host(transport) => {
                 let mut last_error = None;
                 for attempt in 0..=retries {
+                    crate::cancel::check()?;
                     let request = HttpRequest {
                         method: method.to_ascii_uppercase(),
                         url: url.to_string(),
@@ -303,16 +314,18 @@ impl HttpSession {
                         body: body.map(|value| value.as_bytes().to_vec()),
                         timeout: Some(timeout),
                         follow_redirects: follow_redirects.unwrap_or(true),
+                        cancel: crate::cancel::current(),
                     };
                     match transport.send(request) {
                         Ok(response) => {
+                            crate::cancel::check()?;
                             let status = response.status;
                             let retryable_status =
                                 !(200..300).contains(&status) && !(300..400).contains(&status);
                             if retryable_status && attempt < retries {
-                                std::thread::sleep(Duration::from_millis(
+                                crate::cancel::sleep(Duration::from_millis(
                                     100 * (attempt as u64 + 1),
-                                ));
+                                ))?;
                                 continue;
                             }
                             let final_url = if response.final_url.as_str().trim().is_empty() {
@@ -328,11 +341,12 @@ impl HttpSession {
                             });
                         }
                         Err(error) => {
+                            crate::cancel::check()?;
                             last_error = Some(error.to_string());
                             if attempt < retries {
-                                std::thread::sleep(Duration::from_millis(
+                                crate::cancel::sleep(Duration::from_millis(
                                     100 * (attempt as u64 + 1),
-                                ));
+                                ))?;
                             }
                         }
                     }
@@ -343,6 +357,10 @@ impl HttpSession {
                 )))
             }
         }
+    }
+
+    pub(crate) fn acquire_rate_limit(&self) -> Result<()> {
+        self.rate_limiter.acquire()
     }
 
     pub fn request_headers_for(&self, url: &str) -> HashMap<String, String> {

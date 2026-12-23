@@ -120,6 +120,7 @@ impl CompiledSource {
             book: book.cloned(),
             chapter: chapter.cloned(),
             rss_article: None,
+            cancel: self.cancel.clone(),
         }
         .enter()
     }
@@ -167,6 +168,7 @@ impl CompiledSource {
         vars: &mut HashMap<String, String>,
     ) -> Result<()> {
         for (key, put_rule) in &rule.puts {
+            crate::cancel::check()?;
             let plan = RulePlan::compile(put_rule);
             let value = plan.eval_string(item, base_url, vars)?.unwrap_or_default();
             vars.insert(key.clone(), value);
@@ -180,6 +182,7 @@ impl CompiledSource {
         base: &Url,
         vars: &HashMap<String, String>,
     ) -> Result<Fetched> {
+        crate::cancel::check()?;
         let spec = UrlSpec::parse(raw_url.trim());
         let mut url = self.resolve_url_string(base, &spec.url);
         if let Some(script) = spec.js.as_deref() {
@@ -198,12 +201,16 @@ impl CompiledSource {
             &mut headers,
             spec.charset.as_deref(),
         );
+        crate::cancel::check()?;
         let raw_hex = spec.response_type.is_some();
         let mut fetched = if spec.web_view {
             let browser = self.host.browser().ok_or_else(|| Error::UnsupportedRule {
                 rule: "webView".to_string(),
                 reason: "webView requests require a host BrowserCapability".to_string(),
             })?;
+            crate::cancel::check()?;
+            self.http.acquire_rate_limit()?;
+            crate::cancel::check()?;
             let mut browser_headers = self.http.request_headers_for(&url);
             browser_headers.extend(headers.clone());
             let response = browser.render(BrowserRequest {
@@ -213,8 +220,10 @@ impl CompiledSource {
                 body: body.clone(),
                 script: spec.web_js.clone(),
                 timeout_ms: spec.timeout_ms,
+                cancel: crate::cancel::current(),
                 ..Default::default()
             })?;
+            crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
                 url
             } else {
@@ -248,6 +257,7 @@ impl CompiledSource {
                 },
             )?
         };
+        crate::cancel::check()?;
         if let Some(script) = spec.body_js.as_deref().filter(|_| !raw_hex) {
             let output = crate::js::eval_js(
                 script,
@@ -262,6 +272,7 @@ impl CompiledSource {
 
     pub fn explore_entries(&self) -> Result<Vec<ExploreEntry>> {
         let _runtime = self.runtime(None, 1, None, None);
+        crate::cancel::check()?;
         let raw = self
             .source
             .explore_url
@@ -318,6 +329,7 @@ impl CompiledSource {
 
     pub fn explore(&self, entry: &ExploreEntry, page: i32) -> Result<Vec<SearchBook>> {
         let _runtime = self.runtime(None, page, None, None);
+        crate::cancel::check()?;
         let plan = self
             .explore
             .as_ref()
@@ -341,6 +353,7 @@ impl CompiledSource {
 
     pub fn search(&self, key: &str, page: i32) -> Result<Vec<SearchBook>> {
         let _runtime = self.runtime(Some(key), page, None, None);
+        crate::cancel::check()?;
         ensure_book_source_type(&self.source, true)?;
         let plan = self
             .search
@@ -364,6 +377,7 @@ impl CompiledSource {
 
     pub fn info(&self, book_url: &str) -> Result<Book> {
         let _runtime = self.runtime(None, 1, None, None);
+        crate::cancel::check()?;
         ensure_book_source_type(&self.source, true)?;
         let book_spec = UrlSpec::parse(book_url.trim());
         let target = self.resolve_url_string(&self.source_base, &book_spec.url);
@@ -507,6 +521,7 @@ impl CompiledSource {
         let mut vars = self.operation_vars(None, 1, Some(book), None);
 
         for page in 0..MAX_TOC_PAGES {
+            crate::cancel::check()?;
             if current_url.is_empty() || !visited.insert(current_url.clone()) {
                 break;
             }
@@ -559,6 +574,7 @@ impl CompiledSource {
             self.apply_puts(&plan.list, &toc_root, field_base.as_str(), &mut vars)?;
             let items = plan.list.select_list(body, field_base.as_str(), &vars)?;
             for item in &items {
+                crate::cancel::check()?;
                 let title = self
                     .eval_field(&plan.chapter_name, item, &field_base, &mut vars)?
                     .unwrap_or_default();
@@ -644,6 +660,7 @@ impl CompiledSource {
         let mut vars = self.operation_vars(None, 1, Some(book), Some(chapter));
 
         for page in 0..MAX_CONTENT_PAGES {
+            crate::cancel::check()?;
             if !visited.insert(current_url.clone()) {
                 break;
             }
@@ -763,6 +780,7 @@ impl CompiledSource {
     /// Fetch raw bytes through the source transport (host transport or reqwest).
     pub fn fetch_bytes(&self, url: &str) -> Result<FetchedBytes> {
         let _runtime = self.runtime(None, 1, None, None);
+        crate::cancel::check()?;
         let spec = UrlSpec::parse(url.trim());
         let mut resolved = self.resolve_url_string(&self.source_base, &spec.url);
         if let Some(rest) = resolved.strip_prefix("data:") {
@@ -782,6 +800,9 @@ impl CompiledSource {
                 rule: "webView".to_string(),
                 reason: "webView requests require a host BrowserCapability".to_string(),
             })?;
+            crate::cancel::check()?;
+            self.http.acquire_rate_limit()?;
+            crate::cancel::check()?;
             let mut browser_headers = self.http.request_headers_for(&resolved);
             browser_headers.extend(headers.clone());
             let response = browser.render(BrowserRequest {
@@ -791,8 +812,10 @@ impl CompiledSource {
                 body,
                 script: spec.web_js.clone(),
                 timeout_ms: spec.timeout_ms,
+                cancel: crate::cancel::current(),
                 ..Default::default()
             })?;
+            crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
                 resolved
             } else {
@@ -830,8 +853,10 @@ impl CompiledSource {
 
     /// Build download descriptors from a Book's resolved downloadUrls.
     pub fn download_resources(&self, book: &Book) -> Result<Vec<MediaResource>> {
+        crate::cancel::check()?;
         let mut resources = Vec::new();
         for raw in book.download_urls.lines() {
+            crate::cancel::check()?;
             let line = raw.trim();
             if line.is_empty() {
                 continue;
@@ -868,6 +893,7 @@ impl CompiledSource {
         let items = plan.list.select_list(body, field_base.as_str(), vars)?;
         let mut books = Vec::with_capacity(items.len());
         for item in &items {
+            crate::cancel::check()?;
             let name = self.eval_field(&plan.fields.name, item, field_base, vars)?;
             let author = self.eval_field(&plan.fields.author, item, field_base, vars)?;
             let intro = self.eval_field(&plan.fields.intro, item, field_base, vars)?;
@@ -910,6 +936,7 @@ impl CompiledSource {
         let Some(rule) = rule else {
             return Ok(None);
         };
+        crate::cancel::check()?;
         let base_url = base_url.as_ref();
         self.apply_puts(rule, item, base_url, vars)?;
         Ok(rule
@@ -928,6 +955,7 @@ impl CompiledSource {
         let Some(rule) = rule else {
             return Ok(None);
         };
+        crate::cancel::check()?;
         let base_url = base_url.as_ref();
         let item = body_root_item(body);
         self.apply_puts(rule, &item, base_url, vars)?;
