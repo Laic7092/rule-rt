@@ -108,7 +108,9 @@ Progress in this phase:
 
 - Existing suites cover chain operators (`&&`, `&`, `||`, `%%`), `@put`/
   `@get`, `{{...}}` templates, JS timeout/cancellation/warning surfacing,
-  Java/Packages compatibility shims, and crypto helpers.
+  Java/Packages compatibility shims, and crypto helpers. `@put` maps now use
+  the same lenient JSON reader as source/URL options (single quotes, unquoted
+  keys, trailing commas).
 - Jsoup DOM wrapper parity:
   - `Jsoup.parse`/`parseBodyFragment` are document wrappers; `html()` and
     `outerHtml()` serialize the document like Jsoup, and `body()`/`head()` are

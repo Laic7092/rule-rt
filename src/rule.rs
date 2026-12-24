@@ -1989,8 +1989,7 @@ fn extract_put_rules(input: &str) -> (String, Vec<(String, String)>) {
             break;
         };
         let json = &after[..=end];
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json)
-        {
+        if let Ok(serde_json::Value::Object(map)) = crate::json_lenient::parse_lenient_json(json) {
             for (key, value) in map {
                 let value = match value {
                     serde_json::Value::String(text) => text,

@@ -348,6 +348,7 @@ fn template_rules_put_get_and_double_at_prefix() {
             "bookList": "div.book",
             "name": "@@p.a@text",
             "author": "@put:{{\"nm\":\"p.a@text\"}}@get:{{nm}}",
+            "wordCount": "@put:{{'wc':'p.a@text',}}@get:{{wc}}",
             "intro": "@get:{{nm}}-{{{{nm + '!'}}}}",
             "bookUrl": "#book@href"
         }}
@@ -357,6 +358,7 @@ fn template_rules_put_get_and_double_at_prefix() {
     let books = source.search("x", 1).unwrap();
     assert_eq!(books[0].name, "A\nB");
     assert_eq!(books[0].author, "A\nB");
+    assert_eq!(books[0].word_count, "A\nB");
     assert_eq!(books[0].intro, "A\nB-A\nB!");
 }
 
