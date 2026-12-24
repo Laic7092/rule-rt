@@ -845,6 +845,9 @@ impl CompiledSource {
                     }
                     Ok(_) => {}
                     Err(error) => {
+                        if matches!(error, Error::Cancelled) {
+                            return Err(error);
+                        }
                         warnings.push(format!("toc.formatJs index={}: {error}", index + 1));
                     }
                 }
@@ -906,6 +909,9 @@ impl CompiledSource {
             let pre_plan = RulePlan::compile(pre_js);
             self.apply_puts(&pre_plan, &root_item, field_base.as_str(), vars)?;
             if let Err(error) = pre_plan.eval_string(&root_item, field_base.as_str(), vars) {
+                if matches!(error, Error::Cancelled) {
+                    return Err(error);
+                }
                 warnings.push(format!("preUpdateJs: {error}"));
             }
         }

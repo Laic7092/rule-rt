@@ -133,7 +133,7 @@ impl CompiledSource {
                 &vars,
                 "summary paragraph index",
                 &mut warnings,
-            );
+            )?;
             let paragraph_index = index_raw
                 .as_deref()
                 .and_then(parse_i32)
@@ -146,7 +146,7 @@ impl CompiledSource {
                     &vars,
                     "summary count",
                     &mut warnings,
-                )
+                )?
                 .as_deref()
                 .and_then(parse_i32)
                 .unwrap_or(0)
@@ -161,7 +161,7 @@ impl CompiledSource {
                     &vars,
                     "summary paragraph data",
                     &mut warnings,
-                );
+                )?;
                 let key = data
                     .or(index_raw)
                     .unwrap_or_else(|| paragraph_index.to_string());
@@ -240,21 +240,26 @@ impl CompiledSource {
         );
         let parsed = ParsedBody::parse(body);
         let root = body_root_item(&parsed);
-        let list_rule = plan.detail_list.as_ref().map(|rule| {
-            self.apply_puts(rule, &root, base_url, &mut vars)
-                .map(|_| rule)
-        });
-        let list_items = match list_rule {
-            Some(Ok(rule)) => match rule.select_list(&parsed, base_url, &vars) {
-                Ok(items) => items,
-                Err(error) => {
+        let list_items = match plan.detail_list.as_ref() {
+            Some(rule) => {
+                if let Err(error) = self.apply_puts(rule, &root, base_url, &mut vars) {
+                    if matches!(error, Error::Cancelled) {
+                        return Err(error);
+                    }
                     warnings.push(format!("review detail list: {error}"));
                     Vec::new()
+                } else {
+                    match rule.select_list(&parsed, base_url, &vars) {
+                        Ok(items) => items,
+                        Err(error) => {
+                            if matches!(error, Error::Cancelled) {
+                                return Err(error);
+                            }
+                            warnings.push(format!("review detail list: {error}"));
+                            Vec::new()
+                        }
+                    }
                 }
-            },
-            Some(Err(error)) => {
-                warnings.push(format!("review detail list: {error}"));
-                Vec::new()
             }
             None => Vec::new(),
         };
@@ -263,7 +268,7 @@ impl CompiledSource {
         for item in &list_items {
             crate::cancel::check()?;
             if let Some(parsed_item) =
-                self.review_parse_item(plan, item, base_url, &vars, false, &mut warnings)
+                self.review_parse_item(plan, item, base_url, &vars, false, &mut warnings)?
             {
                 items.push(parsed_item);
             }
@@ -275,7 +280,7 @@ impl CompiledSource {
             &vars,
             "detail next page",
             &mut warnings,
-        );
+        )?;
         let next_url = raw_next.and_then(|raw| {
             let raw = raw.trim();
             if raw.is_empty() {
@@ -341,7 +346,7 @@ impl CompiledSource {
         for item in &list {
             crate::cancel::check()?;
             if let Some(reply) =
-                self.review_parse_item(plan, item, base_url, &vars, true, &mut warnings)
+                self.review_parse_item(plan, item, base_url, &vars, true, &mut warnings)?
             {
                 replies.push(reply);
             }
@@ -364,10 +369,8 @@ impl CompiledSource {
         vars: &HashMap<String, String>,
         is_reply: bool,
         warnings: &mut Vec<String>,
-    ) -> Option<ReviewItem> {
-        if crate::cancel::is_cancelled() {
-            return None;
-        }
+    ) -> Result<Option<ReviewItem>> {
+        crate::cancel::check()?;
         let (id_rule, avatar_rule, name_rule, badge_rule, content_rule) = if is_reply {
             (
                 &plan.reply_id,
@@ -385,15 +388,16 @@ impl CompiledSource {
                 &plan.detail_content,
             )
         };
-        let id = self.review_eval_value(id_rule, item, base_url, vars, "review id", warnings);
+        let id = self.review_eval_value(id_rule, item, base_url, vars, "review id", warnings)?;
         let avatar = self
-            .review_eval_value(avatar_rule, item, base_url, vars, "review avatar", warnings)
+            .review_eval_value(avatar_rule, item, base_url, vars, "review avatar", warnings)?
             .map(|raw| {
                 let base = Url::parse(base_url).unwrap_or_else(|_| self.source_base.clone());
                 self.resolve_url_string(&base, &raw)
             });
-        let name = self.review_eval_value(name_rule, item, base_url, vars, "review name", warnings);
-        let badges = self.review_eval_badges(badge_rule, item, base_url, vars, warnings);
+        let name =
+            self.review_eval_value(name_rule, item, base_url, vars, "review name", warnings)?;
+        let badges = self.review_eval_badges(badge_rule, item, base_url, vars, warnings)?;
         let raw_content = self.review_eval_value(
             content_rule,
             item,
@@ -401,7 +405,7 @@ impl CompiledSource {
             vars,
             "review content",
             warnings,
-        );
+        )?;
         let protocol = parse_content_protocol(raw_content.as_deref(), base_url);
         let content = match &protocol {
             Some(protocol) => protocol.text.clone(),
@@ -422,16 +426,19 @@ impl CompiledSource {
                     Ok(reply_items) => {
                         let mut replies = Vec::new();
                         for reply_item in &reply_items {
-                            crate::cancel::check().ok()?;
-                            if let Some(reply) = self
-                                .review_parse_item(plan, reply_item, base_url, vars, true, warnings)
-                            {
+                            crate::cancel::check()?;
+                            if let Some(reply) = self.review_parse_item(
+                                plan, reply_item, base_url, vars, true, warnings,
+                            )? {
                                 replies.push(reply);
                             }
                         }
                         replies
                     }
                     Err(error) => {
+                        if matches!(error, Error::Cancelled) {
+                            return Err(error);
+                        }
                         warnings.push(format!("review reply list: {error}"));
                         Vec::new()
                     }
@@ -449,9 +456,9 @@ impl CompiledSource {
             && protocol_image.is_none()
             && protocol_audio.is_none()
         {
-            return None;
+            return Ok(None);
         }
-        Some(ReviewItem {
+        Ok(Some(ReviewItem {
             id,
             avatar,
             name,
@@ -477,7 +484,7 @@ impl CompiledSource {
             } else {
                 None
             },
-        })
+        }))
     }
 
     fn review_eval_value(
@@ -488,19 +495,28 @@ impl CompiledSource {
         vars: &HashMap<String, String>,
         label: &str,
         warnings: &mut Vec<String>,
-    ) -> Option<String> {
-        let rule = rule.as_ref()?;
+    ) -> Result<Option<String>> {
+        let Some(rule) = rule.as_ref() else {
+            return Ok(None);
+        };
         let mut local_vars = vars.clone();
-        self.apply_puts(rule, item, base_url, &mut local_vars)
-            .map_err(|error| warnings.push(format!("{label}: {error}")))
-            .ok()?;
+        if let Err(error) = self.apply_puts(rule, item, base_url, &mut local_vars) {
+            if matches!(error, Error::Cancelled) {
+                return Err(error);
+            }
+            warnings.push(format!("{label}: {error}"));
+            return Ok(None);
+        }
         match rule.eval_string(item, base_url, &local_vars) {
-            Ok(value) => value
+            Ok(value) => Ok(value
                 .map(|text| text.trim().to_string())
-                .filter(|text| !text.is_empty()),
+                .filter(|text| !text.is_empty())),
             Err(error) => {
+                if matches!(error, Error::Cancelled) {
+                    return Err(error);
+                }
                 warnings.push(format!("{label}: {error}"));
-                None
+                Ok(None)
             }
         }
     }
@@ -512,13 +528,13 @@ impl CompiledSource {
         base_url: &str,
         vars: &HashMap<String, String>,
         warnings: &mut Vec<String>,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>> {
         let Some(raw) =
-            self.review_eval_value(rule, item, base_url, vars, "review badges", warnings)
+            self.review_eval_value(rule, item, base_url, vars, "review badges", warnings)?
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        split_badge_values(&raw)
+        Ok(split_badge_values(&raw))
     }
 
     fn review_vars(

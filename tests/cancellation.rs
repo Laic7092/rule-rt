@@ -279,3 +279,73 @@ fn task_scope_bounds_concurrency_preserves_order_and_cancels() {
     let error = scope.map(vec![1, 2, 3], |item, _| Ok(item)).unwrap_err();
     assert!(matches!(error, Error::Cancelled));
 }
+
+#[test]
+fn cancellation_propagates_from_toc_format_and_review_scripts() {
+    let transport = MockTransport::new();
+    let engine = Engine::new(
+        Config::default().with_host(HostBridge::new().with_transport(transport.clone())),
+    )
+    .unwrap();
+    let toc_source = engine
+        .compile_json(
+            r#"{
+                "bookSourceName": "cancel-toc-format",
+                "bookSourceUrl": "https://cancel-toc.example",
+                "ruleToc": {
+                    "chapterList": "a",
+                    "chapterName": "text",
+                    "chapterUrl": "href",
+                    "formatJs": "while (true) {}"
+                }
+            }"#,
+        )
+        .unwrap();
+    let book = rule_rt::Book {
+        toc_url: "https://cancel-toc.example/toc".to_string(),
+        ..Default::default()
+    };
+    let token = toc_source.cancellation();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        token.cancel();
+    });
+    let started = Instant::now();
+    let error = toc_source.toc_outcome(&book).unwrap_err();
+    canceller.join().unwrap();
+    assert!(matches!(error, Error::Cancelled), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let review_source = engine
+        .compile_json(
+            r#"{
+                "bookSourceName": "cancel-review",
+                "bookSourceUrl": "https://cancel-review.example",
+                "ruleReview": {
+                    "enabled": true,
+                    "reviewSummaryUrl": "/reviews",
+                    "summaryListRule": "@js:while (true) {}",
+                    "summaryParagraphIndexRule": "1",
+                    "summaryCountRule": "1"
+                }
+            }"#,
+        )
+        .unwrap();
+    let token = review_source.cancellation();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        token.cancel();
+    });
+    let started = Instant::now();
+    let error = review_source
+        .review_summary_from_body(
+            "x",
+            "https://cancel-review.example/c/1",
+            &rule_rt::Book::default(),
+            &rule_rt::Chapter::default(),
+        )
+        .unwrap_err();
+    canceller.join().unwrap();
+    assert!(matches!(error, Error::Cancelled), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}

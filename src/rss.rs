@@ -618,6 +618,9 @@ impl CompiledRssSource {
                 match self.eval_field(&self.plan.image, item, field_base.as_str(), &mut item_vars) {
                     Ok(value) => value,
                     Err(error) => {
+                        if matches!(error, Error::Cancelled) {
+                            return Err(error);
+                        }
                         warnings.push(format!("ruleImage: {error}"));
                         None
                     }

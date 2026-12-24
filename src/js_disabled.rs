@@ -103,6 +103,15 @@ pub fn eval_js_with_bindings(
     Err(disabled())
 }
 
+pub fn eval_js_scalar(
+    script: &str,
+    input: &JsInput,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<String> {
+    eval_js(script, input, base_url, vars)
+}
+
 pub fn eval_url_script(
     _script: &str,
     _base_url: &str,

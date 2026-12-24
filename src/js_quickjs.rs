@@ -237,6 +237,20 @@ pub fn eval_js(
     eval_js_with_bindings(script, input, base_url, vars, &[])
 }
 
+/// Evaluate a script whose result is consumed as scalar text (a field, URL
+/// fragment, or template expression). A JavaScript Array coerces through
+/// `String(array)` like Rhino's `NativeArray.toString()` instead of leaking a
+/// JSON array representation into string rules. List-producing callers keep
+/// using [`eval_js`] so arrays remain structured for item expansion.
+pub fn eval_js_scalar(
+    script: &str,
+    input: &JsInput,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<String> {
+    eval_js_with_bindings_mode(script, input, base_url, vars, &[], true)
+}
+
 /// Evaluate a script after exposing typed global bindings to it.
 pub fn eval_js_with_bindings(
     script: &str,
@@ -244,6 +258,17 @@ pub fn eval_js_with_bindings(
     base_url: &str,
     vars: &HashMap<String, String>,
     bindings: &[(&str, serde_json::Value)],
+) -> Result<String> {
+    eval_js_with_bindings_mode(script, input, base_url, vars, bindings, false)
+}
+
+fn eval_js_with_bindings_mode(
+    script: &str,
+    input: &JsInput,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+    bindings: &[(&str, serde_json::Value)],
+    scalar: bool,
 ) -> Result<String> {
     crate::cancel::check()?;
     let runtime_state = active_runtime();
@@ -277,7 +302,7 @@ pub fn eval_js_with_bindings(
         }
         set_input(&ctx, input, base_url, vars, runtime_state.as_ref())?;
         set_bindings(&ctx, bindings)?;
-        run_script(&ctx, script)
+        run_script_mode(&ctx, script, scalar)
     });
     if crate::cancel::is_cancelled() {
         return Err(Error::Cancelled);
@@ -982,6 +1007,28 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
         .map_err(js_err)?;
     native
         .set(
+            "wrapDepth",
+            Function::new(ctx.clone(), |html: String| -> usize {
+                dom::html_node_wrapper_depth(&html)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "selectBy",
+            Function::new(
+                ctx.clone(),
+                |html: String, op: String, key: String, value: String| -> String {
+                    let contexts = dom::html_node_select_contexts(&html, &op, &key, &value);
+                    serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
             "tagName",
             Function::new(ctx.clone(), |html: String| -> String {
                 dom::html_node_tag(&html)
@@ -1647,6 +1694,10 @@ fn set_input(
 }
 
 fn run_script(ctx: &Ctx<'_>, script: &str) -> Result<String> {
+    run_script_mode(ctx, script, false)
+}
+
+fn run_script_mode(ctx: &Ctx<'_>, script: &str, scalar: bool) -> Result<String> {
     let mut value = match eval_raw(ctx, script) {
         Ok(value) => value,
         Err(error) => {
@@ -1670,10 +1721,15 @@ fn run_script(ctx: &Ctx<'_>, script: &str) -> Result<String> {
             }
         }
     }
+    let scalar_array = scalar && value.is_array();
     ctx.globals()
         .set("__resultForOutput", value)
         .map_err(js_err)?;
-    let text = eval_raw(ctx, "__engineConvert(__resultForOutput)").map_err(Error::Js)?;
+    let text = if scalar_array {
+        eval_raw(ctx, "String(__resultForOutput)").map_err(Error::Js)?
+    } else {
+        eval_raw(ctx, "__engineConvert(__resultForOutput)").map_err(Error::Js)?
+    };
     Ok(text
         .as_string()
         .and_then(|value| value.to_string().ok())

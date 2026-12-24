@@ -99,12 +99,12 @@ Known deliberate/remaining deviations:
   proxy headers from `header` JS are stripped but cannot rebuild the client
   per request.
 
-## Phase C — Rule chains, templates and JS bridge (current)
+## Phase C — Rule chains, templates and JS bridge (complete)
 
 Reference: `AnalyzeRule.kt`, `AnalyzeRule` rule splits, `js_shim.js`,
 `SourceCompatibilityTest.kt`, `JsTest.kt`.
 
-Progress in this phase:
+Fixed and tested in this phase:
 
 - Existing suites cover chain operators (`&&`, `&`, `||`, `%%`), `@put`/
   `@get`, `{{...}}` templates, JS timeout/cancellation/warning surfacing,
@@ -128,17 +128,26 @@ Progress in this phase:
   - Fragment selections stay scoped to the wrapper element instead of leaking
     synthetic `html`/`body` ancestors.
 
-Remaining checklist:
-
-1. Differential audit of rule splitting edge cases against `RuleAnalyzer`
-   (`&&` vs `&`, separators inside quotes/templates, mixed `@put` ordering).
-2. Expand `java.*` / `Packages.*` element method matrix further (attribute
-   selector helpers such as `getElementsByAttributeValue*`, `wrap`/`unwrap`,
-   document-level mutation edge cases).
-3. Script inputs/outputs: HTML vs single element vs list vs JSON, `result`
-   rebinding, string/array coercions.
-4. Timeouts, cancellation, warnings and script error surfacing in remaining
-   host-call paths.
+- Rule splitting and puts: balanced attribute selectors/templates keep
+  `&&`/`||`/`%%` inside quotes, CSS chain combinations (`&&` join, `||`
+  fallback, `%%` zip), mixed multiple `@put` last-write-wins ordering, and
+  lenient `@put` JSON with single quotes/unquoted keys/trailing commas.
+- Jsoup element method matrix: `getElementsByTag`, `getElementsByClass`,
+  `getElementById`, `getElementsByAttribute`, `...AttributeStarting`,
+  `getElementsByAttributeValue`, `...ValueNot`, `...ValueStarting`,
+  `...ValueEnding`, `...ValueContaining`, `...ValueMatching` (case-insensitive
+  value matching like Jsoup, case-sensitive regex), contextual results that
+  still mutate the owner document, `wrap`/`unwrap` (including reusing a
+  wrapped element), and detached `clone()`.
+- Script inputs/outputs: HTML page/text vs single element vs element list vs
+  JSON inputs; `result` rebinding without `return`; scalar field coercion of
+  JS arrays via `String(array)` while list rules retain structured arrays;
+  template expressions use the same scalar coercion; JSON result objects stay
+  structured.
+- Cancellation and warnings: TOC `formatJs` and `preUpdateJs`, review
+  summary/detail/reply script paths, and RSS `ruleImage` no longer swallow
+  `Error::Cancelled`; broken TOC scripts surface as warnings while preserving
+  chapters.
 
 ## Phase D — Rule formats and pipelines
 

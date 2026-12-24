@@ -1422,14 +1422,171 @@ pub fn html_node_children(html: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn html_node_get_elements_by_class(html: &str, class_name: &str) -> Vec<String> {
-    let doc = parse_document(html);
-    let first = wrapper_element(html, &doc);
-    let mut matches = Vec::new();
-    collect_by_jsoup_class(first, class_name, &mut matches);
+fn matching_contexts<'a>(root: ElementRef<'a>, matches: &[ElementRef<'a>]) -> Vec<SelectedContext> {
     matches
+        .iter()
+        .map(|element| context_for_element(*element, root))
+        .collect()
+}
+
+fn collect_elements_where<'a>(
+    el: ElementRef<'a>,
+    predicate: &mut impl FnMut(ElementRef<'a>) -> bool,
+    out: &mut Vec<ElementRef<'a>>,
+) {
+    if predicate(el) {
+        out.push(el);
+    }
+    for child in el.children() {
+        if let Some(child_el) = ElementRef::wrap(child) {
+            collect_elements_where(child_el, predicate, out);
+        }
+    }
+}
+
+pub fn html_node_wrapper_depth(html: &str) -> usize {
+    let fragment = parse_fragment(html);
+    let Some(mut current) = fragment
+        .root_element()
+        .children()
+        .filter_map(ElementRef::wrap)
+        .next()
+    else {
+        return 0;
+    };
+    let mut depth = 1;
+    while let Some(child) = current.children().filter_map(ElementRef::wrap).next() {
+        depth += 1;
+        current = child;
+    }
+    depth
+}
+
+pub fn html_node_get_elements_by_class_contexts(
+    html: &str,
+    class_name: &str,
+) -> Vec<SelectedContext> {
+    let doc = parse_document(html);
+    let root = wrapper_element(html, &doc);
+    let mut matches = Vec::new();
+    collect_by_jsoup_class(root, class_name, &mut matches);
+    matching_contexts(root, &matches)
+}
+
+fn attribute_value<'a>(el: ElementRef<'a>, key: &str) -> Option<&'a str> {
+    el.value()
+        .attrs()
+        .find(|(attr_name, _)| attr_name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value)
+}
+
+/// Select descendant-or-self elements using Jsoup's `getElementsBy*` family.
+/// Returns full selection contexts so JS mutation and traversal keep working.
+pub fn html_node_select_contexts(
+    html: &str,
+    op: &str,
+    key: &str,
+    value: &str,
+) -> Vec<SelectedContext> {
+    let doc = parse_document(html);
+    let root = wrapper_element(html, &doc);
+    let mut matches = Vec::new();
+    match op {
+        "tag" => collect_elements_where(
+            root,
+            &mut |el| el.value().name().eq_ignore_ascii_case(key),
+            &mut matches,
+        ),
+        "id" => collect_elements_where(
+            root,
+            &mut |el| attribute_value(el, "id").is_some_and(|v| v == value),
+            &mut matches,
+        ),
+        "class" => collect_by_jsoup_class(root, value, &mut matches),
+        "attr" => collect_elements_where(
+            root,
+            &mut |el| attribute_value(el, key).is_some(),
+            &mut matches,
+        ),
+        "attrStarting" => {
+            let prefix = key.to_lowercase();
+            collect_elements_where(
+                root,
+                &mut |el| {
+                    el.value()
+                        .attrs()
+                        .any(|(name, _)| name.to_lowercase().starts_with(&prefix))
+                },
+                &mut matches,
+            )
+        }
+        "attrValue" => {
+            let needle = value.to_lowercase();
+            collect_elements_where(
+                root,
+                &mut |el| attribute_value(el, key).is_some_and(|v| v.to_lowercase() == needle),
+                &mut matches,
+            )
+        }
+        "attrValueNot" => {
+            let needle = value.to_lowercase();
+            collect_elements_where(
+                root,
+                &mut |el| attribute_value(el, key).is_none_or(|v| v.to_lowercase() != needle),
+                &mut matches,
+            )
+        }
+        "attrValueStarting" => {
+            let needle = value.to_lowercase();
+            collect_elements_where(
+                root,
+                &mut |el| {
+                    attribute_value(el, key).is_some_and(|v| v.to_lowercase().starts_with(&needle))
+                },
+                &mut matches,
+            )
+        }
+        "attrValueEnding" => {
+            let needle = value.to_lowercase();
+            collect_elements_where(
+                root,
+                &mut |el| {
+                    attribute_value(el, key).is_some_and(|v| v.to_lowercase().ends_with(&needle))
+                },
+                &mut matches,
+            )
+        }
+        "attrValueContaining" => {
+            let needle = value.to_lowercase();
+            collect_elements_where(
+                root,
+                &mut |el| {
+                    attribute_value(el, key).is_some_and(|v| v.to_lowercase().contains(&needle))
+                },
+                &mut matches,
+            )
+        }
+        "attrValueMatching" => {
+            let pattern = Regex::new(value);
+            collect_elements_where(
+                root,
+                &mut |el| {
+                    pattern
+                        .as_ref()
+                        .is_ok_and(|re| attribute_value(el, key).is_some_and(|v| re.is_match(v)))
+                },
+                &mut matches,
+            )
+        }
+        _ => {}
+    }
+    matching_contexts(root, &matches)
+}
+
+pub fn html_node_get_elements_by_class(html: &str, class_name: &str) -> Vec<String> {
+    html_node_get_elements_by_class_contexts(html, class_name)
         .into_iter()
-        .map(|element| outer_html(&element))
+        .map(|context| context.html)
         .collect()
 }
 
@@ -1902,6 +2059,47 @@ fn write_close_tag(name: &str, out: &mut String) {
     out.push('>');
 }
 
+fn write_wrapped(wrapper: ElementRef<'_>, target: ElementRef<'_>, out: &mut String) {
+    let tag = wrapper.value().name();
+    write_open_tag(wrapper, AttrEdit::None, out);
+    if is_void_element(tag) {
+        return;
+    }
+    let first_el = wrapper.children().filter_map(ElementRef::wrap).next();
+    let mut wrote_target = false;
+    if let Some(first_el) = first_el {
+        // Jsoup wraps into the deepest first child of the parsed wrapper while
+        // preserving any text/comments and later children around it.
+        for child in wrapper.children() {
+            match child.value() {
+                Node::Text(text) => escape_html_text(&text.text, out),
+                Node::Comment(comment) => {
+                    out.push_str("<!--");
+                    out.push_str(&comment.comment);
+                    out.push_str("-->");
+                }
+                Node::Element(_) => {
+                    if let Some(child_el) = ElementRef::wrap(child) {
+                        if !wrote_target && child_el == first_el {
+                            write_wrapped(child_el, target, out);
+                            wrote_target = true;
+                        } else {
+                            write_element(child_el, out, false);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        write_children(wrapper, out, false);
+    }
+    if !wrote_target {
+        write_element(target, out, false);
+    }
+    write_close_tag(tag, out);
+}
+
 fn write_element_with_mutation(
     el: ElementRef<'_>,
     path: &[usize],
@@ -2078,6 +2276,28 @@ fn write_element_with_mutation(
                 write_close_tag(tag, out);
             }
             true
+        }
+        "unwrap" => {
+            write_children(el, out, false);
+            true
+        }
+        "wrap" => {
+            let fragment = parse_fragment(value);
+            let wrapper = fragment
+                .root_element()
+                .children()
+                .filter_map(ElementRef::wrap)
+                .next();
+            match wrapper {
+                Some(wrapper) => {
+                    write_wrapped(wrapper, el, out);
+                    true
+                }
+                None => {
+                    write_element(el, out, false);
+                    true
+                }
+            }
         }
         _ => {
             write_element(el, out, false);

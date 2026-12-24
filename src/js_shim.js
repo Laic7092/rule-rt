@@ -139,23 +139,33 @@
     this.__path = [];
   }
   JsElement.prototype.__isElement = true;
+  function contextsToElements(contexts, owner, prefix) {
+    var out = [];
+    for (var i = 0; i < contexts.length; i++) {
+      var item = contexts[i];
+      var el = new JsElement(item.html, item);
+      el.__owner = owner;
+      el.__path = (prefix || []).concat(item.path || []);
+      out.push(el);
+    }
+    return new JsElements(out);
+  }
   JsElement.prototype.select = function (selector) {
     var contexts = parseJson(
       N[this.__isDocument ? 'selectDocumentContext' : 'selectContext'](
         this.__html, String(selector)
       ), []
     );
-    var out = [];
     var owner = this.__isDocument ? this : (this.__owner || this);
     var prefix = this.__isDocument ? [] : (this.__path || []);
-    for (var i = 0; i < contexts.length; i++) {
-      var item = contexts[i];
-      var el = new JsElement(item.html, item);
-      el.__owner = owner;
-      el.__path = prefix.concat(item.path || []);
-      out.push(el);
-    }
-    return new JsElements(out);
+    return contextsToElements(contexts, owner, prefix);
+  };
+  JsElement.prototype.__getBy = function (op, key, value) {
+    var contexts = parseJson(
+      N.selectBy(this.__html, String(op), String(key == null ? '' : key), String(value == null ? '' : value)),
+      []
+    );
+    return contextsToElements(contexts, this.__owner || this, this.__path || []);
   };
   JsElement.prototype.selectFirst = function (selector) {
     return this.select(selector).first();
@@ -279,6 +289,23 @@
     this.__mutate('prependText', '', text);
     return this;
   };
+  JsElement.prototype.wrap = function (html) {
+    var depth = Number(N.wrapDepth(String(html == null ? '' : html)) || 0);
+    if (this.__mutate('wrap', '', html) && depth > 0) {
+      if (!this.__path) this.__path = [];
+      for (var i = 0; i < depth; i++) this.__path.push(0);
+    }
+    return this;
+  };
+  JsElement.prototype.unwrap = function () {
+    this.__mutate('unwrap', '', '');
+    return this;
+  };
+  JsElement.prototype.clone = function () {
+    var copy = new JsElement(this.__html);
+    copy.__isDocument = this.__isDocument;
+    return copy;
+  };
   JsElement.prototype.hasAttr = function (name) {
     return !!N.hasAttr(this.__html, String(name));
   };
@@ -382,11 +409,37 @@
     }
     return new JsElements(out);
   };
-  JsElement.prototype.getElementsByTag = function (tag) { return this.select(String(tag)); };
+  JsElement.prototype.getElementsByTag = function (tag) { return this.__getBy('tag', String(tag), ''); };
   JsElement.prototype.getElementsByClass = function (cls) {
-    return new JsElements(parseJson(N.getElementsByClass(this.__html, String(cls)), []));
+    return this.__getBy('class', '', String(cls));
   };
-  JsElement.prototype.getElementById = function (id) { return this.select('#' + id).first(); };
+  JsElement.prototype.getElementById = function (id) {
+    return this.__getBy('id', '', String(id)).first();
+  };
+  JsElement.prototype.getElementsByAttribute = function (key) {
+    return this.__getBy('attr', String(key), '');
+  };
+  JsElement.prototype.getElementsByAttributeStarting = function (prefix) {
+    return this.__getBy('attrStarting', String(prefix), '');
+  };
+  JsElement.prototype.getElementsByAttributeValue = function (key, value) {
+    return this.__getBy('attrValue', String(key), String(value));
+  };
+  JsElement.prototype.getElementsByAttributeValueNot = function (key, value) {
+    return this.__getBy('attrValueNot', String(key), String(value));
+  };
+  JsElement.prototype.getElementsByAttributeValueStarting = function (key, prefix) {
+    return this.__getBy('attrValueStarting', String(key), String(prefix));
+  };
+  JsElement.prototype.getElementsByAttributeValueEnding = function (key, suffix) {
+    return this.__getBy('attrValueEnding', String(key), String(suffix));
+  };
+  JsElement.prototype.getElementsByAttributeValueContaining = function (key, part) {
+    return this.__getBy('attrValueContaining', String(key), String(part));
+  };
+  JsElement.prototype.getElementsByAttributeValueMatching = function (key, pattern) {
+    return this.__getBy('attrValueMatching', String(key), String(pattern));
+  };
   JsElement.prototype.toString = function () { return this.__html; };
   JsElement.prototype.__toOutput = function () { return this.__html; };
 

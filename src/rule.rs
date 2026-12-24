@@ -244,7 +244,7 @@ impl RulePlan {
             Expr::Empty => None,
             Expr::Leaf(leaf) => eval_leaf_string(leaf, item, base_url, vars)?,
             Expr::Js { prefix, script } => {
-                eval_js_leaf(prefix.as_deref(), script, item, base_url, vars)?
+                eval_js_leaf_list(prefix.as_deref(), script, item, base_url, vars)?
             }
             Expr::Chain { op, parts } => eval_chain_string(*op, parts, item, base_url, vars)?,
         }) else {
@@ -1006,6 +1006,27 @@ fn eval_js_leaf(
     base_url: &str,
     vars: &HashMap<String, String>,
 ) -> Result<Option<String>> {
+    eval_js_leaf_mode(prefix, script, item, base_url, vars, true)
+}
+
+fn eval_js_leaf_list(
+    prefix: Option<&RulePlan>,
+    script: &str,
+    item: &Item<'_>,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<Option<String>> {
+    eval_js_leaf_mode(prefix, script, item, base_url, vars, false)
+}
+
+fn eval_js_leaf_mode(
+    prefix: Option<&RulePlan>,
+    script: &str,
+    item: &Item<'_>,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+    scalar: bool,
+) -> Result<Option<String>> {
     let input = if let Some(prefix) = prefix {
         let value = prefix
             .eval_string(item, base_url, vars)?
@@ -1038,7 +1059,11 @@ fn eval_js_leaf(
     } else {
         script.to_string()
     };
-    let output = js::eval_js(&rendered_script, &input, base_url, vars)?;
+    let output = if scalar {
+        js::eval_js_scalar(&rendered_script, &input, base_url, vars)?
+    } else {
+        js::eval_js(&rendered_script, &input, base_url, vars)?
+    };
     Ok((!output.is_empty()).then_some(output))
 }
 
@@ -1885,7 +1910,7 @@ fn eval_template(
                     .unwrap_or_default()
             } else {
                 let input = item_to_js_input(item);
-                js::eval_js(expr, &input, base_url, vars)?
+                js::eval_js_scalar(expr, &input, base_url, vars)?
             };
             out.push_str(&value);
             rest = &after[end + 2..];

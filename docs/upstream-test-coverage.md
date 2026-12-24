@@ -22,6 +22,19 @@ stay aligned with upstream.
 - `AnalyzeRuleElementsNormalizationTest.kt`
   - JS array results become element lists and drop `null`
   - covered by `tests/ported_legado.rs`
+- Jsoup/legacy DOM and rule-engine differentials (checked against Jsoup 1.17.2
+  and `AnalyzeRule.kt`/`RuleAnalyzer.kt`)
+  - selector filter matrix, index/range parsing, serialization escaping, and
+    extractor matrices (Phase A)
+  - JS Jsoup wrapper traversal/mutation helpers and `getElementsByAttribute*`
+    family, `wrap`/`unwrap`, `clone` (Phase C)
+  - balanced chain splitting (`&&`, `||`, `%%` inside selectors/templates),
+    `@put` lenient JSON and last-write-wins ordering
+  - JS input matrix (text/HTML/single element/list/JSON), scalar array
+    coercion, template expression coercion, and `result` rebinding
+  - cancellation propagation for TOC/review scripts and script-error warnings
+  - covered by `tests/upstream_dom.rs`, `tests/upstream_compat.rs`, and
+    `tests/cancellation.rs`
 
 ### Rule/JS/HTTP compatibility
 

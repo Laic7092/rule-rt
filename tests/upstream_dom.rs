@@ -757,3 +757,82 @@ fn js_dom_mutations_update_document_and_build_elements_like_jsoup() {
         "5|v|b|E!|0|h3|<a href=\"/x\">go</a> end|p2|true|E"
     );
 }
+
+#[test]
+fn js_dom_attribute_helpers_wrap_unwrap_clone_and_context_mutations_match_jsoup() {
+    let html = r#"<html><body><div id="root"><p id="p1" data-x="Abc" title="foo bar">one</p><p id="p2" data-x="abc def" class="X">two</p><span id="s3" data-x="zzabc">three</span></div></body></html>"#;
+    let js = r#"
+        var doc = org.jsoup.Jsoup.parse(result);
+        var root = doc.selectFirst('#root');
+        var values = [
+            root.getElementsByAttribute('data-x').size(),
+            root.getElementsByAttributeStarting('data-').size(),
+            root.getElementsByAttributeValue('data-x', 'Abc').size(),
+            root.getElementsByAttributeValueNot('data-x', 'Abc').size(),
+            root.getElementsByAttributeValueStarting('data-x', 'ABC').size(),
+            root.getElementsByAttributeValueEnding('data-x', 'ABC').size(),
+            root.getElementsByAttributeValueContaining('data-x', 'BC').size(),
+            root.getElementsByAttributeValueMatching('data-x', '(?i)^a').size(),
+            root.getElementsByTag('p').size(),
+            root.getElementsByClass('x').size(),
+            root.getElementById('p2').attr('id'),
+            root.getElementsByTag('span').size()
+        ].join('|');
+        root.getElementsByAttributeValue('data-x', 'Abc').first().attr('data-y', 'v');
+        var mutated = doc.selectFirst('#p1').attr('data-y');
+
+        var span = root.getElementsByTag('span').first();
+        span.wrap('<section class="w"><em></em></section>');
+        var wrapped = doc.selectFirst('#root > section.w > em > span#s3').text();
+        span.unwrap();
+        var unwrapped = doc.select('#s3').size() + '|' + doc.selectFirst('#root > section.w > em').text();
+
+        var c = doc.selectFirst('#root'); // separate document for clone below
+        var cloneDoc = org.jsoup.Jsoup.parse('<div id="c"><span id="sp">orig</span></div>');
+        var src = cloneDoc.selectFirst('#c');
+        var clone = src.clone();
+        clone.selectFirst('#sp').text('clone');
+        var cloned = src.selectFirst('#sp').text() + '|' + clone.selectFirst('#sp').text();
+
+        var reuseDoc = org.jsoup.Jsoup.parse('<div id="a"><b id="target">one</b><i>two</i></div>');
+        var target = reuseDoc.selectFirst('#target');
+        target.wrap('<section class="w"><span></span></section>');
+        target.unwrap();
+        var reused = reuseDoc.select('#target').size() + '|' + reuseDoc.selectFirst('section.w').text();
+
+        [values, mutated, wrapped, unwrapped, cloned, reused].join(';');
+    "#;
+    let rule = format!(
+        r#""name": {}"#,
+        serde_json::to_string(&format!("@js:{js}")).expect("js rule")
+    );
+    let book = search(html, &rule);
+    assert_eq!(
+        book.name,
+        "3|3|1|3|2|2|3|2|2|1|p2|1;v;three;0|three;orig|clone;0|one"
+    );
+}
+
+#[test]
+fn rule_splitting_keeps_balanced_values_templates_and_put_order() {
+    let html = r#"<html><body><div id="root"><p data-k="a&&b">one</p><p data-k="x">two</p><span>three</span></div></body></html>"#;
+    let rules = r##"
+        "bookList": "#root",
+        "name": "p[data-k=\"a&&b\"]@text",
+        "author": "p[data-k=\"a&&b\"]@text&&p[data-k=\"x\"]@text",
+        "intro": "p[data-k=\"a&&b\"]@text||p[data-k=\"x\"]@text",
+        "kind": "p[data-k=\"a&&b\"]@text%%p@text",
+        "lastChapter": "{{'x&&y'}}",
+        "wordCount": "@put:{p1:'p.0@text',p2:'p.1@text'}@get:{p1}-@get:{p2}",
+        "updateTime": "@put:{v:'p.0@text'}@put:{v:'span@text'}@get:{v}",
+        "bookUrl": "#root@p.0@text"
+    "##;
+    let book = search(html, rules);
+    assert_eq!(book.name, "one");
+    assert_eq!(book.author, "one\ntwo");
+    assert_eq!(book.intro, "one");
+    assert_eq!(book.kind, "one\none\ntwo");
+    assert_eq!(book.last_chapter, "x&&y");
+    assert_eq!(book.word_count, "one-two");
+    assert_eq!(book.update_time, "three");
+}

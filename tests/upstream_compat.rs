@@ -921,3 +921,180 @@ fn str_response_headers_supports_named_multi_cookie_and_map_access() {
     let books = source.search("x", 1).unwrap();
     assert_eq!(books[0].name, "true|true");
 }
+
+#[test]
+fn js_script_inputs_outputs_coercion_and_result_rebinding_match_legacy_rules() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (port, _handle) = serve(captured);
+    let engine = Engine::new(Config::default()).unwrap();
+
+    let html_source = format!(
+        r##"{{
+        "bookSourceName": "js-scalar",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/post-search",
+        "ruleSearch": {{
+            "bookList": "div.book",
+            "name": "@js:result.select('a.name').first().text() + '|' + result.tagName()",
+            "author": "@js:['a','b']",
+            "intro": "@js:result = ['x', null, 'y']",
+            "kind": "@js:'array coercion'",
+            "lastChapter": "{{{{['u','v']}}}}",
+            "wordCount": "@js:result = 0",
+            "updateTime": "@js:result = 'only-rebound'",
+            "bookUrl": "@js:'/book/1'"
+        }}
+    }}"##
+    );
+    let source = engine.compile_json(&html_source).unwrap();
+    let books = source.search("x", 1).unwrap();
+    assert_eq!(books.len(), 1, "{books:?}");
+    let book = &books[0];
+    assert_eq!(book.name, "Post Book|div");
+    assert_eq!(book.author, "a,b");
+    assert_eq!(book.intro, "x,,y");
+    assert_eq!(book.last_chapter, "u,v");
+    assert_eq!(book.word_count, "0");
+    assert_eq!(book.update_time, "only-rebound");
+
+    let element_source = format!(
+        r##"{{
+        "bookSourceName": "js-single-element",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/post-search",
+        "ruleSearch": {{
+            "bookList": "a.name",
+            "name": "@js:result.tagName() + ':' + result.text() + '|' + result.attr('href')",
+            "author": "@js:'ok'",
+            "bookUrl": "@js:'/book/1'"
+        }}
+    }}"##
+    );
+    let books = engine
+        .compile_json(&element_source)
+        .unwrap()
+        .search("x", 1)
+        .unwrap();
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("a:Post Book|/book/1")
+    );
+
+    let list_source = format!(
+        r##"{{
+        "bookSourceName": "js-list",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/selector",
+        "ruleSearch": {{
+            "bookList": "#list p, a#book<js>[{{name: result.length + '|' + result.first().tagName() + '|' + result.select('a').size() + '|' + result.attr('id'), url: '/book/1'}}]</js>",
+            "name": "name",
+            "author": "@js:'ok'",
+            "bookUrl": "url"
+        }}
+    }}"##
+    );
+    let books = engine
+        .compile_json(&list_source)
+        .unwrap()
+        .search("x", 1)
+        .unwrap();
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("6|p|1|book")
+    );
+
+    let json_source = format!(
+        r##"{{
+        "bookSourceName": "js-json-input",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/api-search",
+        "ruleSearch": {{
+            "bookList": "$[*]",
+            "name": "@js:result.title + '|' + typeof result + '|' + (String(result).indexOf('JSON Book') > 0)",
+            "author": "@js:result = 'json-rebind'",
+            "bookUrl": "@js:'/book/' + result.ID"
+        }}
+    }}"##
+    );
+    let books = engine
+        .compile_json(&json_source)
+        .unwrap()
+        .search("x", 1)
+        .unwrap();
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("JSON Book|object|true")
+    );
+    assert_eq!(
+        books.first().map(|book| book.author.as_str()),
+        Some("json-rebind")
+    );
+
+    let text_list_source = format!(
+        r##"{{
+        "bookSourceName": "js-list-from-text",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/post-search",
+        "ruleSearch": {{
+            "bookList": "@js:[typeof result + '|' + (result.indexOf('class=\"book\"') >= 0)]",
+            "name": "@js:result",
+            "author": "@js:'ok'",
+            "bookUrl": "@js:'/book/1'"
+        }}
+    }}"##
+    );
+    let books = engine
+        .compile_json(&text_list_source)
+        .unwrap()
+        .search("x", 1)
+        .unwrap();
+    assert_eq!(
+        books.first().map(|book| book.name.as_str()),
+        Some("string|true")
+    );
+}
+
+#[test]
+fn toc_script_errors_surface_as_warnings_without_dropping_chapters() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (port, _handle) = serve(captured);
+    let engine = Engine::new(Config::default()).unwrap();
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "toc-warnings",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "ruleToc": {{
+            "preUpdateJs": "throw new Error('broken pre update')",
+            "chapterList": "a.name",
+            "chapterName": "text",
+            "chapterUrl": "href",
+            "formatJs": "throw new Error('broken format ' + title)"
+        }}
+    }}"##
+    );
+    let source = engine.compile_json(&raw).unwrap();
+    let book = rule_rt::Book {
+        toc_url: format!("http://127.0.0.1:{port}/post-search"),
+        ..Default::default()
+    };
+    let outcome = source.toc_outcome(&book).unwrap();
+    assert_eq!(outcome.chapters.len(), 1);
+    assert_eq!(outcome.chapters[0].title, "Post Book");
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("preUpdateJs") && warning.contains("broken pre update")),
+        "{:?}",
+        outcome.warnings
+    );
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("toc.formatJs index=1")
+                && warning.contains("broken format")),
+        "{:?}",
+        outcome.warnings
+    );
+}
