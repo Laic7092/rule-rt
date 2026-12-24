@@ -19,6 +19,14 @@ use crate::spec::{
 
 const DEFAULT_MAX_TOC_PAGES: usize = 40;
 const DEFAULT_MAX_CONTENT_PAGES: usize = 10;
+const DEFAULT_THREAD_COUNT: usize = 32;
+
+struct ParsedTocPage {
+    chapters: Vec<Chapter>,
+    body: ParsedBody,
+    field_base: Url,
+    warnings: Vec<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -29,6 +37,8 @@ pub struct Config {
     pub max_toc_pages: usize,
     /// Maximum content pages fetched before reporting truncation.
     pub max_content_pages: usize,
+    /// Worker count for bounded concurrent operations such as multi-URL TOC pages.
+    pub thread_count: usize,
     /// Resource limits for the embedded JavaScript runtime.
     pub js: JsConfig,
 }
@@ -41,6 +51,7 @@ impl Default for Config {
             host: HostBridge::default(),
             max_toc_pages: DEFAULT_MAX_TOC_PAGES,
             max_content_pages: DEFAULT_MAX_CONTENT_PAGES,
+            thread_count: DEFAULT_THREAD_COUNT,
             js: JsConfig::default(),
         }
     }
@@ -55,6 +66,11 @@ impl Config {
     pub fn with_page_caps(mut self, max_toc_pages: usize, max_content_pages: usize) -> Self {
         self.max_toc_pages = max_toc_pages;
         self.max_content_pages = max_content_pages;
+        self
+    }
+
+    pub fn with_thread_count(mut self, thread_count: usize) -> Self {
+        self.thread_count = thread_count.max(1);
         self
     }
 
@@ -157,6 +173,7 @@ impl Engine {
             self.config.host.clone(),
             self.config.max_toc_pages,
             self.config.max_content_pages,
+            self.config.thread_count,
             self.config.js.clone(),
         )
     }
@@ -703,124 +720,97 @@ impl CompiledSource {
         let mut warnings = Vec::new();
         let mut vars = self.operation_vars(None, 1, Some(book), None);
 
-        for page in 0..self.max_toc_pages {
+        let mut pages_fetched = 0usize;
+        loop {
             crate::cancel::check()?;
+            if pages_fetched >= self.max_toc_pages {
+                break;
+            }
             if current_url.is_empty() || !visited.insert(current_url.clone()) {
                 break;
             }
             let fetched = self.fetch_url(&current_url, &self.source_base, &vars)?;
             warnings.extend(fetched.warnings.clone());
+            pages_fetched += 1;
             crate::event::progress(
                 &self.host,
                 "toc",
                 &self.source.book_source_url,
-                Some(page as i32 + 1),
+                Some(pages_fetched as i32),
             );
-            let original_body = ParsedBody::parse(&fetched.body);
-            let field_base = self.field_base(&fetched.final_url);
-            let body = if let Some(init) = self
-                .source
-                .rule_toc
-                .as_ref()
-                .and_then(|rule| rule.init.as_deref())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                let root_item = match &original_body {
-                    ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-                    ParsedBody::Json(value) => Item::Json(value),
-                    ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
-                };
-                let init_plan = RulePlan::compile(init);
-                self.apply_puts(&init_plan, &root_item, field_base.as_str(), &mut vars)?;
-                match init_plan.eval_string(&root_item, field_base.as_str(), &vars)? {
-                    Some(output) if !output.trim().is_empty() => Some(ParsedBody::parse(&output)),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let body = body.as_ref().unwrap_or(&original_body);
-            if let Some(pre_js) = self
-                .source
-                .rule_toc
-                .as_ref()
-                .and_then(|rule| rule.pre_update_js.as_deref())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                let root_item = match body {
-                    ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-                    ParsedBody::Json(value) => Item::Json(value),
-                    ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
-                };
-                let pre_plan = RulePlan::compile(pre_js);
-                self.apply_puts(&pre_plan, &root_item, field_base.as_str(), &mut vars)?;
-                if let Err(error) = pre_plan.eval_string(&root_item, field_base.as_str(), &vars) {
-                    warnings.push(format!("preUpdateJs: {error}"));
-                }
-            }
-            let toc_root = body_root_item(body);
-            self.apply_puts(&plan.list, &toc_root, field_base.as_str(), &mut vars)?;
-            let items = plan.list.select_list(body, field_base.as_str(), &vars)?;
-            for item in &items {
-                crate::cancel::check()?;
-                let title = self
-                    .eval_field(&plan.chapter_name, item, &field_base, &mut vars)?
-                    .unwrap_or_default();
-                let raw_url = self
-                    .eval_field(&plan.chapter_url, item, &field_base, &mut vars)?
-                    .unwrap_or_default();
-                let update_time = self
-                    .eval_field(&plan.update_time, item, &field_base, &mut vars)?
-                    .unwrap_or_default();
-                let is_volume = self
-                    .eval_field(&plan.is_volume, item, &field_base, &mut vars)?
-                    .is_some_and(|value| truthy(&value));
-                let chapter_url =
-                    if is_volume && (raw_url.is_empty() || raw_url.starts_with(&title)) {
-                        if raw_url.is_empty() {
-                            // Upstream uses a synthetic URL starting with the volume
-                            // title when a volume rule returns no chapter URL.
-                            format!("{title}{}", chapters.len())
-                        } else {
-                            raw_url.clone()
-                        }
-                    } else {
-                        self.resolve_url_string(&field_base, &raw_url)
-                    };
-                let is_vip = self
-                    .eval_field(&plan.is_vip, item, &field_base, &mut vars)?
-                    .is_some_and(|value| truthy(&value));
-                let is_pay = self
-                    .eval_field(&plan.is_pay, item, &field_base, &mut vars)?
-                    .is_some_and(|value| truthy(&value));
-                chapters.push(Chapter {
-                    title,
-                    url: chapter_url,
-                    update_time,
-                    is_volume,
-                    is_vip,
-                    is_pay,
-                });
-            }
+            let parsed = self.parse_toc_page(plan, &fetched, &mut vars)?;
+            warnings.extend(parsed.warnings);
+            chapters.extend(parsed.chapters);
 
-            let next_raw = self
-                .eval_on_body(&plan.next_toc_url, body, &field_base, &mut vars)?
-                .unwrap_or_default();
-            let next_url = self.resolve_url_string(&field_base, &next_raw);
-            if next_url.is_empty() || next_url == current_url {
+            let raw_next = self.eval_on_body_list(
+                &plan.next_toc_url,
+                &parsed.body,
+                &parsed.field_base,
+                &mut vars,
+            )?;
+            let mut next_urls = Vec::new();
+            for raw in raw_next {
+                let resolved = self.resolve_url_string(&parsed.field_base, &raw);
+                if resolved.is_empty()
+                    || resolved == current_url
+                    || resolved == fetched.final_url
+                    || visited.contains(&resolved)
+                    || next_urls.iter().any(|existing| existing == &resolved)
+                {
+                    continue;
+                }
+                next_urls.push(resolved);
+            }
+            if next_urls.is_empty() {
                 break;
             }
-            if page + 1 >= self.max_toc_pages {
+            if next_urls.len() == 1 {
+                let next_url = next_urls.remove(0);
+                if pages_fetched >= self.max_toc_pages {
+                    truncated = true;
+                    warnings.push(format!(
+                        "toc stopped after {} pages; nextUrl={next_url}",
+                        self.max_toc_pages
+                    ));
+                    break;
+                }
+                current_url = next_url;
+                continue;
+            }
+
+            // Multiple next-page URLs: fetch them concurrently like upstream
+            // BookChapterList's mapAsync branch. We do not follow nextTocUrl
+            // from these pages to match upstream semantics.
+            let remaining = self.max_toc_pages.saturating_sub(pages_fetched);
+            if remaining == 0 {
                 truncated = true;
                 warnings.push(format!(
-                    "toc stopped after {} pages; nextUrl={next_url}",
-                    self.max_toc_pages
+                    "toc stopped after {} pages; nextUrl={}",
+                    self.max_toc_pages, next_urls[0]
                 ));
                 break;
             }
-            current_url = next_url;
+            let total = next_urls.len();
+            let take = remaining.min(total);
+            if take < total {
+                truncated = true;
+                warnings.push(format!(
+                    "toc stopped after {} pages; nextUrl={}",
+                    self.max_toc_pages, next_urls[take]
+                ));
+            }
+            let jobs: Vec<(usize, String)> = next_urls
+                .into_iter()
+                .take(take)
+                .enumerate()
+                .map(|(index, url)| (pages_fetched + index + 1, url))
+                .collect();
+            let results = self.fetch_toc_pages_concurrently(plan, book, jobs, &vars)?;
+            for (page_warnings, page_chapters) in results {
+                warnings.extend(page_warnings);
+                chapters.extend(page_chapters);
+            }
+            break;
         }
 
         if let Some(format_js) = self
@@ -864,6 +854,138 @@ impl CompiledSource {
             chapters,
             truncated,
             warnings,
+        })
+    }
+
+    fn parse_toc_page(
+        &self,
+        plan: &crate::compile::TocPlan,
+        fetched: &Fetched,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<ParsedTocPage> {
+        let mut body = ParsedBody::parse(&fetched.body);
+        let field_base = self.field_base(&fetched.final_url);
+        let mut warnings = Vec::new();
+        if let Some(init) = self
+            .source
+            .rule_toc
+            .as_ref()
+            .and_then(|rule| rule.init.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let computed = {
+                let root_item = match &body {
+                    ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+                    ParsedBody::Json(value) => Item::Json(value),
+                    ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
+                };
+                let init_plan = RulePlan::compile(init);
+                self.apply_puts(&init_plan, &root_item, field_base.as_str(), vars)?;
+                init_plan.eval_string(&root_item, field_base.as_str(), vars)?
+            };
+            if let Some(output) = computed.filter(|output| !output.trim().is_empty()) {
+                body = ParsedBody::parse(&output);
+            }
+        }
+        if let Some(pre_js) = self
+            .source
+            .rule_toc
+            .as_ref()
+            .and_then(|rule| rule.pre_update_js.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let root_item = match &body {
+                ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+                ParsedBody::Json(value) => Item::Json(value),
+                ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
+            };
+            let pre_plan = RulePlan::compile(pre_js);
+            self.apply_puts(&pre_plan, &root_item, field_base.as_str(), vars)?;
+            if let Err(error) = pre_plan.eval_string(&root_item, field_base.as_str(), vars) {
+                warnings.push(format!("preUpdateJs: {error}"));
+            }
+        }
+
+        let toc_root = body_root_item(&body);
+        self.apply_puts(&plan.list, &toc_root, field_base.as_str(), vars)?;
+        let items = plan.list.select_list(&body, field_base.as_str(), vars)?;
+        let mut chapters = Vec::with_capacity(items.len());
+        for item in &items {
+            crate::cancel::check()?;
+            let title = self
+                .eval_field(&plan.chapter_name, item, &field_base, vars)?
+                .unwrap_or_default();
+            let raw_url = self
+                .eval_field(&plan.chapter_url, item, &field_base, vars)?
+                .unwrap_or_default();
+            let update_time = self
+                .eval_field(&plan.update_time, item, &field_base, vars)?
+                .unwrap_or_default();
+            let is_volume = self
+                .eval_field(&plan.is_volume, item, &field_base, vars)?
+                .is_some_and(|value| truthy(&value));
+            let chapter_url = if is_volume && (raw_url.is_empty() || raw_url.starts_with(&title)) {
+                if raw_url.is_empty() {
+                    // Upstream uses a synthetic URL starting with the volume
+                    // title when a volume rule returns no chapter URL.
+                    format!("{title}{}", chapters.len())
+                } else {
+                    raw_url.clone()
+                }
+            } else {
+                self.resolve_url_string(&field_base, &raw_url)
+            };
+            let is_vip = self
+                .eval_field(&plan.is_vip, item, &field_base, vars)?
+                .is_some_and(|value| truthy(&value));
+            let is_pay = self
+                .eval_field(&plan.is_pay, item, &field_base, vars)?
+                .is_some_and(|value| truthy(&value));
+            chapters.push(Chapter {
+                title,
+                url: chapter_url,
+                update_time,
+                is_volume,
+                is_vip,
+                is_pay,
+            });
+        }
+        Ok(ParsedTocPage {
+            chapters,
+            body,
+            field_base,
+            warnings,
+        })
+    }
+
+    fn fetch_toc_pages_concurrently(
+        &self,
+        plan: &crate::compile::TocPlan,
+        book: &Book,
+        jobs: Vec<(usize, String)>,
+        vars: &HashMap<String, String>,
+    ) -> Result<Vec<(Vec<String>, Vec<Chapter>)>> {
+        let parent_cancel = crate::cancel::current().unwrap_or_else(|| self.cancel.clone());
+        let snapshot = vars.clone();
+        let scope = crate::task::TaskScope::new(self.thread_count);
+        scope.map(jobs, move |(page_no, url), _| {
+            let _parent = crate::cancel::enter(parent_cancel.clone());
+            let _runtime = self.runtime(None, 1, Some(book), None);
+            crate::cancel::check()?;
+            let fetched = self.fetch_url(&url, &self.source_base, &snapshot)?;
+            crate::event::progress(
+                &self.host,
+                "toc",
+                &self.source.book_source_url,
+                Some(page_no as i32),
+            );
+            let mut page_vars = snapshot.clone();
+            let parsed = self.parse_toc_page(plan, &fetched, &mut page_vars)?;
+            let mut page_warnings = fetched.warnings;
+            page_warnings.extend(parsed.warnings);
+            Ok((page_warnings, parsed.chapters))
         })
     }
 
@@ -1365,6 +1487,23 @@ impl CompiledSource {
             .eval_string(&item, base_url, vars)?
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()))
+    }
+
+    pub(crate) fn eval_on_body_list(
+        &self,
+        rule: &Option<RulePlan>,
+        body: &ParsedBody,
+        base_url: impl AsRef<str>,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let Some(rule) = rule else {
+            return Ok(Vec::new());
+        };
+        crate::cancel::check()?;
+        let base_url = base_url.as_ref();
+        let item = body_root_item(body);
+        self.apply_puts(rule, &item, base_url, vars)?;
+        rule.eval_string_list(&item, base_url, vars)
     }
 
     pub(crate) fn field_base(&self, final_url: &str) -> Url {

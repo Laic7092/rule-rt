@@ -530,3 +530,179 @@ fn http_429_is_not_blindly_retried() {
     assert!(books.is_empty());
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
+
+#[derive(Clone)]
+struct TocConcurrencyTransport {
+    base: String,
+    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    max_active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl rule_rt::HttpTransport for TocConcurrencyTransport {
+    fn send(&self, request: rule_rt::HttpRequest) -> rule_rt::Result<rule_rt::HttpResponse> {
+        use std::sync::atomic::Ordering;
+        self.requests.lock().unwrap().push(request.url.clone());
+        let path = request
+            .url
+            .strip_prefix(&self.base)
+            .unwrap_or(&request.url)
+            .to_string();
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(now, Ordering::SeqCst);
+        thread::sleep(std::time::Duration::from_millis(60));
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        let body = match path.as_str() {
+            "/toc/1" => {
+                r#"<html><body>
+                <ul id="list"><li><a href="/content/1">Chapter 1</a></li></ul>
+                <a class="next" href="/toc/2">2</a>
+                <a class="next" href="/toc/3">3</a>
+                <a class="next" href="/toc/4">4</a>
+                <a class="next" href="/toc/1">self</a>
+                <a class="next" href="/toc/2">dup</a>
+            </body></html>"#
+            }
+            "/toc/2" => {
+                r#"<html><body>
+                <ul id="list"><li><a href="/content/2">Chapter 2</a></li></ul>
+                <a class="next" href="/toc/99">ignored</a>
+            </body></html>"#
+            }
+            "/toc/3" => {
+                r#"<html><body>
+                <ul id="list"><li><a href="/content/3">Chapter 3</a></li></ul>
+            </body></html>"#
+            }
+            "/toc/4" => {
+                r#"<html><body>
+                <ul id="list"><li><a href="/content/4">Chapter 4</a></li></ul>
+            </body></html>"#
+            }
+            _ => "<html><body>missing</body></html>",
+        };
+        Ok(rule_rt::HttpResponse {
+            status: 200,
+            final_url: request.url,
+            headers: std::collections::HashMap::from([(
+                "content-type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            )]),
+            body: body.as_bytes().to_vec(),
+        })
+    }
+}
+
+#[test]
+fn multi_url_next_toc_fetches_concurrently_and_preserves_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let transport = Arc::new(TocConcurrencyTransport {
+        base: "http://toc.test".to_string(),
+        active: Arc::new(AtomicUsize::new(0)),
+        max_active: Arc::new(AtomicUsize::new(0)),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    });
+    let raw = r##"{
+        "bookSourceName": "concurrent-toc",
+        "bookSourceUrl": "http://toc.test",
+        "ruleToc": {
+            "chapterList": "#list li",
+            "chapterName": "a@text",
+            "chapterUrl": "a@href",
+            "nextTocUrl": "a.next@href"
+        }
+    }"##;
+    let engine = Engine::new(
+        Config::default()
+            .with_thread_count(2)
+            .with_host(rule_rt::HostBridge::new().with_transport(transport.clone())),
+    )
+    .unwrap();
+    let source = engine.compile_json(raw).unwrap();
+    let book = rule_rt::Book {
+        book_url: "http://toc.test/book/1".to_string(),
+        toc_url: "http://toc.test/toc/1".to_string(),
+        ..Default::default()
+    };
+    let toc = source.toc_outcome(&book).unwrap();
+    assert_eq!(
+        toc.chapters
+            .iter()
+            .map(|chapter| chapter.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Chapter 1", "Chapter 2", "Chapter 3", "Chapter 4"]
+    );
+    assert!(!toc.truncated);
+    assert!(toc.warnings.is_empty(), "{:?}", toc.warnings);
+    let requests = transport.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests,
+        vec![
+            "http://toc.test/toc/1",
+            "http://toc.test/toc/2",
+            "http://toc.test/toc/3",
+            "http://toc.test/toc/4"
+        ]
+    );
+    let max_active = transport.max_active.load(Ordering::SeqCst);
+    assert_eq!(max_active, 2, "thread_count should bound concurrency");
+}
+
+#[test]
+fn multi_url_next_toc_respects_page_cap_and_js_arrays() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+
+    let transport = Arc::new(TocConcurrencyTransport {
+        base: "http://toc.test".to_string(),
+        active: Arc::new(AtomicUsize::new(0)),
+        max_active: Arc::new(AtomicUsize::new(0)),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    });
+    let raw = r##"{
+        "bookSourceName": "concurrent-toc-cap",
+        "bookSourceUrl": "http://toc.test",
+        "ruleToc": {
+            "chapterList": "#list li",
+            "chapterName": "a@text",
+            "chapterUrl": "a@href",
+            "nextTocUrl": "@js:['/toc/2','/toc/3','/toc/4']"
+        }
+    }"##;
+    let engine = Engine::new(
+        Config::default()
+            .with_page_caps(2, 1)
+            .with_thread_count(2)
+            .with_host(rule_rt::HostBridge::new().with_transport(transport.clone())),
+    )
+    .unwrap();
+    let source = engine.compile_json(raw).unwrap();
+    let book = rule_rt::Book {
+        book_url: "http://toc.test/book/1".to_string(),
+        toc_url: "http://toc.test/toc/1".to_string(),
+        ..Default::default()
+    };
+    let toc = source.toc_outcome(&book).unwrap();
+    assert_eq!(
+        toc.chapters
+            .iter()
+            .map(|chapter| chapter.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Chapter 1", "Chapter 2"]
+    );
+    assert!(toc.truncated);
+    assert!(
+        toc.warnings
+            .iter()
+            .any(|warning| warning.contains("after 2 pages")),
+        "{:?}",
+        toc.warnings
+    );
+    let requests = transport.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests,
+        vec!["http://toc.test/toc/1", "http://toc.test/toc/2"]
+    );
+}

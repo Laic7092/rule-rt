@@ -227,6 +227,65 @@ impl RulePlan {
         Ok(value.filter(|text| !text.is_empty()))
     }
 
+    /// Evaluate a rule as a string list like upstream
+    /// `AnalyzeRule.getStringList(rule, isUrl = true)`.
+    ///
+    /// JS rules returning an array are unpacked; every other multi-match
+    /// result uses the newline-joined string form and is split back into
+    /// lines. Transforms apply to each resulting item rather than the joined
+    /// text.
+    pub fn eval_string_list(
+        &self,
+        item: &Item<'_>,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let Some(raw) = (match &self.expr {
+            Expr::Empty => None,
+            Expr::Leaf(leaf) => eval_leaf_string(leaf, item, base_url, vars)?,
+            Expr::Js { prefix, script } => {
+                eval_js_leaf(prefix.as_deref(), script, item, base_url, vars)?
+            }
+            Expr::Chain { op, parts } => eval_chain_string(*op, parts, item, base_url, vars)?,
+        }) else {
+            return Ok(Vec::new());
+        };
+        let mut values: Vec<String> = if matches!(self.expr, Expr::Js { .. }) {
+            match serde_json::from_str::<Value>(raw.trim()) {
+                Ok(Value::Array(items)) => items
+                    .into_iter()
+                    .filter_map(|value| match value {
+                        Value::Null => None,
+                        Value::String(text) => Some(text),
+                        other => Some(other.to_string()),
+                    })
+                    .collect(),
+                _ => raw
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            }
+        } else {
+            raw.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        if let Some(transform) = &self.transform {
+            for value in &mut values {
+                *value = transform.apply_in(value, item, base_url, vars)?;
+            }
+        }
+        for value in &mut values {
+            *value = unescape_html_entities(value).trim().to_string();
+        }
+        values.retain(|value| !value.is_empty());
+        Ok(values)
+    }
+
     /// Evaluate a URL field like upstream `AnalyzeRule.getString(rule, isUrl = true)`:
     /// multi-match selector results only use the first value instead of being
     /// joined with newlines.

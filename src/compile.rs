@@ -95,6 +95,7 @@ pub struct CompiledSource {
     pub(crate) review: Option<ReviewPlan>,
     pub(crate) max_toc_pages: usize,
     pub(crate) max_content_pages: usize,
+    pub(crate) thread_count: usize,
     pub(crate) js: crate::js::JsConfig,
 }
 
@@ -174,6 +175,7 @@ pub(crate) struct ContentPlan {
     pub image_decode: Option<RulePlan>,
     pub pay_action: Option<String>,
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_source(
     source: BookSource,
     timeout: Duration,
@@ -181,6 +183,7 @@ pub(crate) fn compile_source(
     host: HostBridge,
     max_toc_pages: usize,
     max_content_pages: usize,
+    thread_count: usize,
     js: crate::js::JsConfig,
 ) -> Result<CompiledSource> {
     let source_url = source.book_source_url.trim().to_string();
@@ -410,6 +413,7 @@ pub(crate) fn compile_source(
         review,
         max_toc_pages,
         max_content_pages,
+        thread_count,
         js,
     })
 }
