@@ -101,18 +101,42 @@ Known deliberate/remaining deviations:
 
 ## Phase C — Rule chains, templates and JS bridge (current)
 
-## Phase C — Rule chains, templates and JS bridge
-
 Reference: `AnalyzeRule.kt`, `AnalyzeRule` rule splits, `js_shim.js`,
 `SourceCompatibilityTest.kt`, `JsTest.kt`.
 
-Checklist:
+Progress in this phase:
 
-1. Rule splitting/combining: `&&`, `&`, `||`, `%%`, `@put`/`@get`, `{{...}}`.
-2. `java.*` / `Packages.*` / Jsoup element methods exposed to QuickJS.
+- Existing suites cover chain operators (`&&`, `&`, `||`, `%%`), `@put`/
+  `@get`, `{{...}}` templates, JS timeout/cancellation/warning surfacing,
+  Java/Packages compatibility shims, and crypto helpers.
+- Jsoup DOM wrapper parity:
+  - `Jsoup.parse`/`parseBodyFragment` are document wrappers; `html()` and
+    `outerHtml()` serialize the document like Jsoup, and `body()`/`head()` are
+    available.
+  - Selected elements retain Jsoup context: `parent()`, `parents()`,
+    `previousElementSibling()`, `nextElementSibling()`, `siblingElements()`,
+    `firstElementSibling()`, `lastElementSibling()`, `children()`,
+    `hasClass()`, case-insensitive/`abs:` `attr()`, empty-attribute `hasAttr()`,
+    exact Jsoup `getElementsByClass()`, and `data()`.
+  - Common Jsoup DOM mutations work against the owning document: `remove()`,
+    `empty()`, `before()`, `after()`, `replaceWith()`, `append()`,
+    `prepend()`, `appendChild()`, `appendText()`, `text(value)`,
+    `html(value)`, `attr(name, value)`, `removeAttr()`, `addClass()`,
+    `removeClass()`, `toggleClass()`, including `new Element(tag)`.
+  - Fragment selections stay scoped to the wrapper element instead of leaking
+    synthetic `html`/`body` ancestors.
+
+Remaining checklist:
+
+1. Differential audit of rule splitting edge cases against `RuleAnalyzer`
+   (`&&` vs `&`, separators inside quotes/templates, mixed `@put` ordering).
+2. Expand `java.*` / `Packages.*` element method matrix further (attribute
+   selector helpers such as `getElementsByAttributeValue*`, `wrap`/`unwrap`,
+   document-level mutation edge cases).
 3. Script inputs/outputs: HTML vs single element vs list vs JSON, `result`
    rebinding, string/array coercions.
-4. Timeouts, cancellation, warnings and script error surfacing.
+4. Timeouts, cancellation, warnings and script error surfacing in remaining
+   host-call paths.
 
 ## Phase D — Rule formats and pipelines
 

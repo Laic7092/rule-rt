@@ -683,3 +683,77 @@ fn js_dom_wrapper_children_has_attr_class_match_and_case_insensitive_attr() {
     );
     assert_eq!(search(data_html, &data_rule).name, "var s=1;.c{}com");
 }
+
+#[test]
+fn js_dom_document_body_and_parent_sibling_traversal_match_jsoup() {
+    let html = r#"<html><head><title>Page T</title></head><body id="main"><div id="wrap"><a id="a" class="x y">A</a><b id="b">B</b><i id="c">C</i><span id="s"> S </span></div></body></html>"#;
+    let js = r#"
+        var doc = org.jsoup.Jsoup.parse(result);
+        var b = doc.selectFirst('#b');
+        var compactDoc = org.jsoup.Jsoup.parse('<div id="x">hi</div>');
+        [
+            b.parent().attr('id'),
+            b.parent().parent().tagName(),
+            b.previousElementSibling().attr('id'),
+            b.nextElementSibling().attr('id'),
+            b.siblingElements().size(),
+            b.parents().size(),
+            b.parents().last().tagName(),
+            b.hasClass('nope'),
+            doc.body().attr('id'),
+            doc.head().tagName(),
+            doc.outerHtml() === doc.html(),
+            compactDoc.body().outerHtml(),
+            compactDoc.outerHtml().indexOf('<html><head></head><body><div id="x">hi</div></body></html>') === 0
+        ].join('|');
+    "#;
+    let rule = format!(
+        r#""name": {}"#,
+        serde_json::to_string(&format!("@js:{js}")).expect("js rule")
+    );
+    let book = search(html, &rule);
+    assert_eq!(
+        book.name,
+        "wrap|body|a|c|3|3|html|false|main|head|true|<body><div id=\"x\">hi</div></body>|true"
+    );
+}
+
+#[test]
+fn js_dom_mutations_update_document_and_build_elements_like_jsoup() {
+    let html = r#"<div id="doc"><p id="p1">one</p><img id="img" src="x"><p id="p2">two</p><div id="box" class="a"><span id="s">old</span></div></div>"#;
+    let js = r#"
+        var doc = org.jsoup.Jsoup.parse(result);
+        doc.select('img').remove();
+        doc.select('#s').text('new & <x>');
+        doc.select('#p1').before('<b id="pre">pre</b>');
+        doc.select('#p2').after('<i id="post">post</i>');
+        var box = doc.selectFirst('#box');
+        box.attr('data-k', 'v').addClass('b').removeClass('a').appendText('!');
+        var made = new Packages.org.jsoup.nodes.Element('h3')
+            .appendChild(new Packages.org.jsoup.nodes.Element('a').attr('href', '/x').text('go'))
+            .appendText(' end');
+        doc.selectFirst('#p1').replaceWith(made);
+        doc.selectFirst('#s').replaceWith('<em id="em">E</em>');
+        [
+            doc.selectFirst('#doc').children().size(),
+            doc.selectFirst('#box').attr('data-k'),
+            doc.selectFirst('#box').attr('class'),
+            doc.selectFirst('#box').text(),
+            doc.select('#img').size(),
+            doc.selectFirst('#pre').nextElementSibling().tagName(),
+            doc.selectFirst('h3').html(),
+            doc.selectFirst('#post').previousElementSibling().attr('id'),
+            doc.html().indexOf('<img') === -1,
+            doc.selectFirst('#em').text()
+        ].join('|');
+    "#;
+    let rule = format!(
+        r#""name": {}"#,
+        serde_json::to_string(&format!("@js:{js}")).expect("js rule")
+    );
+    let book = search(html, &rule);
+    assert_eq!(
+        book.name,
+        "5|v|b|E!|0|h3|<a href=\"/x\">go</a> end|p2|true|E"
+    );
+}

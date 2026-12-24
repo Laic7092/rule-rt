@@ -780,14 +780,12 @@ fn select_leaf_list<'a>(
             _ => Ok(Vec::new()),
         },
         Leaf::DirectKey(key) => match body {
-            ParsedBody::Json(value) => match value {
-                Value::Object(map) => Ok(match map.get(key) {
-                    Some(Value::Array(items)) => items.iter().map(Item::Json).collect(),
-                    Some(item) => vec![Item::Json(item)],
-                    None => Vec::new(),
-                }),
-                _ => Ok(Vec::new()),
-            },
+            ParsedBody::Json(Value::Object(map)) => Ok(match map.get(key) {
+                Some(Value::Array(items)) => items.iter().map(Item::Json).collect(),
+                Some(item) => vec![Item::Json(item)],
+                None => Vec::new(),
+            }),
+            ParsedBody::Json(_) => Ok(Vec::new()),
             ParsedBody::Html(doc) => {
                 let Ok(css) = parse_css_rule(key) else {
                     return Ok(Vec::new());

@@ -200,7 +200,7 @@ fn url_options_lenient_parsing_method_body_headers_and_encoding() {
         let request = requests
             .iter()
             .rev()
-            .find(|request| request.headers.get("x-test").is_some())
+            .find(|request| request.headers.contains_key("x-test"))
             .unwrap();
         assert_eq!(request.method, "POST");
         assert_eq!(request.body, "{\"x\":1}");

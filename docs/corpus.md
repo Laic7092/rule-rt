@@ -110,15 +110,19 @@ These are durable engine behaviors, not sample-specific results:
 - source header `proxy` is consumed internally (not sent), conflicting proxy
   entries fail; `javascript:` URLs resolve to empty
 - QuickJS sandbox for `@js:` / `<js>` / `jsLib` / `init` / `preUpdateJs` /
-  `webJs`: `java.*`, `Packages.*` shims, DOM/Jsoup methods (`children`,
-  `getElementsByClass` Jsoup `hasClass` semantics, empty-attribute
-  `hasAttr`, case-insensitive/`abs:` attr lookup, `data`, `select`,
-  `outerHtml`/`html`/`text`/`ownText`), http helpers, cookies,
-  source/book/chapter variables, cache, crypto/encoding helpers, and a bundled
-  crypto-js 4.2.0 `CryptoJS` global with OS-secure `WordArray.random`; scripts
-  run in sloppy mode like Rhino (implicit globals and `with` scopes);
-  whole-page HTML content reaches a no-prefix JS rule as a string like
-  upstream, while selected elements stay DOM wrappers
+  `webJs`: `java.*`, `Packages.*` shims, DOM/Jsoup methods (document
+  `html()`/`outerHtml()`/`body()`/`head()`, element `parent()`/`parents()`/
+  sibling traversal, `children`, `getElementsByClass` Jsoup `hasClass`
+  semantics, empty-attribute `hasAttr`, case-insensitive/`abs:` attr lookup,
+  `data`, `select`, `outerHtml`/`html`/`text`/`ownText`, and common DOM
+  mutations `remove`/`before`/`after`/`replaceWith`/`append`/`prepend`/
+  `appendText`/`text(value)`/`attr(name,value)`/`addClass`/`removeClass` plus
+  `new Element(tag)`), http helpers, cookies, source/book/chapter variables,
+  cache, crypto/encoding helpers, and a bundled crypto-js 4.2.0 `CryptoJS`
+  global with OS-secure `WordArray.random`; scripts run in sloppy mode like
+  Rhino (implicit globals and `with` scopes); whole-page HTML content reaches
+  a no-prefix JS rule as a string like upstream, while selected elements stay
+  DOM wrappers
 - JS request-header maps accept objects, JSON strings, or null; invalid JSON
   and non-map values throw catchable errors, matching upstream
   `parseJsRequestHeaders`

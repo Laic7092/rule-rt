@@ -541,11 +541,11 @@ fn form_component_already_encoded(input: &str) -> bool {
 fn form_encode_component(input: &str, mode: FormEncodeMode) -> String {
     match mode {
         FormEncodeMode::CheckAndEncode(_) if form_component_already_encoded(input) => {
-            return input.to_string();
+            input.to_string()
         }
-        FormEncodeMode::Escape => return escape_js_component(input),
+        FormEncodeMode::Escape => escape_js_component(input),
         FormEncodeMode::CheckAndEncode(encoding) | FormEncodeMode::AlwaysEncode(encoding) => {
-            return urlencoder_encode(input, encoding);
+            urlencoder_encode(input, encoding)
         }
     }
 }

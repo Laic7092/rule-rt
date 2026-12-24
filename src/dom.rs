@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use scraper::{ElementRef, Html, Node, Selector};
+use serde::Serialize;
 use serde_json::Value;
 
 #[derive(Debug)]
@@ -537,10 +538,7 @@ fn extract_inline_filters(input: &str) -> Result<(String, Vec<InlineFilter>), St
     let mut text = input.to_string();
     let mut filters = Vec::new();
     let mut from = 0usize;
-    loop {
-        let Some(found) = find_next_inline_filter(&text, from) else {
-            break;
-        };
+    while let Some(found) = find_next_inline_filter(&text, from) {
         let prefix = text[..found.start]
             .trim_end()
             .trim_end_matches(['>', '+', '~'])
@@ -619,9 +617,7 @@ fn find_next_inline_filter(text: &str, from: usize) -> Option<FoundInlineFilter>
     let bytes = text.as_bytes();
     let mut colon = from;
     while colon < bytes.len() {
-        let Some(rel) = text[colon..].find(':') else {
-            return None;
-        };
+        let rel = text[colon..].find(':')?;
         colon += rel;
         let after = colon + 1;
         let rest = &text[after..];
@@ -1162,6 +1158,155 @@ pub fn select_outer_htmls(html: &str, selector: &str) -> Vec<String> {
     elements.into_iter().map(|el| outer_html(&el)).collect()
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SelectedContext {
+    pub html: String,
+    pub parent: Option<String>,
+    pub ancestors: Vec<String>,
+    pub prev: Option<String>,
+    pub next: Option<String>,
+    pub siblings: Vec<String>,
+    pub index: Option<usize>,
+    pub path: Vec<usize>,
+}
+
+fn path_from_root(el: ElementRef<'_>, root: ElementRef<'_>) -> Option<Vec<usize>> {
+    let mut path = Vec::new();
+    let mut current = el;
+    while current != root {
+        let parent = current.parent().and_then(ElementRef::wrap)?;
+        let index = parent
+            .children()
+            .filter_map(ElementRef::wrap)
+            .position(|child| child == current)?;
+        path.push(index);
+        current = parent;
+    }
+    path.reverse();
+    Some(path)
+}
+
+fn is_descendant_or_self(el: ElementRef<'_>, root: ElementRef<'_>) -> bool {
+    let mut current = el;
+    loop {
+        if current == root {
+            return true;
+        }
+        match current.parent().and_then(ElementRef::wrap) {
+            Some(parent) => current = parent,
+            None => return false,
+        }
+    }
+}
+
+fn context_for_element(el: ElementRef<'_>, root: ElementRef<'_>) -> SelectedContext {
+    let html = outer_html(&el);
+    let mut ancestors = Vec::new();
+    let mut current = el;
+    while let Some(parent) = current.parent().and_then(ElementRef::wrap) {
+        ancestors.push(outer_html(&parent));
+        current = parent;
+    }
+    let parent = ancestors.first().cloned();
+    let (prev, next, siblings, index) =
+        if let Some(parent_el) = el.parent().and_then(ElementRef::wrap) {
+            let siblings: Vec<(ElementRef<'_>, String)> = parent_el
+                .children()
+                .filter_map(ElementRef::wrap)
+                .map(|child| (child, outer_html(&child)))
+                .collect();
+            let idx = siblings.iter().position(|(child, _)| *child == el);
+            let prev = idx
+                .and_then(|i| i.checked_sub(1))
+                .map(|i| siblings[i].1.clone());
+            let next = idx
+                .and_then(|i| siblings.get(i + 1))
+                .map(|(_, value)| value.clone());
+            let values = siblings.into_iter().map(|(_, value)| value).collect();
+            (prev, next, values, idx)
+        } else {
+            (None, None, vec![html.clone()], Some(0))
+        };
+    let path = path_from_root(el, root).unwrap_or_default();
+    SelectedContext {
+        html,
+        parent,
+        ancestors,
+        prev,
+        next,
+        siblings,
+        index,
+        path,
+    }
+}
+
+fn selected_elements<'a>(doc: &'a Html, css: &CssSelector) -> Vec<ElementRef<'a>> {
+    if css.is_current() {
+        doc.root_element()
+            .children()
+            .filter_map(ElementRef::wrap)
+            .collect()
+    } else {
+        css.select_document(doc)
+    }
+}
+
+pub fn select_outer_html_contexts(html: &str, selector: &str) -> Vec<SelectedContext> {
+    let Ok(css) = CssSelector::parse(selector) else {
+        return Vec::new();
+    };
+    let doc = parse_document(html);
+    let root = wrapper_element(html, &doc);
+    selected_elements(&doc, &css)
+        .into_iter()
+        .filter(|el| is_descendant_or_self(*el, root))
+        .map(|el| context_for_element(el, root))
+        .collect()
+}
+
+pub fn select_document_outer_html_contexts(html: &str, selector: &str) -> Vec<SelectedContext> {
+    let Ok(css) = CssSelector::parse(selector) else {
+        return Vec::new();
+    };
+    let doc = parse_document(html);
+    let root = doc.root_element();
+    selected_elements(&doc, &css)
+        .into_iter()
+        .map(|el| context_for_element(el, root))
+        .collect()
+}
+
+pub fn document_outer_html(html: &str) -> String {
+    let doc = parse_document(html);
+    serialize_document(&doc)
+}
+
+pub fn html_node_body(html: &str) -> String {
+    let doc = parse_document(html);
+    doc.root_element()
+        .children()
+        .filter_map(ElementRef::wrap)
+        .find(|el| el.value().name() == "body")
+        .map(|el| outer_html(&el))
+        .unwrap_or_default()
+}
+
+pub fn html_node_head(html: &str) -> String {
+    let doc = parse_document(html);
+    doc.root_element()
+        .children()
+        .filter_map(ElementRef::wrap)
+        .find(|el| el.value().name() == "head")
+        .map(|el| outer_html(&el))
+        .unwrap_or_default()
+}
+
+pub fn html_node_has_class(html: &str, class_name: &str) -> bool {
+    let doc = parse_document(html);
+    let first = wrapper_element(html, &doc);
+    jsoup_has_class(first, class_name)
+}
+
 pub fn split_top_level_elements(html: &str) -> Vec<String> {
     let fragment = parse_fragment(html);
     let root = fragment.root_element();
@@ -1208,17 +1353,40 @@ pub fn html_node_text(html: &str) -> String {
     element_text(&root)
 }
 
+fn wrapper_element<'a>(html: &str, doc: &'a Html) -> ElementRef<'a> {
+    let lower = html.trim_start().to_ascii_lowercase();
+    if lower.starts_with("<html") || lower.starts_with("<!doctype") {
+        return doc.root_element();
+    }
+    if lower.starts_with("<body") {
+        let root = content_root(doc);
+        if root.value().name() == "body" {
+            return root;
+        }
+    }
+    if lower.starts_with("<head") {
+        if let Some(head) = doc
+            .root_element()
+            .children()
+            .filter_map(ElementRef::wrap)
+            .find(|el| el.value().name() == "head")
+        {
+            return head;
+        }
+    }
+    let root = content_root(doc);
+    root.children().find_map(ElementRef::wrap).unwrap_or(root)
+}
+
 pub fn html_node_own_text(html: &str) -> String {
     let doc = parse_document(html);
-    let root = content_root(&doc);
-    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    let first = wrapper_element(html, &doc);
     own_text(&first)
 }
 
 pub fn html_node_inner(html: &str) -> String {
     let doc = parse_document(html);
-    let root = content_root(&doc);
-    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    let first = wrapper_element(html, &doc);
     inner_html(&first)
 }
 
@@ -1231,8 +1399,7 @@ fn element_attr<'a>(el: &ElementRef<'a>, name: &str) -> Option<&'a str> {
 
 pub fn html_node_attr(html: &str, name: &str) -> String {
     let doc = parse_document(html);
-    let root = content_root(&doc);
-    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    let first = wrapper_element(html, &doc);
     if let Some(abs_attr) = name.strip_prefix("abs:") {
         return resolve_abs_attribute(&first, abs_attr).unwrap_or_default();
     }
@@ -1241,15 +1408,13 @@ pub fn html_node_attr(html: &str, name: &str) -> String {
 
 pub fn html_node_has_attr(html: &str, name: &str) -> bool {
     let doc = parse_document(html);
-    let root = content_root(&doc);
-    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    let first = wrapper_element(html, &doc);
     element_attr(&first, name).is_some()
 }
 
 pub fn html_node_children(html: &str) -> Vec<String> {
     let doc = parse_document(html);
-    let root = content_root(&doc);
-    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    let first = wrapper_element(html, &doc);
     first
         .children()
         .filter_map(ElementRef::wrap)
@@ -1259,8 +1424,7 @@ pub fn html_node_children(html: &str) -> Vec<String> {
 
 pub fn html_node_get_elements_by_class(html: &str, class_name: &str) -> Vec<String> {
     let doc = parse_document(html);
-    let root = content_root(&doc);
-    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    let first = wrapper_element(html, &doc);
     let mut matches = Vec::new();
     collect_by_jsoup_class(first, class_name, &mut matches);
     matches
@@ -1271,8 +1435,7 @@ pub fn html_node_get_elements_by_class(html: &str, class_name: &str) -> Vec<Stri
 
 pub fn html_node_tag(html: &str) -> String {
     let doc = parse_document(html);
-    let root = content_root(&doc);
-    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    let first = wrapper_element(html, &doc);
     first.value().name().to_string()
 }
 
@@ -1308,8 +1471,7 @@ fn collect_element_data(el: ElementRef<'_>, out: &mut String) {
 
 pub fn html_node_data(html: &str) -> String {
     let doc = parse_document(html);
-    let root = content_root(&doc);
-    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    let first = wrapper_element(html, &doc);
     let mut out = String::new();
     collect_element_data(first, &mut out);
     out
@@ -1571,11 +1733,7 @@ fn write_element(el: ElementRef<'_>, out: &mut String, skip_script_style: bool) 
     out.push_str(name);
     // scraper stores attributes in a hash map; sort them so serialization is
     // deterministic. Jsoup preserves source order, which scraper does not keep.
-    let mut attrs: Vec<(&str, &str)> = el
-        .value()
-        .attrs()
-        .map(|(key, value)| (key, value))
-        .collect();
+    let mut attrs: Vec<(&str, &str)> = el.value().attrs().collect();
     attrs.sort_by(|left, right| left.0.cmp(right.0));
     for (key, value) in attrs {
         out.push(' ');
@@ -1640,6 +1798,311 @@ fn is_void_element(name: &str) -> bool {
             | "track"
             | "wbr"
     )
+}
+
+enum AttrEdit<'a> {
+    None,
+    Set(&'a str, &'a str),
+    Remove(&'a str),
+    AddClass(&'a str),
+    RemoveClass(&'a str),
+}
+
+fn edited_attrs(el: ElementRef<'_>, edit: AttrEdit<'_>) -> Vec<(String, String)> {
+    let mut attrs: Vec<(String, String)> = el
+        .value()
+        .attrs()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    match edit {
+        AttrEdit::None => {}
+        AttrEdit::Set(name, value) => {
+            if let Some(existing) = attrs
+                .iter_mut()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            {
+                existing.0 = name.to_string();
+                existing.1 = value.to_string();
+            } else {
+                attrs.push((name.to_string(), value.to_string()));
+            }
+        }
+        AttrEdit::Remove(name) => {
+            attrs.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+        }
+        AttrEdit::AddClass(classes) => {
+            let current = attrs
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("class"))
+                .map(|(_, value)| value.trim().to_string())
+                .unwrap_or_default();
+            let addition = classes.trim();
+            if !addition.is_empty() {
+                let combined = if current.is_empty() {
+                    addition.to_string()
+                } else {
+                    let mut tokens: Vec<&str> = current.split_whitespace().collect();
+                    for token in addition.split_whitespace() {
+                        if !tokens.contains(&token) {
+                            tokens.push(token);
+                        }
+                    }
+                    tokens.join(" ")
+                };
+                if let Some(existing) = attrs
+                    .iter_mut()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("class"))
+                {
+                    existing.0 = "class".to_string();
+                    existing.1 = combined;
+                } else {
+                    attrs.push(("class".to_string(), combined));
+                }
+            }
+        }
+        AttrEdit::RemoveClass(classes) => {
+            let remove: Vec<&str> = classes.split_whitespace().collect();
+            if let Some(existing) = attrs
+                .iter_mut()
+                .find(|(key, _)| key.eq_ignore_ascii_case("class"))
+            {
+                let kept: Vec<&str> = existing
+                    .1
+                    .split_whitespace()
+                    .filter(|token| !remove.contains(token))
+                    .collect();
+                existing.0 = "class".to_string();
+                existing.1 = kept.join(" ");
+            }
+        }
+    }
+    attrs.sort_by(|left, right| left.0.cmp(&right.0));
+    attrs
+}
+
+fn write_open_tag(el: ElementRef<'_>, edit: AttrEdit<'_>, out: &mut String) {
+    let name = el.value().name();
+    out.push('<');
+    out.push_str(name);
+    for (key, value) in edited_attrs(el, edit) {
+        out.push(' ');
+        out.push_str(&key);
+        if !should_collapse_attribute(&key, &value) {
+            out.push_str("=\"");
+            escape_html_attr(&value, out);
+            out.push('"');
+        }
+    }
+    out.push('>');
+}
+
+fn write_close_tag(name: &str, out: &mut String) {
+    out.push_str("</");
+    out.push_str(name);
+    out.push('>');
+}
+
+fn write_element_with_mutation(
+    el: ElementRef<'_>,
+    path: &[usize],
+    op: &str,
+    name: &str,
+    value: &str,
+    out: &mut String,
+) -> bool {
+    if !path.is_empty() {
+        let tag = el.value().name();
+        out.push('<');
+        out.push_str(tag);
+        let mut attrs: Vec<(&str, &str)> = el.value().attrs().collect();
+        attrs.sort_by(|left, right| left.0.cmp(right.0));
+        for (key, value) in attrs {
+            out.push(' ');
+            out.push_str(key);
+            if !should_collapse_attribute(key, value) {
+                out.push_str("=\"");
+                escape_html_attr(value, out);
+                out.push('"');
+            }
+        }
+        out.push('>');
+        if is_void_element(tag) {
+            return false;
+        }
+        if tag == "script" || tag == "style" {
+            for child in el.children() {
+                if let Some(text) = child.value().as_text() {
+                    out.push_str(&text.text);
+                }
+            }
+            write_close_tag(tag, out);
+            return false;
+        }
+        let mut found = false;
+        let mut child_element_index = 0usize;
+        for child in el.children() {
+            match child.value() {
+                Node::Text(text) => escape_html_text(&text.text, out),
+                Node::Comment(comment) => {
+                    out.push_str("<!--");
+                    out.push_str(&comment.comment);
+                    out.push_str("-->");
+                }
+                Node::Element(_) => {
+                    if let Some(child_el) = ElementRef::wrap(child) {
+                        if !found && child_element_index == path[0] {
+                            found = write_element_with_mutation(
+                                child_el,
+                                &path[1..],
+                                op,
+                                name,
+                                value,
+                                out,
+                            );
+                        } else {
+                            write_element(child_el, out, false);
+                        }
+                        child_element_index += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        write_close_tag(tag, out);
+        return found;
+    }
+    let tag = el.value().name();
+    match op {
+        "remove" => true,
+        "before" => {
+            out.push_str(value);
+            write_element(el, out, false);
+            true
+        }
+        "after" => {
+            write_element(el, out, false);
+            out.push_str(value);
+            true
+        }
+        "replaceWith" | "replace_with" => {
+            out.push_str(value);
+            true
+        }
+        "attr" => {
+            write_open_tag(el, AttrEdit::Set(name, value), out);
+            if !is_void_element(tag) {
+                write_children(el, out, false);
+                write_close_tag(tag, out);
+            }
+            true
+        }
+        "removeAttr" | "remove_attr" => {
+            write_open_tag(el, AttrEdit::Remove(name), out);
+            if !is_void_element(tag) {
+                write_children(el, out, false);
+                write_close_tag(tag, out);
+            }
+            true
+        }
+        "addClass" => {
+            write_open_tag(el, AttrEdit::AddClass(value), out);
+            if !is_void_element(tag) {
+                write_children(el, out, false);
+                write_close_tag(tag, out);
+            }
+            true
+        }
+        "removeClass" => {
+            write_open_tag(el, AttrEdit::RemoveClass(value), out);
+            if !is_void_element(tag) {
+                write_children(el, out, false);
+                write_close_tag(tag, out);
+            }
+            true
+        }
+        "text" => {
+            write_open_tag(el, AttrEdit::None, out);
+            if !is_void_element(tag) {
+                escape_html_text(value, out);
+                write_close_tag(tag, out);
+            }
+            true
+        }
+        "html" => {
+            write_open_tag(el, AttrEdit::None, out);
+            if !is_void_element(tag) {
+                out.push_str(value);
+                write_close_tag(tag, out);
+            }
+            true
+        }
+        "empty" => {
+            write_open_tag(el, AttrEdit::None, out);
+            if !is_void_element(tag) {
+                write_close_tag(tag, out);
+            }
+            true
+        }
+        "append" | "appendChild" => {
+            write_open_tag(el, AttrEdit::None, out);
+            if !is_void_element(tag) {
+                write_children(el, out, false);
+                out.push_str(value);
+                write_close_tag(tag, out);
+            }
+            true
+        }
+        "appendText" => {
+            write_open_tag(el, AttrEdit::None, out);
+            if !is_void_element(tag) {
+                write_children(el, out, false);
+                escape_html_text(value, out);
+                write_close_tag(tag, out);
+            }
+            true
+        }
+        "prepend" => {
+            write_open_tag(el, AttrEdit::None, out);
+            if !is_void_element(tag) {
+                out.push_str(value);
+                write_children(el, out, false);
+                write_close_tag(tag, out);
+            }
+            true
+        }
+        "prependText" => {
+            write_open_tag(el, AttrEdit::None, out);
+            if !is_void_element(tag) {
+                escape_html_text(value, out);
+                write_children(el, out, false);
+                write_close_tag(tag, out);
+            }
+            true
+        }
+        _ => {
+            write_element(el, out, false);
+            true
+        }
+    }
+}
+
+pub fn mutate_element_html(
+    root_html: &str,
+    document_mode: bool,
+    path: &[usize],
+    op: &str,
+    name: &str,
+    value: &str,
+) -> Option<String> {
+    let doc = parse_document(root_html);
+    let root = if document_mode {
+        doc.root_element()
+    } else {
+        wrapper_element(root_html, &doc)
+    };
+    let mut out = String::new();
+    let found = write_element_with_mutation(root, path, op, name, value, &mut out);
+    found.then_some(out)
 }
 
 pub fn extract_element(el: &ElementRef<'_>, extractor: &str) -> Option<String> {

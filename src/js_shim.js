@@ -131,26 +131,153 @@
   SymmetricCrypto.prototype.decryptStr = function (data) { return this.__run('dec', data, 'auto'); };
   SymmetricCrypto.prototype.setIv = function (iv) { this.__iv = iv; return this; };
 
-  function JsElement(html) {
+  function JsElement(html, context) {
     this.__html = String(html == null ? '' : html);
+    this.__ctx = context || null;
+    this.__isDocument = false;
+    this.__owner = this;
+    this.__path = [];
   }
   JsElement.prototype.__isElement = true;
   JsElement.prototype.select = function (selector) {
-    var arr = parseJson(N.select(this.__html, String(selector)), []);
-    return new JsElements(arr);
+    var contexts = parseJson(
+      N[this.__isDocument ? 'selectDocumentContext' : 'selectContext'](
+        this.__html, String(selector)
+      ), []
+    );
+    var out = [];
+    var owner = this.__isDocument ? this : (this.__owner || this);
+    var prefix = this.__isDocument ? [] : (this.__path || []);
+    for (var i = 0; i < contexts.length; i++) {
+      var item = contexts[i];
+      var el = new JsElement(item.html, item);
+      el.__owner = owner;
+      el.__path = prefix.concat(item.path || []);
+      out.push(el);
+    }
+    return new JsElements(out);
   };
   JsElement.prototype.selectFirst = function (selector) {
     return this.select(selector).first();
   };
-  JsElement.prototype.text = function () { return N.text(this.__html); };
+  JsElement.prototype.__mutate = function (op, name, value) {
+    var owner = this.__owner || this;
+    var result = N.mutate(
+      owner.__html,
+      !!owner.__isDocument,
+      JSON.stringify(this.__path || []),
+      String(op),
+      name == null ? '' : String(name),
+      value == null ? '' : String(value)
+    );
+    if (result == null) return false;
+    owner.__html = String(result);
+    if (owner === this) {
+      this.__html = String(result);
+    } else if (op === 'remove') {
+      this.__html = '';
+    }
+    return true;
+  };
+  JsElement.prototype.text = function (text) {
+    if (arguments.length > 0) {
+      this.__mutate('text', '', text);
+      return this;
+    }
+    return N.text(this.__html);
+  };
   JsElement.prototype.ownText = function () { return N.ownText(this.__html); };
-  JsElement.prototype.html = function () { return N.innerHtml(this.__html); };
-  JsElement.prototype.outerHtml = function () { return this.__html; };
+  JsElement.prototype.html = function (html) {
+    if (arguments.length > 0) {
+      this.__mutate('html', '', html);
+      return this;
+    }
+    return this.__isDocument ? N.documentHtml(this.__html) : N.innerHtml(this.__html);
+  };
+  JsElement.prototype.outerHtml = function () {
+    return this.__isDocument ? N.documentHtml(this.__html) : this.__html;
+  };
+  JsElement.prototype.body = function () {
+    if (this.__isDocument) {
+      var body = this.select('body').first();
+      if (body) return body;
+    }
+    return new JsElement(N.body(this.__html));
+  };
+  JsElement.prototype.head = function () {
+    if (this.__isDocument) {
+      var head = this.select('head').first();
+      if (head) return head;
+    }
+    return new JsElement(N.head(this.__html));
+  };
   JsElement.prototype.data = function () { return N.data(this.__html); };
-  JsElement.prototype.attr = function (name) {
-    if (arguments.length > 1) return this;
-    var value = N.attr(this.__html, String(name));
-    return value == null ? '' : String(value);
+  JsElement.prototype.attr = function (name, value) {
+    if (arguments.length > 1) {
+      this.__mutate('attr', String(name), value);
+      return this;
+    }
+    var result = N.attr(this.__html, String(name));
+    return result == null ? '' : String(result);
+  };
+  JsElement.prototype.removeAttr = function (name) {
+    this.__mutate('removeAttr', String(name), '');
+    return this;
+  };
+  JsElement.prototype.addClass = function (cls) {
+    this.__mutate('addClass', '', cls);
+    return this;
+  };
+  JsElement.prototype.removeClass = function (cls) {
+    this.__mutate('removeClass', '', cls);
+    return this;
+  };
+  JsElement.prototype.toggleClass = function (cls) {
+    if (this.hasClass(String(cls).split(/\s+/)[0] || '')) this.removeClass(cls);
+    else this.addClass(cls);
+    return this;
+  };
+  JsElement.prototype.remove = function () {
+    this.__mutate('remove', '', '');
+    return this;
+  };
+  JsElement.prototype.empty = function () {
+    this.__mutate('empty', '', '');
+    return this;
+  };
+  JsElement.prototype.before = function (html) {
+    this.__mutate('before', '', html);
+    return this;
+  };
+  JsElement.prototype.after = function (html) {
+    this.__mutate('after', '', html);
+    return this;
+  };
+  JsElement.prototype.replaceWith = function (html) {
+    if (html && html.__html !== undefined) html = html.__html;
+    this.__mutate('replaceWith', '', html);
+    return this;
+  };
+  JsElement.prototype.append = function (html) {
+    if (html && html.__html !== undefined) html = html.__html;
+    this.__mutate('append', '', html);
+    return this;
+  };
+  JsElement.prototype.appendChild = function (child) {
+    return this.append(child);
+  };
+  JsElement.prototype.appendText = function (text) {
+    this.__mutate('appendText', '', text);
+    return this;
+  };
+  JsElement.prototype.prepend = function (html) {
+    if (html && html.__html !== undefined) html = html.__html;
+    this.__mutate('prepend', '', html);
+    return this;
+  };
+  JsElement.prototype.prependText = function (text) {
+    this.__mutate('prependText', '', text);
+    return this;
   };
   JsElement.prototype.hasAttr = function (name) {
     return !!N.hasAttr(this.__html, String(name));
@@ -161,6 +288,99 @@
   JsElement.prototype.title = function () { return N.title(this.__html); };
   JsElement.prototype.children = function () {
     return new JsElements(parseJson(N.children(this.__html), []));
+  };
+  JsElement.prototype.hasClass = function (cls) {
+    return !!N.hasClass(this.__html, String(cls));
+  };
+  JsElement.prototype.parent = function () {
+    var ctx = this.__ctx;
+    if (!ctx || !ctx.parent) return null;
+    var ancestors = ctx.ancestors || [];
+    var parentCtx = {
+      html: ctx.parent,
+      parent: ancestors.length > 1 ? ancestors[1] : null,
+      ancestors: ancestors.slice(1)
+    };
+    var el = new JsElement(ctx.parent, parentCtx);
+    el.__owner = this.__owner || this;
+    var path = (this.__path || []).slice(0, -1);
+    if ((this.__path || []).length === 0) {
+      el = new JsElement(ctx.parent, parentCtx);
+      el.__owner = el;
+      el.__path = [];
+      return el;
+    }
+    el.__path = path;
+    return el;
+  };
+  JsElement.prototype.parents = function () {
+    var out = [];
+    var ancestors = (this.__ctx && this.__ctx.ancestors) || [];
+    var owner = this.__owner || this;
+    var basePath = (this.__path || []).slice(0, -1);
+    for (var i = 0; i < ancestors.length; i++) {
+      var item = new JsElement(ancestors[i], {
+        html: ancestors[i],
+        parent: i + 1 < ancestors.length ? ancestors[i + 1] : null,
+        ancestors: ancestors.slice(i + 1)
+      });
+      item.__owner = owner;
+      item.__path = basePath.slice(0, Math.max(0, basePath.length - i));
+      out.push(item);
+    }
+    return new JsElements(out);
+  };
+  JsElement.prototype.__sibling = function (offset) {
+    var ctx = this.__ctx;
+    if (!ctx || !ctx.siblings || ctx.index == null) return null;
+    var i = ctx.index + offset;
+    if (i < 0 || i >= ctx.siblings.length) return null;
+    var el = new JsElement(ctx.siblings[i], {
+      html: ctx.siblings[i],
+      parent: ctx.parent == null ? null : ctx.parent,
+      ancestors: ctx.ancestors || [],
+      siblings: ctx.siblings,
+      index: i
+    });
+    el.__owner = this.__owner || this;
+    if ((this.__path || []).length > 0) {
+      var path = this.__path.slice(0, -1);
+      path.push(i);
+      el.__path = path;
+    }
+    return el;
+  };
+  JsElement.prototype.previousElementSibling = function () { return this.__sibling(-1); };
+  JsElement.prototype.nextElementSibling = function () { return this.__sibling(1); };
+  JsElement.prototype.firstElementSibling = function () {
+    var ctx = this.__ctx;
+    if (!ctx || !ctx.siblings || !ctx.siblings.length) return null;
+    return new JsElement(ctx.siblings[0], {
+      html: ctx.siblings[0], parent: ctx.parent, ancestors: ctx.ancestors || [],
+      siblings: ctx.siblings, index: 0
+    });
+  };
+  JsElement.prototype.lastElementSibling = function () {
+    var ctx = this.__ctx;
+    if (!ctx || !ctx.siblings || !ctx.siblings.length) return null;
+    var i = ctx.siblings.length - 1;
+    return new JsElement(ctx.siblings[i], {
+      html: ctx.siblings[i], parent: ctx.parent, ancestors: ctx.ancestors || [],
+      siblings: ctx.siblings, index: i
+    });
+  };
+  JsElement.prototype.siblingElements = function () {
+    var ctx = this.__ctx;
+    var out = [];
+    if (!ctx || !ctx.siblings) return new JsElements(out);
+    for (var i = 0; i < ctx.siblings.length; i++) {
+      if (i === ctx.index) continue;
+      out.push(new JsElement(ctx.siblings[i], {
+        html: ctx.siblings[i], parent: ctx.parent, ancestors: ctx.ancestors || [],
+        siblings: ctx.siblings, index: i
+      }));
+    }
+    return new JsElements(out);
   };
   JsElement.prototype.getElementsByTag = function (tag) { return this.select(String(tag)); };
   JsElement.prototype.getElementsByClass = function (cls) {
@@ -230,8 +450,8 @@
   JsElements.prototype.select = function (selector) {
     var out = [];
     for (var i = 0; i < this.length; i++) {
-      var arr = parseJson(N.select(this[i].__html, String(selector)), []);
-      for (var j = 0; j < arr.length; j++) out.push(arr[j]);
+      var selected = this[i].select(selector);
+      for (var j = 0; j < selected.length; j++) out.push(selected[j]);
     }
     return new JsElements(out);
   };
@@ -314,6 +534,61 @@
     if (start < 0) start = Math.max(this.length + start, 0);
     for (var i = start; i < this.length; i++) if (this[i] === item) return i;
     return -1;
+  };
+  JsElements.prototype.__mutateAll = function (op, name, value) {
+    var items = [];
+    for (var i = 0; i < this.length; i++) items.push(this[i]);
+    items.sort(function (a, b) {
+      var pa = a.__path || [], pb = b.__path || [];
+      for (var i = 0; i < Math.min(pa.length, pb.length); i++) {
+        if (pa[i] !== pb[i]) return pb[i] - pa[i];
+      }
+      return pb.length - pa.length;
+    });
+    for (var j = 0; j < items.length; j++) items[j].__mutate(op, name, value);
+    return this;
+  };
+  JsElements.prototype.attr = function (name, value) {
+    if (arguments.length > 1) return this.__mutateAll('attr', String(name), value);
+    for (var i = 0; i < this.length; i++) {
+      var v = this[i].attr(name);
+      if (v) return v;
+    }
+    return this.length ? this[0].attr(name) : '';
+  };
+  JsElements.prototype.removeAttr = function (name) {
+    return this.__mutateAll('removeAttr', String(name), '');
+  };
+  JsElements.prototype.addClass = function (cls) {
+    return this.__mutateAll('addClass', '', cls);
+  };
+  JsElements.prototype.removeClass = function (cls) {
+    return this.__mutateAll('removeClass', '', cls);
+  };
+  JsElements.prototype.remove = function () { return this.__mutateAll('remove', '', ''); };
+  JsElements.prototype.empty = function () { return this.__mutateAll('empty', '', ''); };
+  JsElements.prototype.before = function (html) { return this.__mutateAll('before', '', html); };
+  JsElements.prototype.after = function (html) { return this.__mutateAll('after', '', html); };
+  JsElements.prototype.replaceWith = function (html) {
+    if (html && html.__html !== undefined) html = html.__html;
+    return this.__mutateAll('replaceWith', '', html);
+  };
+  JsElements.prototype.append = function (html) { return this.__mutateAll('append', '', html); };
+  JsElements.prototype.appendText = function (text) { return this.__mutateAll('appendText', '', text); };
+  JsElements.prototype.prepend = function (html) { return this.__mutateAll('prepend', '', html); };
+  JsElements.prototype.text = function (text) {
+    if (arguments.length > 0) return this.__mutateAll('text', '', text);
+    var out = [];
+    for (var i = 0; i < this.length; i++) {
+      var t = String(this[i].text() || '');
+      if (t) out.push(t);
+    }
+    return out.join(' ');
+  };
+  JsElements.prototype.html = function (html) {
+    if (arguments.length > 0) return this.__mutateAll('html', '', html);
+    var el = this.first();
+    return el ? el.html() : '';
   };
   JsElements.prototype.toString = function () { return this.outerHtml(); };
   JsElements.prototype.__toOutput = function () { return this.outerHtml(); };
@@ -1233,8 +1508,16 @@
     org: {
       jsoup: {
         Jsoup: {
-          parse: function (html) { return new JsElement(String(html == null ? '' : html)); },
-          parseBodyFragment: function (html) { return new JsElement(String(html == null ? '' : html)); },
+          parse: function (html) {
+            var doc = new JsElement(String(html == null ? '' : html));
+            doc.__isDocument = true;
+            return doc;
+          },
+          parseBodyFragment: function (html) {
+            var doc = new JsElement(String(html == null ? '' : html));
+            doc.__isDocument = true;
+            return doc;
+          },
           connect: function (url) {
             var conn = new HttpConn(String(url));
             var wrapper = {
@@ -1262,7 +1545,12 @@
   Packages.android.util.Base64 = Base64Class;
   Packages.java.nio = java.nio;
   Packages.java.security = {};
-  Packages.org.jsoup.nodes = { Element: JsElement, Document: JsElement, Elements: JsElements };
+  function JsoupElement(tag) {
+    var name = String(tag == null ? '' : tag).replace(/[^A-Za-z0-9:_-]/g, '');
+    return new JsElement('<' + name + '></' + name + '>');
+  }
+  JsoupElement.prototype = JsElement.prototype;
+  Packages.org.jsoup.nodes = { Element: JsoupElement, Document: JsElement, Elements: JsElements };
   Packages.org.jsoup.select = { Elements: JsElements };
   Packages.com = {
     jayway: {

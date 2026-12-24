@@ -823,6 +823,81 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
 
     native
         .set(
+            "selectContext",
+            Function::new(ctx.clone(), |html: String, selector: String| -> String {
+                let contexts = dom::select_outer_html_contexts(&html, &selector);
+                serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "selectDocumentContext",
+            Function::new(ctx.clone(), |html: String, selector: String| -> String {
+                let contexts = dom::select_document_outer_html_contexts(&html, &selector);
+                serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "mutate",
+            Function::new(
+                ctx.clone(),
+                |html: String,
+                 document_mode: bool,
+                 path: String,
+                 op: String,
+                 name: String,
+                 value: String|
+                 -> Option<String> {
+                    let path: Vec<usize> = serde_json::from_str(&path).ok()?;
+                    dom::mutate_element_html(&html, document_mode, &path, &op, &name, &value)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "documentHtml",
+            Function::new(ctx.clone(), |html: String| -> String {
+                dom::document_outer_html(&html)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "body",
+            Function::new(ctx.clone(), |html: String| -> String {
+                dom::html_node_body(&html)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "head",
+            Function::new(ctx.clone(), |html: String| -> String {
+                dom::html_node_head(&html)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "hasClass",
+            Function::new(ctx.clone(), |html: String, class_name: String| -> bool {
+                dom::html_node_has_class(&html, &class_name)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
             "select",
             Function::new(ctx.clone(), |html: String, selector: String| -> String {
                 let values = dom::select_outer_htmls(&html, &selector);

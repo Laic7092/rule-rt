@@ -310,9 +310,7 @@ impl TaskBroker {
             {
                 return state.events.remove(index);
             }
-            let Some(deadline) = deadline else {
-                return None;
-            };
+            let deadline = deadline?;
             let now = Instant::now();
             if now >= deadline {
                 return None;

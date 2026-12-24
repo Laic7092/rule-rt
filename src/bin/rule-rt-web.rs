@@ -21,8 +21,8 @@ use serde_json::{json, Value};
 const INDEX_HTML: &str = include_str!("web_ui.html");
 
 enum Active {
-    Book(rule_rt::CompiledSource),
-    Rss(rule_rt::CompiledRssSource),
+    Book(Box<rule_rt::CompiledSource>),
+    Rss(Box<rule_rt::CompiledRssSource>),
 }
 
 struct State {
@@ -118,10 +118,20 @@ fn read_request(mut stream: TcpStream) -> std::io::Result<Request> {
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_length);
-    Ok(Request { method, path, headers, body })
+    Ok(Request {
+        method,
+        path,
+        headers,
+        body,
+    })
 }
 
-fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
@@ -211,27 +221,42 @@ fn header_value<'a>(headers: &'a [(String, String)], key: &str) -> Option<&'a st
 }
 
 fn json_response(stream: &mut TcpStream, value: Value) {
-    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"serialize\"}".to_vec());
+    let body = serde_json::to_vec(&value)
+        .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"serialize\"}".to_vec());
     let _ = respond(stream, "200 OK", "application/json; charset=utf-8", &body);
 }
 
 fn handle(mut stream: TcpStream, state: &Shared) -> std::io::Result<()> {
     let request = read_request(stream.try_clone()?)?;
     if request.method == "GET" && (request.path == "/" || request.path == "/index.html") {
-        return respond(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes());
+        return respond(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            INDEX_HTML.as_bytes(),
+        );
     }
-    if request.method == "GET" && (request.path == "/media" || request.path.starts_with("/media?")) {
-        let (_, query) = request.path.split_once('?').unwrap_or((request.path.as_str(), ""));
+    if request.method == "GET" && (request.path == "/media" || request.path.starts_with("/media?"))
+    {
+        let (_, query) = request
+            .path
+            .split_once('?')
+            .unwrap_or((request.path.as_str(), ""));
         let params = parse_query(query);
         let result = media_proxy(&params, &request.headers, state);
         return match result {
-            Ok((status, headers, body)) => respond_with_headers(&mut stream, &status, &headers, &body),
+            Ok((status, headers, body)) => {
+                respond_with_headers(&mut stream, &status, &headers, &body)
+            }
             Err(error) => {
                 let body = format!("media proxy error: {error}");
                 respond_with_headers(
                     &mut stream,
                     "502 Bad Gateway",
-                    &[("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())],
+                    &[(
+                        "Content-Type".to_string(),
+                        "text/plain; charset=utf-8".to_string(),
+                    )],
                     body.as_bytes(),
                 )
             }
@@ -243,7 +268,10 @@ fn handle(mut stream: TcpStream, state: &Shared) -> std::io::Result<()> {
     let payload: Value = match serde_json::from_slice(&request.body) {
         Ok(value) => value,
         Err(error) => {
-            json_response(&mut stream, json!({"ok": false, "error": format!("invalid JSON: {error}")}));
+            json_response(
+                &mut stream,
+                json!({"ok": false, "error": format!("invalid JSON: {error}")}),
+            );
             return Ok(());
         }
     };
@@ -255,11 +283,13 @@ fn handle(mut stream: TcpStream, state: &Shared) -> std::io::Result<()> {
     Ok(())
 }
 
+type MediaProxyResult = Result<(String, Vec<(String, String)>, Vec<u8>), String>;
+
 fn media_proxy(
     params: &[(String, String)],
     request_headers: &[(String, String)],
     state: &Shared,
-) -> Result<(String, Vec<(String, String)>, Vec<u8>), String> {
+) -> MediaProxyResult {
     let url = query_param(params, "url")
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -287,11 +317,15 @@ fn media_proxy(
         let options = serde_json::json!({"headers": Value::Object(extra)});
         format!("{url},{}", options)
     };
-    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    let guard = state
+        .lock()
+        .map_err(|_| "state lock poisoned".to_string())?;
     let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
         return Err("active source is not a book source".to_string());
     };
-    let fetched = source.fetch_bytes(&combined).map_err(|error| error.to_string())?;
+    let fetched = source
+        .fetch_bytes(&combined)
+        .map_err(|error| error.to_string())?;
     let status = match fetched.status {
         200 => "200 OK".to_string(),
         206 => "206 Partial Content".to_string(),
@@ -321,7 +355,10 @@ fn media_proxy(
             }
         }
     }
-    if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
         headers.push((
             "Content-Type".to_string(),
             "application/octet-stream".to_string(),
@@ -411,14 +448,19 @@ fn dispatch(path: &str, payload: &Value, state: &Shared) -> Result<Value, String
     match path {
         "/api/book/load" => {
             let raw = field_str(payload, "raw")?;
-            let source = engine()?.compile_json(raw).map_err(|error| error.to_string())?;
-            let report = serde_json::to_value(source.report()).map_err(|error| error.to_string())?;
+            let source = engine()?
+                .compile_json(raw)
+                .map_err(|error| error.to_string())?;
+            let report =
+                serde_json::to_value(source.report()).map_err(|error| error.to_string())?;
             let name = source.source().book_source_name.clone();
             let url = source.source().book_source_url.clone();
             let kind = source.source_type();
             let media_config = source.media_config();
-            let mut guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            guard.active = Some(Active::Book(source));
+            let mut guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            guard.active = Some(Active::Book(Box::new(source)));
             Ok(json!({
                 "name": name,
                 "url": url,
@@ -429,25 +471,37 @@ fn dispatch(path: &str, payload: &Value, state: &Shared) -> Result<Value, String
         }
         "/api/rss/load" => {
             let raw = field_str(payload, "raw")?;
-            let source = engine()?.compile_rss_json(raw).map_err(|error| error.to_string())?;
-            let report = serde_json::to_value(source.report()).map_err(|error| error.to_string())?;
+            let source = engine()?
+                .compile_rss_json(raw)
+                .map_err(|error| error.to_string())?;
+            let report =
+                serde_json::to_value(source.report()).map_err(|error| error.to_string())?;
             let name = source.source().source_name.clone();
             let url = source.source().source_url.clone();
-            let mut guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            guard.active = Some(Active::Rss(source));
+            let mut guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            guard.active = Some(Active::Rss(Box::new(source)));
             Ok(json!({"name": name, "url": url, "report": report}))
         }
         "/api/book/media_config" => {
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")?
+            else {
                 return Err("active source is not a book source".to_string());
             };
             to_value(source.media_config())
         }
         "/api/book/download" => {
-            let book: Book = parse_json(payload.get("book").cloned().unwrap_or(Value::Null), "book")?;
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+            let book: Book =
+                parse_json(payload.get("book").cloned().unwrap_or(Value::Null), "book")?;
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")?
+            else {
                 return Err("active source is not a book source".to_string());
             };
             source
@@ -458,70 +512,137 @@ fn dispatch(path: &str, payload: &Value, state: &Shared) -> Result<Value, String
         "/api/book/search" => {
             let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
             let page = field_i32(payload, "page", 1);
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")?
+            else {
                 return Err("active source is not a book source".to_string());
             };
-            source.search(key, page).map_err(|error| error.to_string()).and_then(to_value)
+            source
+                .search(key, page)
+                .map_err(|error| error.to_string())
+                .and_then(to_value)
         }
         "/api/book/explore_entries" => {
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")?
+            else {
                 return Err("active source is not a book source".to_string());
             };
-            source.explore_entries().map_err(|error| error.to_string()).and_then(to_value)
+            source
+                .explore_entries()
+                .map_err(|error| error.to_string())
+                .and_then(to_value)
         }
         "/api/book/explore" => {
-            let entry: ExploreEntry = parse_json(payload.get("entry").cloned().unwrap_or(Value::Null), "entry")?;
+            let entry: ExploreEntry = parse_json(
+                payload.get("entry").cloned().unwrap_or(Value::Null),
+                "entry",
+            )?;
             let page = field_i32(payload, "page", 1);
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")?
+            else {
                 return Err("active source is not a book source".to_string());
             };
-            source.explore(&entry, page).map_err(|error| error.to_string()).and_then(to_value)
+            source
+                .explore(&entry, page)
+                .map_err(|error| error.to_string())
+                .and_then(to_value)
         }
         "/api/book/info" => {
             let book_url = field_str(payload, "bookUrl")?;
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")?
+            else {
                 return Err("active source is not a book source".to_string());
             };
-            source.info(book_url).map_err(|error| error.to_string()).and_then(to_value)
+            source
+                .info(book_url)
+                .map_err(|error| error.to_string())
+                .and_then(to_value)
         }
         "/api/book/toc" => {
-            let book: Book = parse_json(payload.get("book").cloned().unwrap_or(Value::Null), "book")?;
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+            let book: Book =
+                parse_json(payload.get("book").cloned().unwrap_or(Value::Null), "book")?;
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")?
+            else {
                 return Err("active source is not a book source".to_string());
             };
-            source.toc_outcome(&book).map_err(|error| error.to_string()).and_then(to_value)
+            source
+                .toc_outcome(&book)
+                .map_err(|error| error.to_string())
+                .and_then(to_value)
         }
         "/api/book/content" => {
-            let book: Book = parse_json(payload.get("book").cloned().unwrap_or(Value::Null), "book")?;
-            let chapter: Chapter = parse_json(payload.get("chapter").cloned().unwrap_or(Value::Null), "chapter")?;
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+            let book: Book =
+                parse_json(payload.get("book").cloned().unwrap_or(Value::Null), "book")?;
+            let chapter: Chapter = parse_json(
+                payload.get("chapter").cloned().unwrap_or(Value::Null),
+                "chapter",
+            )?;
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")?
+            else {
                 return Err("active source is not a book source".to_string());
             };
-            source.content_outcome(&book, &chapter).map_err(|error| error.to_string()).and_then(to_value)
+            source
+                .content_outcome(&book, &chapter)
+                .map_err(|error| error.to_string())
+                .and_then(to_value)
         }
         "/api/book/review_summary" => {
-            let book: Book = parse_json(payload.get("book").cloned().unwrap_or(Value::Null), "book")?;
-            let chapter: Chapter = parse_json(payload.get("chapter").cloned().unwrap_or(Value::Null), "chapter")?;
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+            let book: Book =
+                parse_json(payload.get("book").cloned().unwrap_or(Value::Null), "book")?;
+            let chapter: Chapter = parse_json(
+                payload.get("chapter").cloned().unwrap_or(Value::Null),
+                "chapter",
+            )?;
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")?
+            else {
                 return Err("active source is not a book source".to_string());
             };
-            source.review_summary(&book, &chapter).map_err(|error| error.to_string()).and_then(to_value)
+            source
+                .review_summary(&book, &chapter)
+                .map_err(|error| error.to_string())
+                .and_then(to_value)
         }
         "/api/book/review_detail" => {
-            let book: Book = parse_json(payload.get("book").cloned().unwrap_or(Value::Null), "book")?;
-            let chapter: Chapter = parse_json(payload.get("chapter").cloned().unwrap_or(Value::Null), "chapter")?;
-            let para_index = payload.get("paraIndex").and_then(Value::as_str).unwrap_or("1");
-            let para_data = payload.get("paraData").and_then(Value::as_str).unwrap_or("");
+            let book: Book =
+                parse_json(payload.get("book").cloned().unwrap_or(Value::Null), "book")?;
+            let chapter: Chapter = parse_json(
+                payload.get("chapter").cloned().unwrap_or(Value::Null),
+                "chapter",
+            )?;
+            let para_index = payload
+                .get("paraIndex")
+                .and_then(Value::as_str)
+                .unwrap_or("1");
+            let para_data = payload
+                .get("paraData")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let page = payload.get("page").and_then(Value::as_str).unwrap_or("1");
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")?
+            else {
                 return Err("active source is not a book source".to_string());
             };
             source
@@ -530,24 +651,39 @@ fn dispatch(path: &str, payload: &Value, state: &Shared) -> Result<Value, String
                 .and_then(to_value)
         }
         "/api/rss/entries" => {
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Rss(source) = guard.active.as_ref().ok_or("load an RSS source first")? else {
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Rss(source) = guard.active.as_ref().ok_or("load an RSS source first")?
+            else {
                 return Err("active source is not an RSS source".to_string());
             };
-            source.sort_entries().map_err(|error| error.to_string()).and_then(to_value)
+            source
+                .sort_entries()
+                .map_err(|error| error.to_string())
+                .and_then(to_value)
         }
         "/api/rss/articles" => {
             let page = field_i32(payload, "page", 1);
-            let key = payload.get("key").and_then(Value::as_str).filter(|value| !value.is_empty());
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Rss(source) = guard.active.as_ref().ok_or("load an RSS source first")? else {
+            let key = payload
+                .get("key")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty());
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Rss(source) = guard.active.as_ref().ok_or("load an RSS source first")?
+            else {
                 return Err("active source is not an RSS source".to_string());
             };
             let feed = if let Some(entry) = payload.get("entry").filter(|value| value.is_object()) {
                 let entry: ExploreEntry = parse_json(entry.clone(), "entry")?;
                 source.articles_for_entry(&entry, page, key)
             } else {
-                let sort_name = payload.get("sortName").and_then(Value::as_str).unwrap_or("默认");
+                let sort_name = payload
+                    .get("sortName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("默认");
                 let sort_url = payload
                     .get("sortUrl")
                     .and_then(Value::as_str)
@@ -559,12 +695,21 @@ fn dispatch(path: &str, payload: &Value, state: &Shared) -> Result<Value, String
             feed.map_err(|error| error.to_string()).and_then(to_value)
         }
         "/api/rss/content" => {
-            let article: RssArticle = parse_json(payload.get("article").cloned().unwrap_or(Value::Null), "article")?;
-            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
-            let Active::Rss(source) = guard.active.as_ref().ok_or("load an RSS source first")? else {
+            let article: RssArticle = parse_json(
+                payload.get("article").cloned().unwrap_or(Value::Null),
+                "article",
+            )?;
+            let guard = state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Rss(source) = guard.active.as_ref().ok_or("load an RSS source first")?
+            else {
                 return Err("active source is not an RSS source".to_string());
             };
-            source.content(&article).map_err(|error| error.to_string()).map(Value::String)
+            source
+                .content(&article)
+                .map_err(|error| error.to_string())
+                .map(Value::String)
         }
         "/api/import" => {
             let text = field_str(payload, "text")?;
@@ -573,14 +718,17 @@ fn dispatch(path: &str, payload: &Value, state: &Shared) -> Result<Value, String
             } else {
                 text.to_string()
             };
-            let imported = engine()?.import_text(&source).map_err(|error| error.to_string())?;
+            let imported = engine()?
+                .import_text(&source)
+                .map_err(|error| error.to_string())?;
             to_value(imported)
         }
         "/api/replace" => {
             let text = field_str(payload, "text")?;
             let rules_value = payload.get("rules").cloned().unwrap_or(Value::Null);
             let rules: Vec<ReplaceRule> = if let Some(raw) = rules_value.as_str() {
-                serde_json::from_str(raw).map_err(|error| format!("invalid replace rules: {error}"))?
+                serde_json::from_str(raw)
+                    .map_err(|error| format!("invalid replace rules: {error}"))?
             } else {
                 parse_json(rules_value, "replace rules")?
             };
@@ -588,12 +736,15 @@ fn dispatch(path: &str, payload: &Value, state: &Shared) -> Result<Value, String
                 payload.get("context").cloned().unwrap_or_else(|| json!({})),
                 "replace context",
             )?;
-            let target = match payload.get("target").and_then(Value::as_str).unwrap_or("content") {
+            let target = match payload
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("content")
+            {
                 "title" => ReplaceTarget::Title,
                 _ => ReplaceTarget::Content,
             };
-            let outcome = engine()?
-                .replace_text(text, &rules, &context, target);
+            let outcome = engine()?.replace_text(text, &rules, &context, target);
             to_value(outcome)
         }
         other => Err(format!("unknown endpoint: {other}")),

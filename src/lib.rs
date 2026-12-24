@@ -55,6 +55,7 @@ pub use replace::{
     apply as apply_replace_rules, replace_all_with_js, FailedRule, ReplaceContext, ReplaceOutcome,
     ReplaceRule, ReplaceTarget, RuleRef, SkippedRule, DEFAULT_RULE_TIMEOUT_MS,
 };
+pub use session::{RssSession, SourceSession};
 pub use spec::{
     Book, BookInfoRule, BookSource, Chapter, ContentOutcome, ContentRule, ExploreEntry,
     MediaConfig, MediaKind, MediaResource, ReviewDetailPage, ReviewItem, ReviewPageLocals,
@@ -65,5 +66,4 @@ pub use store::{
     CacheStore, CookieStore, MemoryCacheStore, MemoryCookieStore, MemoryVariableStore,
     VariableStore,
 };
-pub use session::{RssSession, SourceSession};
 pub use task::{TaskBroker, TaskEvent, TaskHandle, TaskRequest, TaskResponse, TaskScope};
