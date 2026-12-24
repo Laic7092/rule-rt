@@ -770,19 +770,23 @@ impl CompiledRssSource {
             .unwrap_or_default();
         let mut next_urls = Vec::new();
         let media_contract = self.source.rss_type() != 0 || article.article_type != 0;
-        if get_next_page_url && !media_contract && self.plan.next_content_url.is_some() {
-            let raw = self
-                .eval_on_body(&self.plan.next_content_url, &body, base_url, vars)?
-                .unwrap_or_default();
-            let base = Url::parse(base_url).unwrap_or_else(|_| self.source_base.clone());
-            for line in raw.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let resolved = resolve_url(&base, line);
-                if !resolved.is_empty() && !next_urls.contains(&resolved) {
-                    next_urls.push(resolved);
+        if get_next_page_url && !media_contract {
+            if let Some(rule) = self.plan.next_content_url.as_ref() {
+                let root = body_root_item(&body);
+                let base = Url::parse(base_url).unwrap_or_else(|_| self.source_base.clone());
+                self.apply_puts(rule, &root, base_url, vars)?;
+                let raw_values = rule.eval_string_list(&root, base_url, vars)?;
+                for raw in raw_values {
+                    for line in raw.lines() {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let resolved = resolve_url(&base, line);
+                        if !resolved.is_empty() && !next_urls.contains(&resolved) {
+                            next_urls.push(resolved);
+                        }
+                    }
                 }
             }
         }
@@ -948,7 +952,7 @@ fn parse_default_feed(body: &str, sort_name: &str, source_url: &str) -> Result<V
                             }
                         }
                     }
-                    "description" => {
+                    "description" | "summary" => {
                         let text = element_text(field);
                         let text = text.trim();
                         if article.description.is_none() {

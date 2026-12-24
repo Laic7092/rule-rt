@@ -137,6 +137,16 @@ fn serve(captured: Arc<Mutex<Vec<Captured>>>) -> (u16, thread::JoinHandle<()>) {
                     "text/html; charset=utf-8",
                     br#"<html><head><meta property="og:title" content="Meta Title"><meta property="og:novel:author" content="Meta Author"></head><body></body></html>"#.to_vec(),
                 )
+            } else if path.starts_with("/rules-json") {
+                (
+                    "application/json; charset=utf-8",
+                    br#"{"items":[{"id":1,"name":"one","tags":["a","b"]},{"id":2,"name":"two","tags":["c"]}]}"#.to_vec(),
+                )
+            } else if path.starts_with("/rules-html") {
+                (
+                    "text/html; charset=utf-8",
+                    br#"<html><body><div class="x" id="root"><p class="item" data-id="1">A <b>bold</b></p><p class="item" data-id="2">B</p><a href="/x?y=1">link</a></div></body></html>"#.to_vec(),
+                )
             } else if path.starts_with("/api-search") {
                 (
                     "application/json; charset=utf-8",
@@ -1097,4 +1107,93 @@ fn toc_script_errors_surface_as_warnings_without_dropping_chapters() {
         "{:?}",
         outcome.warnings
     );
+}
+
+#[test]
+fn jsonpath_xpath_and_regex_edge_cases_match_upstream_rules() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (port, _handle) = serve(captured);
+    let engine = Engine::new(Config::default()).unwrap();
+
+    let json_source = format!(
+        r##"{{
+        "bookSourceName": "jsonpath-edges",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/rules-json",
+        "ruleSearch": {{
+            "bookList": "$.items[*]",
+            "name": "$.name",
+            "author": "{{{{$.id}}}}-{{{{$.name}}}}",
+            "intro": "$.tags[*]",
+            "kind": "@js:result.tags.join('+')",
+            "lastChapter": "$.name||$.missing",
+            "wordCount": "$.id%%$.tags[*]",
+            "bookUrl": "/book/{{{{$.id}}}}"
+        }}
+    }}"##
+    );
+    let books = engine
+        .compile_json(&json_source)
+        .unwrap()
+        .search("x", 1)
+        .unwrap();
+    assert_eq!(books.len(), 2, "{books:?}");
+    assert_eq!(books[0].name, "one");
+    assert_eq!(books[0].author, "1-one");
+    assert_eq!(books[0].intro, "a\nb");
+    assert_eq!(books[0].kind, "a+b");
+    assert_eq!(books[0].last_chapter, "one");
+    assert_eq!(books[0].word_count, "1\na\nb");
+    assert_eq!(books[0].book_url, format!("http://127.0.0.1:{port}/book/1"));
+    assert_eq!(books[1].intro, "c");
+    assert_eq!(books[1].book_url, format!("http://127.0.0.1:{port}/book/2"));
+
+    let html_source = format!(
+        r##"{{
+        "bookSourceName": "xpath-edges",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/rules-html",
+        "ruleSearch": {{
+            "bookList": "#root",
+            "name": "@xpath://p[@data-id='2']/text()",
+            "author": "@xpath://p[@data-id='1']/b::text",
+            "intro": "@xpath://a/@href",
+            "kind": "@xpath://p[@data-id='1']::text",
+            "lastChapter": "@xpath://p[@data-id='1']/b::html",
+            "bookUrl": "@js:'/book/1'"
+        }}
+    }}"##
+    );
+    let books = engine
+        .compile_json(&html_source)
+        .unwrap()
+        .search("x", 1)
+        .unwrap();
+    assert_eq!(books.len(), 1, "{books:?}");
+    assert_eq!(books[0].name, "B");
+    assert_eq!(books[0].author, "bold");
+    assert_eq!(books[0].intro, "/x?y=1");
+    assert_eq!(books[0].kind, "A bold");
+    assert_eq!(books[0].last_chapter, "bold");
+    assert_eq!(books[0].book_url, format!("http://127.0.0.1:{port}/book/1"));
+
+    let filter_source = format!(
+        r##"{{
+        "bookSourceName": "jsonpath-filter",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/rules-json",
+        "ruleSearch": {{
+            "bookList": "$.items[?(@.id > 1)]",
+            "name": "$.name",
+            "bookUrl": "@js:'/book/' + result.id"
+        }}
+    }}"##
+    );
+    let books = engine
+        .compile_json(&filter_source)
+        .unwrap()
+        .search("x", 1)
+        .unwrap();
+    assert_eq!(books.len(), 1, "{books:?}");
+    assert_eq!(books[0].name, "two");
 }

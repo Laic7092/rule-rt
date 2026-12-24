@@ -135,14 +135,22 @@ These are durable engine behaviors, not sample-specific results:
 - login headers stored by `source.putLoginHeader` are cached per source, applied
   to same-effective-domain HTTP requests, override source headers, and are
   overridden by URL option headers
-- content `ruleContent.replaceRegex` accepts either a bare regex or a full
-  `##pattern##replacement` rule, including `{{...}}` templates
+- content `ruleContent.replaceRegex` accepts either a bare regex, a full
+  `##pattern##replacement` rule with `{{...}}` templates, or a JS replacement
+  rule; it runs once on the full trimmed joined content, matching upstream
+- `ruleContent.subContent` is evaluated against the first page body; text
+  sources append it before replacement, media sources expose it as
+  `ContentOutcome.subContent` (URL values are fetched for non-text sources)
+- `nextContentUrl` accepts lists/JS arrays; multiple URLs are fetched once in
+  order without following their own next links, with page-cap truncation
 - volume chapters whose URL starts with their title return empty content; when
   `ruleContent.content` is absent/empty, ordinary chapters return their URL;
   toc volume chapters without URLs get the upstream title+index placeholder
 - RSS `sortUrl` supports multi-category `title::url` values and `@js:`/`<js>`
   scripts, falling back to a default entry for the source URL on empty,
-  malformed, or failing scripts; media articles remain single-page
+  malformed, or failing scripts; media articles remain single-page; default
+  feed parsing accepts RSS/Atom items (Atom `link href`, `summary`, `content`,
+  `updated`/`published`)
 - HTTP transparent decompression for gzip, brotli, and both zlib-wrapped and
   raw deflate responses; default requests advertise `gzip, deflate, br`,
   requests with `Range` or an explicit `Accept-Encoding` stay opaque, and

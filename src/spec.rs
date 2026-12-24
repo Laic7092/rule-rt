@@ -120,6 +120,7 @@ pub struct TocRule {
 #[serde(default, rename_all = "camelCase")]
 pub struct ContentRule {
     pub content: Option<String>,
+    pub sub_content: Option<String>,
     pub title: Option<String>,
     pub next_content_url: Option<String>,
     pub web_js: Option<String>,
@@ -383,6 +384,9 @@ pub struct TocOutcome {
 #[serde(default, rename_all = "camelCase")]
 pub struct ContentOutcome {
     pub text: String,
+    /// Secondary content extracted by `ruleContent.subContent` for non-text
+    /// sources (for example lyrics for audio or danmaku for video).
+    pub sub_content: Option<String>,
     pub title: Option<String>,
     pub next_url: String,
     pub truncated: bool,

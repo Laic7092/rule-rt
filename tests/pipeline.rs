@@ -78,6 +78,18 @@ fn route(path: &str) -> (&'static str, String) {
         let body = r#"<html><body><div id="content">Hello chapter two.</div></body></html>"#;
         return ("text/html; charset=utf-8", body.to_string());
     }
+    if path == "/content/multi1" {
+        let body = r#"<html><body><div id="content">one</div></body></html>"#;
+        return ("text/html; charset=utf-8", body.to_string());
+    }
+    if path == "/content/multi2" {
+        let body = r#"<html><body><div id="content">two</div><a class="next" href="/content/ignored">ignored</a></body></html>"#;
+        return ("text/html; charset=utf-8", body.to_string());
+    }
+    if path == "/content/multi3" {
+        let body = r#"<html><body><div id="content">three</div><a class="next" href="/content/ignored">ignored</a></body></html>"#;
+        return ("text/html; charset=utf-8", body.to_string());
+    }
     if path.starts_with("/api/search") {
         let body =
             r#"{"data":{"list":[{"name":"Json Book","author":"Json Author","url":"/book/1"}]}}"#;
@@ -705,4 +717,35 @@ fn multi_url_next_toc_respects_page_cap_and_js_arrays() {
         requests,
         vec!["http://toc.test/toc/1", "http://toc.test/toc/2"]
     );
+}
+
+#[test]
+fn multi_next_content_urls_fetch_once_in_order_and_ignore_followup_links() {
+    let (port, _handle) = serve();
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "multi-content",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "ruleContent": {{
+            "content": "#content@text",
+            "nextContentUrl": "@js:['/content/multi2','/content/multi3']"
+        }}
+    }}"##
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let outcome = source
+        .content_outcome(
+            &rule_rt::Book::default(),
+            &rule_rt::Chapter {
+                url: format!("http://127.0.0.1:{port}/content/multi1"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome.text, "one\ntwo\nthree");
+    assert!(!outcome.text.contains("ignored"));
+    assert!(!outcome.truncated);
 }

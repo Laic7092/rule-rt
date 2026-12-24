@@ -53,6 +53,26 @@ fn route(path: &str) -> (&'static str, String) {
 </rss>"#;
         return ("application/rss+xml; charset=utf-8", body.to_string());
     }
+    if path == "/atom.xml" {
+        let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Atom Feed</title>
+  <entry>
+    <title>Atom One</title>
+    <link rel="alternate" href="https://example.com/atom/1" />
+    <updated>2024-02-01T10:00:00Z</updated>
+    <summary>Atom summary</summary>
+    <content type="html">&lt;p&gt;Atom body&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <title>Atom Two</title>
+    <link href="/atom/2" />
+    <published>2024-02-02T10:00:00Z</published>
+    <content type="html">&lt;p&gt;Second &lt;img src="/atom.jpg"&gt;&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+        return ("application/atom+xml; charset=utf-8", body.to_string());
+    }
     if path.starts_with("/json-feed") {
         let body = r#"{
             "items": [
@@ -75,7 +95,7 @@ fn route(path: &str) -> (&'static str, String) {
         let body = r#"<html><body><article>https://media.example/item</article><a class="next" href="/article/2">next</a></body></html>"#;
         return ("text/html; charset=utf-8", body.to_string());
     }
-    if path == "/article/multi" {
+    if path == "/article/multi" || path == "/article/js-multi" {
         let body = r#"<html><body><article>one</article><a class="next" href="/article/2">two</a><a class="next" href="/article/3">three</a></body></html>"#;
         return ("text/html; charset=utf-8", body.to_string());
     }
@@ -375,4 +395,69 @@ fn ported_rss_sort_urls_script_result_and_fallbacks() {
         rss_sort_entries("@js:return ''"),
         vec![("".to_string(), "https://example.com/feed".to_string())]
     );
+}
+
+#[test]
+fn rss_next_content_url_accepts_javascript_arrays_and_keeps_order() {
+    let (port, _handle) = serve();
+    let raw = format!(
+        r#"{{
+            "sourceUrl": "http://127.0.0.1:{port}/feed.xml",
+            "sourceName": "RSS JS Next",
+            "ruleContent": "article@text",
+            "nextContentUrl": "@js:['/article/2','/article/3']"
+        }}"#
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_rss_json(&raw)
+        .unwrap();
+    let article = RssArticle {
+        origin: format!("http://127.0.0.1:{port}/feed.xml"),
+        title: "JS Multi".to_string(),
+        link: format!("http://127.0.0.1:{port}/article/js-multi"),
+        ..Default::default()
+    };
+    assert_eq!(source.content(&article).unwrap(), "one\ntwo\nthree");
+}
+
+#[test]
+fn default_atom_feed_pipeline_parses_href_links_and_content() {
+    let (port, _handle) = serve();
+    let raw = format!(
+        r#"{{
+            "sourceUrl": "http://127.0.0.1:{port}/atom.xml",
+            "sourceName": "Default Atom"
+        }}"#
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_rss_json(&raw)
+        .unwrap();
+    let feed = source
+        .articles(
+            "全部",
+            &format!("http://127.0.0.1:{port}/atom.xml"),
+            1,
+            None,
+        )
+        .unwrap();
+    assert_eq!(feed.articles.len(), 2, "{feed:?}");
+    assert_eq!(feed.articles[0].title, "Atom One");
+    assert_eq!(feed.articles[0].link, "https://example.com/atom/1");
+    assert_eq!(
+        feed.articles[0].pub_date.as_deref(),
+        Some("2024-02-01T10:00:00Z")
+    );
+    assert_eq!(
+        feed.articles[0].description.as_deref(),
+        Some("Atom summary")
+    );
+    assert_eq!(
+        feed.articles[0].content.as_deref(),
+        Some("<p>Atom body</p>")
+    );
+    assert_eq!(feed.articles[1].title, "Atom Two");
+    assert_eq!(feed.articles[1].link, "/atom/2");
+    assert_eq!(feed.articles[1].image.as_deref(), Some("/atom.jpg"));
 }

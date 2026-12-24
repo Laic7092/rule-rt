@@ -442,6 +442,26 @@
   };
   JsElement.prototype.toString = function () { return this.__html; };
   JsElement.prototype.__toOutput = function () { return this.__html; };
+  (function () {
+    var stringMethods = [
+      'replace', 'replaceAll', 'indexOf', 'lastIndexOf', 'split', 'trim',
+      'trimStart', 'trimEnd', 'toLowerCase', 'toUpperCase', 'substring',
+      'substr', 'slice', 'startsWith', 'endsWith', 'includes', 'match',
+      'search', 'charAt', 'charCodeAt', 'concat'
+    ];
+    for (var i = 0; i < stringMethods.length; i++) {
+      (function (name) {
+        if (typeof String.prototype[name] !== 'function') return;
+        JsElement.prototype[name] = function () {
+          return String.prototype[name].apply(String(this.__html), arguments);
+        };
+      })(stringMethods[i]);
+    }
+    Object.defineProperty(JsElement.prototype, 'length', {
+      configurable: true,
+      get: function () { return this.__html.length; }
+    });
+  })();
 
   function JsElements(items) {
     items = items || [];

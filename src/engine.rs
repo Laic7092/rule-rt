@@ -1033,6 +1033,8 @@ impl CompiledSource {
         let mut media = Vec::new();
         let mut visited = std::collections::HashSet::new();
         let mut vars = self.operation_vars(None, 1, Some(book), Some(chapter));
+        let mut first_page_body: Option<String> = None;
+        let mut first_page_base: Option<String> = None;
 
         for page in 0..self.max_content_pages {
             crate::cancel::check()?;
@@ -1047,6 +1049,10 @@ impl CompiledSource {
                 &self.source.book_source_url,
                 Some(page as i32 + 1),
             );
+            if first_page_body.is_none() {
+                first_page_body = Some(fetched.body.clone());
+                first_page_base = Some(fetched.final_url.clone());
+            }
             let original_body = ParsedBody::parse(&fetched.body);
             let field_base = self.field_base(&fetched.final_url);
             // Upstream only uses `contentRule.sourceRegex` to sniff/short-circuit a
@@ -1080,10 +1086,6 @@ impl CompiledSource {
             let mut text = self
                 .eval_on_body(&content_rule, body, &field_base, &mut vars)?
                 .unwrap_or_default();
-            if let Some(replace) = &plan.replace_regex {
-                let replace_item = body_root_item(body);
-                text = replace.apply_in(&text, &replace_item, field_base.as_str(), &vars)?;
-            }
             text = self.apply_image_rules(plan, &text, field_base.as_str(), &vars)?;
             if !text.is_empty() && self.source.source_type() != 0 {
                 let kind = MediaKind::from_source_type(self.source.source_type());
@@ -1111,24 +1113,160 @@ impl CompiledSource {
             if !text.is_empty() {
                 texts.push(text);
             }
-            let next_raw = self
-                .eval_on_body(&plan.next_content_url, body, &field_base, &mut vars)?
-                .unwrap_or_default();
-            let candidate = self.resolve_url_string(&field_base, &next_raw);
-            if candidate.is_empty() || candidate == current_url {
+            let raw_next =
+                self.eval_on_body_list(&plan.next_content_url, body, &field_base, &mut vars)?;
+            let mut next_urls: Vec<String> = Vec::new();
+            for raw in raw_next {
+                for line in raw.lines() {
+                    let resolved = self.resolve_url_string(&field_base, line.trim());
+                    if resolved.is_empty()
+                        || resolved == current_url
+                        || visited.contains(&resolved)
+                        || next_urls.contains(&resolved)
+                    {
+                        continue;
+                    }
+                    next_urls.push(resolved);
+                }
+            }
+            if next_urls.is_empty() {
                 next_url.clear();
                 break;
             }
-            if page + 1 >= self.max_content_pages {
+            if next_urls.len() == 1 {
+                let candidate = next_urls.remove(0);
+                if page + 1 >= self.max_content_pages {
+                    truncated = true;
+                    next_url = candidate;
+                    warnings.push(format!(
+                        "content stopped after {} pages; nextUrl={next_url}",
+                        self.max_content_pages
+                    ));
+                    break;
+                }
+                current_url = candidate;
+                continue;
+            }
+
+            // Multiple next-page URLs: upstream fetches them concurrently
+            // without following each page's own nextContentUrl.
+            let remaining = self.max_content_pages.saturating_sub(page + 1);
+            if remaining == 0 {
                 truncated = true;
-                next_url = candidate;
+                next_url = next_urls[0].clone();
                 warnings.push(format!(
                     "content stopped after {} pages; nextUrl={next_url}",
                     self.max_content_pages
                 ));
                 break;
             }
-            current_url = candidate;
+            let take = remaining.min(next_urls.len());
+            if take < next_urls.len() {
+                truncated = true;
+                next_url = next_urls[take].clone();
+                warnings.push(format!(
+                    "content stopped after {} pages; nextUrl={next_url}",
+                    self.max_content_pages
+                ));
+            }
+            for extra_url in next_urls.into_iter().take(take) {
+                crate::cancel::check()?;
+                if !visited.insert(extra_url.clone()) {
+                    continue;
+                }
+                let fetched = self.fetch_url(&extra_url, &self.source_base, &vars)?;
+                warnings.extend(fetched.warnings.clone());
+                let extra_body = ParsedBody::parse(&fetched.body);
+                let extra_base = self.field_base(&fetched.final_url);
+                let mut extra = self
+                    .eval_on_body(&content_rule, &extra_body, &extra_base, &mut vars)?
+                    .unwrap_or_default();
+                extra = self.apply_image_rules(plan, &extra, extra_base.as_str(), &vars)?;
+                if !extra.is_empty() && self.source.source_type() != 0 {
+                    let kind = MediaKind::from_source_type(self.source.source_type());
+                    let referer = extra_base.to_string();
+                    let resources = extract_media_resources(
+                        &extra,
+                        kind,
+                        &extra_base,
+                        &self.http,
+                        &referer,
+                        Some(chapter.title.clone()),
+                    );
+                    for resource in resources {
+                        if !media
+                            .iter()
+                            .any(|existing: &MediaResource| existing.url == resource.url)
+                        {
+                            media.push(resource);
+                        }
+                    }
+                }
+                if !extra.is_empty() {
+                    texts.push(extra);
+                }
+            }
+            next_url.clear();
+            break;
+        }
+
+        // Upstream BookContent evaluates `subContent` against the first page
+        // body: text sources append it to the chapter body before `replaceRegex`,
+        // while media sources keep it as a separate lyric/danmaku payload.
+        let mut sub_content: Option<String> = None;
+        if let Some(sub_rule) = plan.sub_content.as_ref() {
+            let parsed_first = first_page_body.as_deref().map(ParsedBody::parse);
+            let first_base = first_page_base
+                .as_deref()
+                .unwrap_or(self.source.book_source_url.trim());
+            if let Some(first_body) = parsed_first.as_ref() {
+                let root_item = body_root_item(first_body);
+                self.apply_puts(sub_rule, &root_item, first_base, &mut vars)?;
+                let raw = sub_rule
+                    .eval_string(&root_item, first_base, &vars)?
+                    .unwrap_or_default();
+                if !raw.trim().is_empty() {
+                    if self.source.source_type() == 0 {
+                        texts.push(raw);
+                    } else {
+                        let trimmed = raw.trim();
+                        let value = if trimmed.to_ascii_lowercase().starts_with("http") {
+                            match self.fetch_url(trimmed, &self.source_base, &vars) {
+                                Ok(fetched) => fetched.body,
+                                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                                Err(error) => {
+                                    warnings.push(format!("subContent fetch failed: {error}"));
+                                    trimmed.to_string()
+                                }
+                            }
+                        } else {
+                            trimmed.to_string()
+                        };
+                        sub_content = Some(value);
+                    }
+                }
+            }
+        }
+
+        let mut content_str = texts.join("\n");
+        if plan.replace_regex.is_some() || plan.replace_js.is_some() {
+            content_str = content_str
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let replace_base = first_page_base
+                .as_deref()
+                .unwrap_or(self.source.book_source_url.trim());
+            let content_json = serde_json::Value::String(content_str.clone());
+            let replace_item = Item::Json(&content_json);
+            if let Some(js_replace) = plan.replace_js.as_ref() {
+                content_str = js_replace
+                    .eval_string(&replace_item, replace_base, &vars)?
+                    .unwrap_or_default();
+            } else if let Some(replace) = &plan.replace_regex {
+                content_str = replace.apply_in(&content_str, &replace_item, replace_base, &vars)?;
+            }
         }
 
         crate::event::warnings(
@@ -1138,7 +1276,8 @@ impl CompiledSource {
             &warnings,
         );
         Ok(ContentOutcome {
-            text: texts.join("\n"),
+            text: content_str,
+            sub_content,
             title,
             next_url,
             truncated,

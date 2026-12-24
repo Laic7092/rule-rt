@@ -298,3 +298,51 @@ fn content_applies_image_decode_js_and_image_style() {
         outcome.text
     );
 }
+
+#[test]
+fn content_sub_content_and_replace_rules_follow_full_chapter_semantics() {
+    let transport = StaticTransport::new(
+        200,
+        "text/html; charset=utf-8",
+        r#"<html><body><div id="c">  line one  </div><span id="sub">sub &amp; text</span><a id="next" href="/page2">next</a></body></html>"#,
+    );
+    let engine = engine_with(transport);
+    let raw = r##"{
+        "bookSourceName": "content-sub-replace",
+        "bookSourceUrl": "http://example.test",
+        "bookSourceType": 0,
+        "ruleContent": {
+            "content": "#c@text",
+            "subContent": "#sub@text",
+            "nextContentUrl": "#next@href",
+            "replaceRegex": "@js:result.split('\\n').length + ':' + result.replace(/\\n/g, '>') + '|' + baseUrl"
+        }
+    }"##;
+    let source = engine.compile_json(raw).unwrap();
+    let outcome = source
+        .content_outcome(&Book::default(), &chapter("http://example.test/page"))
+        .unwrap();
+    assert_eq!(
+        outcome.text,
+        "3:line one>line one>sub & text|http://example.test/page"
+    );
+    assert!(outcome.sub_content.is_none(), "{:?}", outcome.sub_content);
+
+    let audio_source = engine
+        .compile_json(
+            r##"{
+                "bookSourceName": "audio-sub-content",
+                "bookSourceUrl": "http://example.test",
+                "bookSourceType": 1,
+                "ruleContent": {
+                    "content": "#c@text",
+                    "subContent": "#sub@text"
+                }
+            }"##,
+        )
+        .unwrap();
+    let outcome = audio_source
+        .content_outcome(&Book::default(), &chapter("http://example.test/audio/1"))
+        .unwrap();
+    assert_eq!(outcome.sub_content.as_deref(), Some("sub & text"));
+}

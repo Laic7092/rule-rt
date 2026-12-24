@@ -167,9 +167,11 @@ pub(crate) struct ReviewPlan {
 
 pub(crate) struct ContentPlan {
     pub content: Option<RulePlan>,
+    pub sub_content: Option<RulePlan>,
     pub title: Option<RulePlan>,
     pub next_content_url: Option<RulePlan>,
     pub replace_regex: Option<RegexReplace>,
+    pub replace_js: Option<RulePlan>,
     pub image_style: Option<String>,
     pub image_decode_js: Option<String>,
     pub image_decode: Option<RulePlan>,
@@ -1110,12 +1112,25 @@ fn compile_content_plan(
         capabilities.insert(Capability::Js);
     }
 
-    let replace_regex = rule
+    let replace_pattern = rule
         .replace_regex
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .and_then(|pattern| {
+        .filter(|value| !value.is_empty());
+    let is_js_replace = replace_pattern.is_some_and(|pattern| {
+        let lower = pattern.to_ascii_lowercase();
+        lower.starts_with("@js:") || lower.starts_with("js:") || lower.starts_with("<js>")
+    });
+    let (replace_regex, replace_js) = if is_js_replace {
+        let plan = compile_opt(
+            replace_pattern,
+            "ruleContent.replaceRegex",
+            issues,
+            capabilities,
+        );
+        (None, plan)
+    } else {
+        let replace_regex = replace_pattern.and_then(|pattern| {
             capabilities.insert(Capability::Regex);
             let rule = if pattern.starts_with("##") {
                 format!("content{pattern}")
@@ -1132,11 +1147,19 @@ fn compile_content_plan(
             }
             plan.transform
         });
+        (replace_regex, None)
+    };
 
     ContentPlan {
         content: compile_opt(
             rule.content.as_deref(),
             "ruleContent.content",
+            issues,
+            capabilities,
+        ),
+        sub_content: compile_opt(
+            rule.sub_content.as_deref(),
+            "ruleContent.subContent",
             issues,
             capabilities,
         ),
@@ -1153,6 +1176,7 @@ fn compile_content_plan(
             capabilities,
         ),
         replace_regex,
+        replace_js,
         image_style: rule
             .image_style
             .as_deref()

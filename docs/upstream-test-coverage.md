@@ -35,6 +35,14 @@ stay aligned with upstream.
   - cancellation propagation for TOC/review scripts and script-error warnings
   - covered by `tests/upstream_dom.rs`, `tests/upstream_compat.rs`, and
     `tests/cancellation.rs`
+- Rule-format/pipeline differentials (Phase D)
+  - JSONPath filters/deep lists, embedded `{$.field}` templates, XPath
+    predicates/attribute/axis extractors, and list/string coercion
+  - full-content `replaceRegex` ordering/trimming with `@js:` replacements,
+    `subContent` append/media exposure, and multi-URL `nextContentUrl`
+  - default RSS/Atom parsing (`summary`, Atom link href/content/image)
+  - covered by `tests/upstream_compat.rs`, `tests/pipeline.rs`,
+    `tests/replace_import_capabilities.rs`, and `tests/rss_pipeline.rs`
 
 ### Rule/JS/HTTP compatibility
 

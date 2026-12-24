@@ -149,17 +149,36 @@ Fixed and tested in this phase:
   `Error::Cancelled`; broken TOC scripts surface as warnings while preserving
   chapters.
 
-## Phase D — Rule formats and pipelines
+## Phase D — Rule formats and pipelines (complete)
 
 Reference: `AnalyzeByJSonPath.kt`, `AnalyzeByXPath.kt`, `AnalyzeByRegex.kt`,
+`RssParserDefault.kt`, `BookContent.kt`,
 RSS/review/import/replace/explore/search/info/toc/content pipelines.
 
-Checklist:
+Fixed and tested in this phase:
 
-1. JSONPath/XPath/Regex edge cases and list/string coercion.
-2. Search/info/toc/content pagination, volume rules, nextContentUrl.
-3. RSS/Atom, review, replace/purification, import/share links, explore.
-4. Login/cover/image/media post-processing hooks and host boundaries.
+- JSONPath/XPath/Regex edge matrix: recursive/filter JSONPath lists, embedded
+  `{$.field}` templates, `||`/`%%` chains, XPath predicates/attribute/axis
+  extractors (`text`, `html`, `outerHtml`), regex list capture arrays, and
+  scalar/template coercion already established in Phase C.
+- Content pipeline: `ruleContent.subContent` is evaluated on the first page
+  body; text sources append it before replacement rules, media sources expose
+  it as `ContentOutcome.subContent` (fetching HTTP URLs when requested).
+  `ruleContent.replaceRegex` now runs once on the full trimmed
+  chapter content and supports `@js:`/`<js>` replacement rules as well as
+  `##pattern##replacement` and dynamic `{{...}}` templates.
+- `nextContentUrl` list rules support newline lists and JS arrays; multiple
+  URLs are fetched once in order, their own next links are ignored, and page
+  caps mark `truncated` with the first omitted URL. The same list handling is
+  applied to RSS content pagination.
+- RSS/Atom/import/review/replace/explore coverage retained; the default feed
+  parser maps Atom `summary` to description, entry `link href`, content, and
+  inline images; existing ported suites cover review protocols, replace,
+  share-link import, and explore formats.
+- Login/cover/image/media hooks and host boundaries remain covered by
+  `tests/replace_import_capabilities.rs`, `tests/host_bridge.rs`, and
+  `tests/ported_legado.rs`; cancellation now propagates consistently through
+  the hooks exercised in Phase C.
 
 ## Cross-cutting tracking
 
