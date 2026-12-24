@@ -7,7 +7,7 @@ use crate::dom::{Item, ParsedBody};
 use crate::error::{Error, Result};
 use crate::host::BrowserRequest;
 use crate::js::{JsInput, RuntimeGuard, RuntimeState};
-use crate::request::{encode_url_query, UrlSpec};
+use crate::request::{base_origin_string, encode_url_query, UrlSpec};
 use crate::rule::{render_url_rule, RulePlan};
 use crate::spec::{ExploreEntry, RssArticle, RssFeed};
 
@@ -270,8 +270,10 @@ impl CompiledRssSource {
         crate::cancel::check()?;
         let spec = UrlSpec::parse(raw_url.trim());
         let mut url = resolve_url(base, &spec.url);
+        let origin_base = base_origin_string(&url);
         if let Some(script) = spec.js.as_deref() {
-            let output = crate::js::eval_js(script, &JsInput::Text(url.clone()), &url, vars)?;
+            let output =
+                crate::js::eval_js(script, &JsInput::Text(url.clone()), &origin_base, vars)?;
             let output = output.trim();
             if !output.is_empty() {
                 url = resolve_url(base, output);
@@ -366,7 +368,7 @@ impl CompiledRssSource {
             let output = crate::js::eval_js(
                 script,
                 &JsInput::Text(fetched.body.clone()),
-                &fetched.final_url,
+                &origin_base,
                 vars,
             )?;
             fetched.body = output;
@@ -823,7 +825,10 @@ fn resolve_url(base: &Url, value: &str) -> String {
     if value.is_empty() {
         return String::new();
     }
-    if value.starts_with("data:") || value.starts_with("javascript:") {
+    if value.starts_with("javascript") {
+        return String::new();
+    }
+    if value.starts_with("data:") {
         return value.to_string();
     }
     if Url::parse(value).is_ok() {

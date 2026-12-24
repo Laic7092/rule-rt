@@ -366,8 +366,11 @@ pub fn eval_login_check_response(
         ctx.globals()
             .set("__loginResultForOutput", value)
             .map_err(js_err)?;
-        let out = eval_raw(&ctx, "globalThis.__loginCheckOutput(__loginResultForOutput)")
-            .map_err(Error::Js)?;
+        let out = eval_raw(
+            &ctx,
+            "globalThis.__loginCheckOutput(__loginResultForOutput)",
+        )
+        .map_err(Error::Js)?;
         Ok::<String, Error>(
             out.as_string()
                 .and_then(|value| value.to_string().ok())
@@ -543,6 +546,9 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
                                 }
                             }
                         }
+                    }
+                    let origin_base = crate::request::base_origin_string(&resolved_url);
+                    if let Some(state) = runtime_state.as_ref() {
                         if let Some(script) = spec.js.as_deref() {
                             let vars = state.variables.list(&crate::store::source_namespace(
                                 &state.source.book_source_url,
@@ -550,7 +556,7 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
                             if let Ok(output) = eval_js(
                                 script,
                                 &JsInput::Text(resolved_url.clone()),
-                                &resolved_url,
+                                &origin_base,
                                 &vars,
                             ) {
                                 let output = output.trim();
@@ -610,7 +616,7 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
                                 match eval_js(
                                     body_js,
                                     &JsInput::Text(fetched.body.clone()),
-                                    &fetched.final_url,
+                                    &origin_base,
                                     &vars,
                                 ) {
                                     Ok(output) => fetched.body = output,
@@ -857,6 +863,44 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             "attr",
             Function::new(ctx.clone(), |html: String, name: String| -> String {
                 dom::html_node_attr(&html, &name)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "hasAttr",
+            Function::new(ctx.clone(), |html: String, name: String| -> bool {
+                dom::html_node_has_attr(&html, &name)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "data",
+            Function::new(ctx.clone(), |html: String| -> String {
+                dom::html_node_data(&html)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "children",
+            Function::new(ctx.clone(), |html: String| -> String {
+                let values = dom::html_node_children(&html);
+                serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "getElementsByClass",
+            Function::new(ctx.clone(), |html: String, class_name: String| -> String {
+                let values = dom::html_node_get_elements_by_class(&html, &class_name);
+                serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
             })
             .map_err(js_err)?,
         )
@@ -1477,11 +1521,9 @@ fn set_input(
         }
         JsInput::Elements(items) => {
             let html = items.join("\n");
-            globals
-                .set("__initialDomHtml", html)
-                .map_err(js_err)?;
-            let items_json = serde_json::to_string(items)
-                .map_err(|error| Error::Js(error.to_string()))?;
+            globals.set("__initialDomHtml", html).map_err(js_err)?;
+            let items_json =
+                serde_json::to_string(items).map_err(|error| Error::Js(error.to_string()))?;
             globals
                 .set("__initialDomElements", items_json)
                 .map_err(js_err)?;

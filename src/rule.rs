@@ -573,14 +573,31 @@ fn eval_leaf_string(
     }
 }
 
+fn join_extracted_values(values: impl Iterator<Item = String>, dedupe: bool) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for value in values {
+        if value.is_empty() {
+            continue;
+        }
+        if dedupe && !seen.insert(value.clone()) {
+            continue;
+        }
+        out.push(value);
+    }
+    (!out.is_empty()).then(|| out.join("\n"))
+}
+
 fn eval_css_string(css: &CssRule, item: &Item<'_>, _base_url: &str) -> Option<String> {
+    let dedupe = dom::is_attribute_extractor(&css.extractor);
     match item {
         Item::Element(element) => {
             let selected = select_within_steps(*element, &css.steps);
-            join_values(
+            join_extracted_values(
                 selected
                     .into_iter()
                     .filter_map(|el| dom::extract_element(&el, &css.extractor)),
+                dedupe,
             )
         }
         Item::Markup(markup) => {
@@ -600,10 +617,11 @@ fn eval_css_string(css: &CssRule, item: &Item<'_>, _base_url: &str) -> Option<St
 
 fn eval_css_on_document(doc: &Html, css: &CssRule) -> Option<String> {
     let elements = select_from_document(doc, &css.steps);
-    join_values(
+    join_extracted_values(
         elements
             .into_iter()
             .filter_map(|el| dom::extract_element(&el, &css.extractor)),
+        dom::is_attribute_extractor(&css.extractor),
     )
 }
 
@@ -1444,6 +1462,7 @@ fn parse_css_rule(raw: &str) -> std::result::Result<CssRule, String> {
         || last.starts_with("class.")
         || last.starts_with("id.")
         || (!last.starts_with("attr[")
+            && !last.starts_with("abs:")
             && !last.starts_with('\\')
             && !last.contains('|')
             && last

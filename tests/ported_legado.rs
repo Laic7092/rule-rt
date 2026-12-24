@@ -460,6 +460,75 @@ fn ported_original_text_node_and_replacement_rules_retain_chapter_content() {
 }
 
 #[test]
+fn ported_legacy_text_next_content_url_fetches_the_following_page() {
+    let (port, captured) = serve(|request| match request.path.as_str() {
+        "/search" => {
+            ResponseSpec::html(r#"<div class="book"><a href="/book/1">测试书籍</a></div>"#)
+        }
+        "/book/1" => ResponseSpec::html(
+            r#"<html><body><h1>测试书籍</h1><a id="toc" href="/toc">目录</a></body></html>"#,
+        ),
+        "/toc" => ResponseSpec::html(
+            r#"<html><body><div id="list"><a href="/chapter">第一章</a></div></body></html>"#,
+        ),
+        "/chapter" => ResponseSpec::html(
+            r#"<html><body><div class="chapter_content">第一页内容<a href="/chapter2">下一页</a></div></body></html>"#,
+        ),
+        "/chapter2" => ResponseSpec::html(
+            r#"<html><body><div class="chapter_content">第二页内容</div></body></html>"#,
+        ),
+        _ => ResponseSpec::html("missing"),
+    });
+    let compiled = compile_for_port(
+        port,
+        json!({
+            "searchUrl": "/search",
+            "ruleSearch": {
+                "bookList": "div.book",
+                "name": "a@text",
+                "bookUrl": "a@href"
+            },
+            "ruleBookInfo": {
+                "name": "h1@text",
+                "tocUrl": "#toc@href"
+            },
+            "ruleToc": {
+                "chapterList": "#list a",
+                "chapterName": "text",
+                "chapterUrl": "href"
+            },
+            "ruleContent": {
+                "content": ".chapter_content@textNodes",
+                "nextContentUrl": "text.下一页@href"
+            }
+        }),
+    );
+    let books = compiled.search("x", 1).unwrap();
+    assert_eq!(books.len(), 1);
+    let book = &books[0];
+    let info = compiled.info(&book.book_url).unwrap();
+    let toc = compiled.toc(&info).unwrap();
+    assert_eq!(toc.len(), 1);
+    let content = compiled.content(&info, &toc[0]).unwrap();
+    assert!(content.contains("第一页内容"), "{content}");
+    assert!(content.contains("第二页内容"), "{content}");
+    let paths: Vec<String> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.path.clone())
+        .collect();
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|path| path.as_str() == "/chapter2")
+            .count(),
+        1,
+        "{paths:?}"
+    );
+}
+
+#[test]
 fn ported_xpath_text_selects_direct_text_nodes_only() {
     let html = r#"<div class="chapter_content">您现在阅读的是<a href="https://www.303wx.com">303文学<a/>www.303wx.com提供的《示例》<br>正文第一段<br>正文第二段<br>【请收藏 303文学 303wx.com】</div>"#;
     let (_, _, content) = run_content_pipeline(

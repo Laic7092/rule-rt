@@ -72,10 +72,16 @@ These are durable engine behaviors, not sample-specific results:
   unquoted-key header maps are accepted
 - invalid or relative `bookSourceUrl` compiles with an ignored-field
   diagnostic and placeholder base URL; runtime requests still fail honestly
-- CSS selection: `:contains`, inline `:eq/:lt/:gt/:first/:last`, attributes
-  containing `:`, legacy `tag.`/`class.`/`id.`, compact legacy steps such as
-  `.block.p.4 a`, legacy `!N` exclusion and `!0:1:2` index lists, trailing
-  `!`/`.`, root self selection, and list rules with leading `+`/`-`
+- CSS selection: balanced/escaped `:contains`/`:containsOwn`/`:matches`/
+  `:matchesOwn`, Jsoup sibling semantics for inline/trailing `:eq/:lt/:gt`,
+  `:first/:last`, case-insensitive `.class` and attribute `=^=$=*=` values
+  (with `~=` remaining case-sensitive), attributes containing `:`, legacy
+  `tag.`/`class.`/`id.`/`text.` (`class.` matches Jsoup `hasClass`), compact
+  legacy steps such as `.block.p.4 a`, legacy `!N` exclusion and `!0:1:2`
+  index lists, `[start:end:step]` brackets with omitted/negative bounds and
+  upstream step conversion, root index `[0]`, root `children` selecting the
+  document child, trailing `!`/`.`, root self selection, and list rules with
+  leading `+`/`-`
 - XPath: trailing `/` and `@attr()` attribute forms; slash-prefixed templates
   such as `/cdn/{{$.id}}.html` are templates, not XPath
 - JSONPath: embedded `{$.rule}` templates and JSON-array JS lists; `@@`
@@ -92,16 +98,27 @@ These are durable engine behaviors, not sample-specific results:
   escaped fullwidth punctuation, negative-lookahead and last-occurrence
   compatibility rewrites
 - chains: `&&`, single `&`, `||`, `%%` with newline/zip semantics
-- URL options: `method` / `body` / `charset` / `headers` / `retry` /
-  `timeout` / `bodyJs` / `type` / `js` / `followRedirects`; charset-aware
-  encoding and `<1,2,3>` page templates; HTTP 4xx/5xx returned with body
+- URL options: lenient JSON and lenient string `headers`; `method` / `body` /
+  `charset` / `headers` / `retry` / `timeout` / `bodyJs` / `type` / `js` /
+  `followRedirects` / `webView`; unknown methods fall back to GET, invalid
+  timeout/redirect values are ignored, `webView` follows upstream truthiness;
+  GET/HEAD drop bodies; POST form encoding uses upstream already-encoded /
+  always-encode / `charset: "escape"` JavaScript-escape modes; JSON/XML bodies
+  default to `application/json; charset=UTF-8`; URL-option and `bodyJs` JS
+  receive the URL origin as `baseUrl`; XML responses get one XML declaration
+  prefix when missing; `<1,2,3>` page templates; HTTP 4xx/5xx returned with body
+- source header `proxy` is consumed internally (not sent), conflicting proxy
+  entries fail; `javascript:` URLs resolve to empty
 - QuickJS sandbox for `@js:` / `<js>` / `jsLib` / `init` / `preUpdateJs` /
-  `webJs`: `java.*`, `Packages.*` shims, DOM/Jsoup methods, http helpers,
-  cookies, source/book/chapter variables, cache, crypto/encoding helpers, and
-  a bundled crypto-js 4.2.0 `CryptoJS` global with OS-secure
-  `WordArray.random`; scripts run in sloppy mode like Rhino (implicit globals
-  and `with` scopes); whole-page HTML content reaches a no-prefix JS rule as a
-  string like upstream, while selected elements stay DOM wrappers
+  `webJs`: `java.*`, `Packages.*` shims, DOM/Jsoup methods (`children`,
+  `getElementsByClass` Jsoup `hasClass` semantics, empty-attribute
+  `hasAttr`, case-insensitive/`abs:` attr lookup, `data`, `select`,
+  `outerHtml`/`html`/`text`/`ownText`), http helpers, cookies,
+  source/book/chapter variables, cache, crypto/encoding helpers, and a bundled
+  crypto-js 4.2.0 `CryptoJS` global with OS-secure `WordArray.random`; scripts
+  run in sloppy mode like Rhino (implicit globals and `with` scopes);
+  whole-page HTML content reaches a no-prefix JS rule as a string like
+  upstream, while selected elements stay DOM wrappers
 - JS request-header maps accept objects, JSON strings, or null; invalid JSON
   and non-map values throw catchable errors, matching upstream
   `parseJsRequestHeaders`
@@ -122,6 +139,16 @@ These are durable engine behaviors, not sample-specific results:
   malformed compressed bodies fail instead of returning garbage
 - multi-match CSS/XPath/JSONPath string rules join with newline like upstream;
   final string results unescape HTML4 entities
+- CSS `text`/`ownText` extraction follows Jsoup whitespace normalisation,
+  inline adjacency, block/`<br>` spacing, and script/style exclusion;
+  `textNodes` normalizes each direct text node and trims ASCII control/space;
+  attribute string rules deduplicate raw values in order and skip blanks;
+  `abs:attr` resolves through `<base href>` like Jsoup
+- HTML extractors keep `@html` script/style stripping separate from raw JS
+  `Element.html()`; void elements serialize without closing tags; text and
+  attribute escaping, comments, boolean attribute collapsing, and raw
+  script/style content match Jsoup (serialization is intentionally compact and
+  attributes are sorted for determinism because `scraper` uses a hash map)
 
 ### Host bridge and media pipeline
 

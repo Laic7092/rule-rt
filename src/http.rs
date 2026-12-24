@@ -109,6 +109,8 @@ impl HttpSession {
         host: &HostBridge,
     ) -> Result<Self> {
         let header_js = header.and_then(crate::rule::extract_js_script);
+        let source_proxy = extract_proxy_option(header)?;
+        let effective_proxy = source_proxy.or_else(|| proxy.map(str::to_string));
         let mut default_headers = if header_js.is_some() {
             HashMap::new()
         } else {
@@ -136,7 +138,7 @@ impl HttpSession {
                 let cookie_enabled = enabled_cookie_jar.unwrap_or(true);
                 let jar =
                     (cookie_store.is_none() && cookie_enabled).then(|| Arc::new(Jar::default()));
-                let proxy = proxy.map(str::to_string);
+                let proxy = effective_proxy;
                 let mut headers = HeaderMap::new();
                 for (name, value) in &default_headers {
                     if let (Ok(name), Ok(value)) = (
@@ -236,12 +238,21 @@ impl HttpSession {
         let raw_hex = options.raw_hex;
         let forced_charset = options.forced_charset;
         let response = self.request_bytes(method, url, headers, body, options)?;
-        let body = if raw_hex {
+        let content_type = header_value(&response.headers, "content-type");
+        let mut body = if raw_hex {
             hex::encode(&response.body)
         } else {
-            let content_type = header_value(&response.headers, "content-type");
             decode_body(&response.body, content_type, forced_charset)
         };
+        if !raw_hex
+            && content_type.is_some_and(is_xml_content_type)
+            && !body
+                .trim_start()
+                .get(..5)
+                .is_some_and(|head| head.eq_ignore_ascii_case("<?xml"))
+        {
+            body = format!("<?xml version=\"1.0\"?>{body}");
+        }
         Ok(Fetched {
             final_url: response.final_url,
             body,
@@ -328,7 +339,11 @@ impl HttpSession {
             merged_headers.extend(self.default_headers.clone());
         }
         if let Some(script) = &self.header_js {
-            merged_headers.extend(crate::js::eval_source_header(script, &self.source_url));
+            for (key, value) in crate::js::eval_source_header(script, &self.source_url) {
+                if !key.trim().eq_ignore_ascii_case("proxy") {
+                    merged_headers.insert(key, value);
+                }
+            }
         }
         merged_headers.extend(self.login_headers_for(url));
         merged_headers.extend(headers.clone());
@@ -345,7 +360,7 @@ impl HttpSession {
         }
         let timeout = timeout_ms
             .filter(|ms| *ms > 0)
-            .map(|ms| Duration::from_millis(ms.min(120_000)))
+            .map(|ms| Duration::from_millis(ms.min(i32::MAX as u64)))
             .unwrap_or(self.default_timeout);
 
         match &self.backend {
@@ -384,7 +399,7 @@ impl HttpSession {
                     crate::cancel::check()?;
                     let mut request = client.request(method_parsed.clone(), url);
                     if let Some(ms) = timeout_ms.filter(|ms| *ms > 0) {
-                        request = request.timeout(Duration::from_millis(ms.min(120_000)));
+                        request = request.timeout(Duration::from_millis(ms.min(i32::MAX as u64)));
                     }
                     for (name, value) in &merged_headers {
                         if let (Ok(name), Ok(value)) = (
@@ -566,7 +581,11 @@ impl HttpSession {
     pub fn request_headers_for(&self, url: &str) -> HashMap<String, String> {
         let mut headers = self.default_headers.clone();
         if let Some(script) = &self.header_js {
-            headers.extend(crate::js::eval_source_header(script, &self.source_url));
+            for (key, value) in crate::js::eval_source_header(script, &self.source_url) {
+                if !key.trim().eq_ignore_ascii_case("proxy") {
+                    headers.insert(key, value);
+                }
+            }
         }
         headers.extend(self.login_headers_for(url));
         let cookie = self.cookie_get(url);
@@ -703,6 +722,48 @@ fn header_value<'a>(headers: &'a HashMap<String, String>, needle: &str) -> Optio
         .map(|(_, value)| value.as_str())
 }
 
+fn is_xml_content_type(value: &str) -> bool {
+    let mime = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    (mime.starts_with("application/") || mime.starts_with("text/"))
+        && (mime.ends_with("/xml") || mime.ends_with("+xml"))
+}
+
+fn extract_proxy_option(header: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = header.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    if crate::rule::extract_js_script(raw).is_some() {
+        return Ok(None);
+    }
+    let Ok(serde_json::Value::Object(entries)) = crate::json_lenient::parse_lenient_json(raw)
+    else {
+        return Ok(None);
+    };
+    let mut proxy_option: Option<String> = None;
+    for (key, value) in entries {
+        if !key.trim().eq_ignore_ascii_case("proxy") {
+            continue;
+        }
+        let option = match value {
+            serde_json::Value::String(text) => text.trim().to_string(),
+            serde_json::Value::Null => String::new(),
+            other => other.to_string().trim().to_string(),
+        };
+        if let Some(existing) = &proxy_option {
+            if existing != &option {
+                return Err(Error::Http("Conflicting proxy options".to_string()));
+            }
+        }
+        proxy_option = Some(option);
+    }
+    Ok(proxy_option.filter(|value| !value.is_empty()))
+}
+
 fn parse_source_headers(header: Option<&str>) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Some(raw) = header.map(str::trim).filter(|raw| !raw.is_empty()) else {
@@ -715,6 +776,9 @@ fn parse_source_headers(header: Option<&str>) -> HashMap<String, String> {
         return map;
     };
     for (key, value) in entries {
+        if key.trim().eq_ignore_ascii_case("proxy") {
+            continue;
+        }
         let value = match value {
             serde_json::Value::String(text) => text,
             other => other.to_string(),

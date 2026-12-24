@@ -359,3 +359,44 @@ fn event_sink_receives_http_browser_js_verification_progress_and_warning_events(
     let json = serde_json::to_value(&events[0]).unwrap();
     assert!(json.get("type").is_some());
 }
+
+#[test]
+fn source_header_proxy_is_internal_and_conflicting_proxy_options_fail() {
+    let transport = Arc::new(StaticTransport::new(false));
+    let host = HostBridge::new().with_transport(transport.clone());
+    let engine = Engine::new(Config::default().with_host(host)).unwrap();
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&search_source("http://proxy-header.example", "a@text")).unwrap();
+    raw["header"] = json!(serde_json::to_string(&json!({
+        " Proxy\t": " http://127.0.0.1:8080 ",
+        "PROXY": "http://127.0.0.1:8080",
+        "X-Keep": "yes"
+    }))
+    .unwrap());
+    let source = engine.compile_json(&raw.to_string()).unwrap();
+    assert_eq!(source.search("q", 1).unwrap().len(), 1);
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0]
+        .headers
+        .keys()
+        .all(|name| !name.trim().eq_ignore_ascii_case("proxy")));
+    assert_eq!(
+        requests[0].headers.get("X-Keep").map(String::as_str),
+        Some("yes")
+    );
+
+    raw["header"] = json!(serde_json::to_string(&json!({
+        " Proxy\t": "http://127.0.0.1:8080",
+        "PROXY": "http://127.0.0.1:8081"
+    }))
+    .unwrap());
+    let error = engine
+        .compile_json(&raw.to_string())
+        .err()
+        .expect("conflicting proxy options should fail");
+    assert!(
+        error.to_string().contains("Conflicting proxy options"),
+        "{error}"
+    );
+}

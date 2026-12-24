@@ -146,22 +146,26 @@
   JsElement.prototype.ownText = function () { return N.ownText(this.__html); };
   JsElement.prototype.html = function () { return N.innerHtml(this.__html); };
   JsElement.prototype.outerHtml = function () { return this.__html; };
+  JsElement.prototype.data = function () { return N.data(this.__html); };
   JsElement.prototype.attr = function (name) {
     if (arguments.length > 1) return this;
     var value = N.attr(this.__html, String(name));
     return value == null ? '' : String(value);
   };
   JsElement.prototype.hasAttr = function (name) {
-    var value = N.attr(this.__html, String(name));
-    return value !== null && value !== undefined && String(value).length > 0;
+    return !!N.hasAttr(this.__html, String(name));
   };
   JsElement.prototype.id = function () { return this.attr('id'); };
   JsElement.prototype.className = function () { return this.attr('class'); };
   JsElement.prototype.tagName = function () { return N.tagName(this.__html); };
   JsElement.prototype.title = function () { return N.title(this.__html); };
-  JsElement.prototype.children = function () { return this.select('children'); };
+  JsElement.prototype.children = function () {
+    return new JsElements(parseJson(N.children(this.__html), []));
+  };
   JsElement.prototype.getElementsByTag = function (tag) { return this.select(String(tag)); };
-  JsElement.prototype.getElementsByClass = function (cls) { return this.select('.' + String(cls).split(/\s+/).join('.')); };
+  JsElement.prototype.getElementsByClass = function (cls) {
+    return new JsElements(parseJson(N.getElementsByClass(this.__html, String(cls)), []));
+  };
   JsElement.prototype.getElementById = function (id) { return this.select('#' + id).first(); };
   JsElement.prototype.toString = function () { return this.__html; };
   JsElement.prototype.__toOutput = function () { return this.__html; };

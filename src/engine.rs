@@ -11,7 +11,7 @@ use crate::host::BrowserRequest;
 use crate::host::HostBridge;
 use crate::http::{Fetched, FetchedBytes, RequestOptions};
 use crate::js::{JsConfig, JsInput};
-use crate::request::{encode_form_body_for_charset, encode_url_query, UrlSpec};
+use crate::request::{base_origin_string, encode_form_body_for_charset, encode_url_query, UrlSpec};
 use crate::rule::{render_url_rule, RulePlan};
 use crate::spec::{
     Book, Chapter, ContentOutcome, ExploreEntry, MediaKind, MediaResource, SearchBook, TocOutcome,
@@ -141,12 +141,12 @@ impl Config {
 fn first_source_value(raw: &str, label: &str) -> Result<serde_json::Value> {
     let value: serde_json::Value = serde_json::from_str(raw)?;
     match value {
-        serde_json::Value::Array(mut items) => items.drain(..).next().ok_or_else(|| {
-            Error::InvalidRule {
+        serde_json::Value::Array(mut items) => {
+            items.drain(..).next().ok_or_else(|| Error::InvalidRule {
                 rule: label.to_string(),
                 reason: format!("the JSON array contains no {label}"),
-            }
-        }),
+            })
+        }
         other => Ok(other),
     }
 }
@@ -302,8 +302,10 @@ impl CompiledSource {
         crate::cancel::check()?;
         let spec = UrlSpec::parse(raw_url.trim());
         let mut url = self.resolve_url_string(base, &spec.url);
+        let origin_base = base_origin_string(&url);
         if let Some(script) = spec.js.as_deref() {
-            let output = crate::js::eval_js(script, &JsInput::Text(url.clone()), &url, vars)?;
+            let output =
+                crate::js::eval_js(script, &JsInput::Text(url.clone()), &origin_base, vars)?;
             let output = output.trim();
             if !output.is_empty() {
                 url = self.resolve_url_string(base, output);
@@ -398,7 +400,7 @@ impl CompiledSource {
             let output = crate::js::eval_js(
                 script,
                 &JsInput::Text(fetched.body.clone()),
-                &fetched.final_url,
+                &origin_base,
                 vars,
             )?;
             fetched.body = output;
@@ -1518,7 +1520,10 @@ impl CompiledSource {
         if value.is_empty() {
             return String::new();
         }
-        if value.starts_with("data:") || value.starts_with("javascript:") {
+        if value.starts_with("javascript") {
+            return String::new();
+        }
+        if value.starts_with("data:") {
             return value.to_string();
         }
         let (url_part, options) = crate::request::split_url_options(value);

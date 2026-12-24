@@ -205,7 +205,7 @@ type InlineFilter = (Option<Arc<Selector>>, Filter);
 pub struct CssSelector {
     selector: Option<Arc<Selector>>,
     children_only: bool,
-    contains: Vec<ContainsCheck>,
+    legacy_class: Option<String>,
     inline_filters: Vec<InlineFilter>,
     filters: Vec<Filter>,
     index: Option<IndexSelection>,
@@ -258,11 +258,20 @@ impl IndexSelection {
                     }
                     start = start.clamp(0, len - 1);
                     end = end.clamp(0, len - 1);
-                    let step_value = if *step == 0 { 1 } else { step.abs() };
-                    if start == end || step_value >= len {
+                    if start == end || *step >= len {
                         push(start);
                         continue;
                     }
+                    // Upstream Kotlin conversion for `stepX`: positive values
+                    // stay unchanged, negative values below the list length wrap
+                    // by adding len, and otherwise step falls back to 1.
+                    let step_value = if *step > 0 {
+                        *step
+                    } else if -*step < len {
+                        *step + len
+                    } else {
+                        1
+                    };
                     if end > start {
                         let mut current = start;
                         while current <= end {
@@ -283,26 +292,41 @@ impl IndexSelection {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ContainsCheck {
-    selector: Option<Arc<Selector>>,
-    needle: String,
-    own: bool,
-}
-
 impl CssSelector {
     pub fn parse(raw: &str) -> std::result::Result<Self, String> {
         let (base, index) = extract_selector_index(raw.trim());
-        let children_only = base.trim() == "children";
-        let mut text = if children_only {
+        let trimmed_base = base.trim();
+        let children_only = trimmed_base == "children";
+        let legacy_class = if children_only {
+            None
+        } else {
+            trimmed_base.strip_prefix("class.").and_then(|rest| {
+                let class = rest.split('.').next().unwrap_or("");
+                (!class.is_empty()).then(|| class.to_string())
+            })
+        };
+        let legacy_text = if children_only || legacy_class.is_some() {
+            None
+        } else {
+            trimmed_base
+                .strip_prefix("text.")
+                .map(|rest| rest.split('.').next().unwrap_or("").trim().to_string())
+                .filter(|needle| !needle.is_empty())
+        };
+        let legacy_needle = legacy_text.clone();
+        let mut text = if children_only || legacy_class.is_some() {
             String::new()
+        } else if legacy_text.is_some() {
+            "*".to_string()
         } else {
             normalize_legacy_selector(&base)
         };
         text = normalize_attribute_values(&text);
-        let (text_without_contains, contains) = extract_contains(&text);
-        let (text_without_filters, inline_filters) = extract_inline_filters(&text_without_contains);
-        let mut text = text_without_filters;
+        let (text_without_inline, mut inline_filters) = extract_inline_filters(&text)?;
+        let mut text = text_without_inline;
+        if let Some(needle) = legacy_needle {
+            inline_filters.insert(0, (None, Filter::ContainsOwn(needle)));
+        }
 
         let mut filters = Vec::new();
         loop {
@@ -318,7 +342,8 @@ impl CssSelector {
         let selector = if trimmed.is_empty() {
             None
         } else {
-            Some(Arc::new(Selector::parse(trimmed).map_err(|error| {
+            let rewritten = rewrite_attribute_selectors(&rewrite_class_selectors(trimmed));
+            Some(Arc::new(Selector::parse(&rewritten).map_err(|error| {
                 format!("invalid CSS selector `{trimmed}`: {error:?}")
             })?))
         };
@@ -326,7 +351,7 @@ impl CssSelector {
         Ok(Self {
             selector,
             children_only,
-            contains,
+            legacy_class,
             inline_filters,
             filters,
             index,
@@ -335,8 +360,8 @@ impl CssSelector {
 
     pub fn is_current(&self) -> bool {
         !self.children_only
+            && self.legacy_class.is_none()
             && self.selector.is_none()
-            && self.contains.is_empty()
             && self.inline_filters.is_empty()
             && self.filters.is_empty()
             && self.index.is_none()
@@ -344,18 +369,17 @@ impl CssSelector {
 
     pub fn select_document<'a>(&self, doc: &'a Html) -> Vec<ElementRef<'a>> {
         let base: Vec<ElementRef<'a>> = if self.children_only {
-            doc.root_element()
-                .children()
-                .filter_map(ElementRef::wrap)
-                .collect()
+            // Upstream starts from the Jsoup Document, whose children are the
+            // root `<html>` element.
+            vec![doc.root_element()]
+        } else if let Some(class) = &self.legacy_class {
+            let mut matches = Vec::new();
+            collect_by_jsoup_class(doc.root_element(), class, &mut matches);
+            matches
         } else {
             match &self.selector {
                 Some(selector) => doc.select(selector).collect(),
-                None => doc
-                    .root_element()
-                    .descendants()
-                    .filter_map(ElementRef::wrap)
-                    .collect(),
+                None => vec![doc.root_element()],
             }
         };
         self.apply(base)
@@ -367,6 +391,10 @@ impl CssSelector {
         }
         let base: Vec<ElementRef<'a>> = if self.children_only {
             element.children().filter_map(ElementRef::wrap).collect()
+        } else if let Some(class) = &self.legacy_class {
+            let mut matches = Vec::new();
+            collect_by_jsoup_class(element, class, &mut matches);
+            matches
         } else {
             match &self.selector {
                 Some(selector) => {
@@ -377,16 +405,14 @@ impl CssSelector {
                     matches.extend(element.select(selector));
                     matches
                 }
-                None => element.descendants().filter_map(ElementRef::wrap).collect(),
+                // Before-rule empty in upstream selects direct children.
+                None => element.children().filter_map(ElementRef::wrap).collect(),
             }
         };
         self.apply(base)
     }
 
     fn apply<'a>(&self, mut matches: Vec<ElementRef<'a>>) -> Vec<ElementRef<'a>> {
-        if !self.contains.is_empty() {
-            matches.retain(|el| self.matches_contains(*el));
-        }
         if !self.inline_filters.is_empty() {
             matches.retain(|el| self.matches_inline_filters(*el));
         }
@@ -466,35 +492,6 @@ impl CssSelector {
             false
         })
     }
-
-    fn matches_contains(&self, el: ElementRef<'_>) -> bool {
-        self.contains.iter().all(|check| {
-            let needle = check.needle.to_lowercase();
-            let Some(selector) = &check.selector else {
-                let text = if check.own {
-                    own_text(&el)
-                } else {
-                    element_text(&el)
-                };
-                return text.to_lowercase().contains(&needle);
-            };
-            let mut current = Some(el);
-            while let Some(node) = current {
-                if selector.matches(&node) {
-                    let text = if check.own {
-                        own_text(&node)
-                    } else {
-                        element_text(&node)
-                    };
-                    if text.to_lowercase().contains(&needle) {
-                        return true;
-                    }
-                }
-                current = node.parent().and_then(ElementRef::wrap);
-            }
-            false
-        })
-    }
 }
 
 fn normalize_attribute_values(selector: &str) -> String {
@@ -511,45 +508,6 @@ fn normalize_attribute_values(selector: &str) -> String {
             format!("[{name}{op}\"{value}\"]")
         })
         .into_owned()
-}
-
-fn extract_contains(input: &str) -> (String, Vec<ContainsCheck>) {
-    static CONTAINS: OnceLock<Regex> = OnceLock::new();
-    let regex = CONTAINS.get_or_init(|| {
-        Regex::new(r#":contains(Own)?\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)"#)
-            .expect("valid contains regex")
-    });
-    let mut text = input.to_string();
-    let mut checks = Vec::new();
-    while let Some(captures) = regex.captures(&text) {
-        let Some(full) = captures.get(0) else {
-            break;
-        };
-        let own = captures.get(1).is_some();
-        let needle = captures
-            .get(2)
-            .or_else(|| captures.get(3))
-            .or_else(|| captures.get(4))
-            .map(|m| m.as_str().trim().to_string())
-            .unwrap_or_default();
-        let prefix = text[..full.start()]
-            .trim_end()
-            .trim_end_matches(['>', '+', '~'])
-            .trim_end()
-            .to_string();
-        let prefix = if prefix.is_empty() {
-            None
-        } else {
-            Selector::parse(&prefix).ok().map(Arc::new)
-        };
-        checks.push(ContainsCheck {
-            selector: prefix,
-            needle,
-            own,
-        });
-        text.replace_range(full.start()..full.end(), "");
-    }
-    (text, checks)
 }
 
 fn filter_matches_node(el: ElementRef<'_>, filter: &Filter) -> bool {
@@ -575,57 +533,15 @@ fn filter_matches_node(el: ElementRef<'_>, filter: &Filter) -> bool {
     }
 }
 
-fn extract_inline_filters(input: &str) -> (String, Vec<InlineFilter>) {
-    static INDEX_FILTER: OnceLock<Regex> = OnceLock::new();
-    static FLAG_FILTER: OnceLock<Regex> = OnceLock::new();
-    let index_regex = INDEX_FILTER.get_or_init(|| {
-        Regex::new(r":(eq|lt|gt)\(\s*(-?\d+)\s*\)").expect("valid inline filter regex")
-    });
-    let flag_regex = FLAG_FILTER.get_or_init(|| {
-        Regex::new(r":(first|last)([\s>+~.#\[:]|$)").expect("valid inline flag regex")
-    });
+fn extract_inline_filters(input: &str) -> Result<(String, Vec<InlineFilter>), String> {
     let mut text = input.to_string();
     let mut filters = Vec::new();
+    let mut from = 0usize;
     loop {
-        let index_match = index_regex.captures(&text);
-        let flag_match = flag_regex.captures(&text);
-        let use_index = match (&index_match, &flag_match) {
-            (Some(index), Some(flag)) => {
-                index.get(0).unwrap().start() <= flag.get(0).unwrap().start()
-            }
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
+        let Some(found) = find_next_inline_filter(&text, from) else {
+            break;
         };
-        let (start, end, replacement, filter) = if use_index {
-            let captures = index_match.as_ref().unwrap();
-            let full = captures.get(0).unwrap();
-            let kind = captures.get(1).unwrap().as_str();
-            let value = captures
-                .get(2)
-                .unwrap()
-                .as_str()
-                .parse::<i32>()
-                .unwrap_or(0);
-            let filter = match kind {
-                "lt" => Filter::Lt(value),
-                "gt" => Filter::Gt(value),
-                _ => Filter::Eq(value),
-            };
-            (full.start(), full.end(), String::new(), filter)
-        } else {
-            let captures = flag_match.as_ref().unwrap();
-            let full = captures.get(0).unwrap();
-            let kind = captures.get(1).unwrap().as_str();
-            let tail = captures.get(2).unwrap().as_str();
-            let filter = if kind == "first" {
-                Filter::First
-            } else {
-                Filter::Last
-            };
-            (full.start(), full.end(), tail.to_string(), filter)
-        };
-        let prefix = text[..start]
+        let prefix = text[..found.start]
             .trim_end()
             .trim_end_matches(['>', '+', '~'])
             .trim_end()
@@ -633,42 +549,397 @@ fn extract_inline_filters(input: &str) -> (String, Vec<InlineFilter>) {
         let selector = if prefix.is_empty() {
             None
         } else {
-            Selector::parse(&prefix).ok().map(Arc::new)
+            Some(Arc::new(Selector::parse(&prefix).map_err(|error| {
+                format!("invalid CSS selector `{prefix}`: {error:?}")
+            })?))
+        };
+        let filter = match found.kind {
+            InlineFilterKind::Contains(text) => Filter::Contains(text),
+            InlineFilterKind::ContainsOwn(text) => Filter::ContainsOwn(text),
+            InlineFilterKind::Matches(pattern) => Filter::Matches(
+                Regex::new(&pattern)
+                    .map_err(|error| format!("invalid CSS :matches regex `{pattern}`: {error}"))?,
+            ),
+            InlineFilterKind::MatchesOwn(pattern) => {
+                Filter::MatchesOwn(Regex::new(&pattern).map_err(|error| {
+                    format!("invalid CSS :matchesOwn regex `{pattern}`: {error}")
+                })?)
+            }
+            InlineFilterKind::Eq(value) => Filter::Eq(value),
+            InlineFilterKind::Lt(value) => Filter::Lt(value),
+            InlineFilterKind::Gt(value) => Filter::Gt(value),
+            InlineFilterKind::First => Filter::First,
+            InlineFilterKind::Last => Filter::Last,
         };
         filters.push((selector, filter));
-        text.replace_range(start..end, &replacement);
+        text.replace_range(found.start..found.end, "");
+        from = found.start;
     }
-    (text, filters)
+    Ok((text, filters))
+}
+
+enum InlineFilterKind {
+    Contains(String),
+    ContainsOwn(String),
+    Matches(String),
+    MatchesOwn(String),
+    Eq(i32),
+    Lt(i32),
+    Gt(i32),
+    First,
+    Last,
+}
+
+struct FoundInlineFilter {
+    start: usize,
+    end: usize,
+    kind: InlineFilterKind,
+}
+
+fn unescape_selector_argument(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_nonnegative_index(raw: &str) -> Option<i32> {
+    raw.trim().parse::<i32>().ok().filter(|value| *value >= 0)
+}
+
+fn find_next_inline_filter(text: &str, from: usize) -> Option<FoundInlineFilter> {
+    let bytes = text.as_bytes();
+    let mut colon = from;
+    while colon < bytes.len() {
+        let Some(rel) = text[colon..].find(':') else {
+            return None;
+        };
+        colon += rel;
+        let after = colon + 1;
+        let rest = &text[after..];
+        const FUNCTION_NAMES: &[&str] = &[
+            "containsOwn",
+            "contains",
+            "matchesOwn",
+            "matches",
+            "eq",
+            "lt",
+            "gt",
+        ];
+        let mut function_match = None;
+        for name in FUNCTION_NAMES {
+            if let Some(tail) = rest.strip_prefix(name) {
+                if tail.starts_with('(') {
+                    function_match = Some((*name, after + name.len()));
+                    break;
+                }
+            }
+        }
+        if let Some((name, open_index)) = function_match {
+            let mut depth = 0i32;
+            let mut escaped = false;
+            let mut close = None;
+            for (offset, ch) in text[open_index..].char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open_index + offset);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = close?;
+            let raw_args = &text[open_index + 1..close];
+            let kind = match name {
+                "contains" => InlineFilterKind::Contains(unescape_selector_argument(raw_args)),
+                "containsOwn" => {
+                    InlineFilterKind::ContainsOwn(unescape_selector_argument(raw_args))
+                }
+                "matches" => InlineFilterKind::Matches(raw_args.to_string()),
+                "matchesOwn" => InlineFilterKind::MatchesOwn(raw_args.to_string()),
+                "eq" => InlineFilterKind::Eq(parse_nonnegative_index(raw_args)?),
+                "lt" => InlineFilterKind::Lt(parse_nonnegative_index(raw_args)?),
+                "gt" => InlineFilterKind::Gt(parse_nonnegative_index(raw_args)?),
+                _ => unreachable!(),
+            };
+            return Some(FoundInlineFilter {
+                start: colon,
+                end: close + 1,
+                kind,
+            });
+        }
+        for (name, kind) in [
+            ("first", InlineFilterKind::First),
+            ("last", InlineFilterKind::Last),
+        ] {
+            if let Some(tail) = rest.strip_prefix(name) {
+                let next = tail.chars().next();
+                let valid_boundary = match next {
+                    None => true,
+                    Some(ch) => {
+                        ch.is_whitespace() || matches!(ch, '>' | '+' | '~' | '.' | '#' | '[' | ':')
+                    }
+                };
+                if valid_boundary {
+                    return Some(FoundInlineFilter {
+                        start: colon,
+                        end: after + name.len(),
+                        kind,
+                    });
+                }
+            }
+        }
+        colon = after;
+    }
+    None
+}
+
+fn rewrite_class_selectors(selector: &str) -> String {
+    let mut out = String::with_capacity(selector.len() + 16);
+    let chars: Vec<char> = selector.chars().collect();
+    let mut i = 0usize;
+    let mut square = 0i32;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(active) = quote {
+            out.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 1;
+                out.push(chars[i]);
+            } else if ch == active {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                out.push(ch);
+                i += 1;
+            }
+            '\\' => {
+                out.push(ch);
+                i += 1;
+                if i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '[' => {
+                square += 1;
+                out.push(ch);
+                i += 1;
+            }
+            ']' => {
+                square -= 1;
+                out.push(ch);
+                i += 1;
+            }
+            '.' if square == 0 => {
+                let start = i + 1;
+                let mut j = start;
+                let mut name = String::new();
+                while j < chars.len() {
+                    let c = chars[j];
+                    if c == '\\' && j + 1 < chars.len() {
+                        name.push(chars[j + 1]);
+                        j += 2;
+                    } else if c.is_alphanumeric() || matches!(c, '_' | '-' | '\u{80}'..) {
+                        name.push(c);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if name.is_empty() {
+                    out.push('.');
+                    i += 1;
+                } else {
+                    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+                    out.push_str("[class~=\"");
+                    out.push_str(&escaped);
+                    out.push_str("\" i]");
+                    i = j;
+                }
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn rewrite_attribute_selectors(selector: &str) -> String {
+    let mut out = String::with_capacity(selector.len() + 8);
+    let chars: Vec<char> = selector.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '[' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let mut quote: Option<char> = None;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(active) = quote {
+                if ch == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if ch == active {
+                    quote = None;
+                }
+                i += 1;
+            } else {
+                match ch {
+                    '"' | '\'' => {
+                        quote = Some(ch);
+                        i += 1;
+                    }
+                    '\\' => i += 2,
+                    ']' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+        let bracket: String = chars[start..i].iter().collect();
+        let inner = &bracket[1..bracket.len().saturating_sub(1)];
+        let trimmed_inner = inner.trim();
+        let mut operator_end = None;
+        let mut operator_kind = None;
+        let mut j = 0usize;
+        let inner_chars: Vec<char> = trimmed_inner.chars().collect();
+        let mut in_value_quote: Option<char> = None;
+        while j < inner_chars.len() {
+            let ch = inner_chars[j];
+            if let Some(active) = in_value_quote {
+                if ch == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if ch == active {
+                    in_value_quote = None;
+                }
+                j += 1;
+                continue;
+            }
+            match ch {
+                '"' | '\'' => {
+                    in_value_quote = Some(ch);
+                    j += 1;
+                }
+                '=' => {
+                    let (start_op, kind) = if j > 0 {
+                        match inner_chars[j - 1] {
+                            '^' | '$' | '*' | '~' | '|' | '!' => (j - 1, inner_chars[j - 1]),
+                            _ => (j, '='),
+                        }
+                    } else {
+                        (j, '=')
+                    };
+                    operator_end = Some(j + 1);
+                    operator_kind = Some(kind);
+                    let _ = start_op;
+                    break;
+                }
+                _ => j += 1,
+            }
+        }
+        if let (Some(op_end), Some(kind)) = (operator_end, operator_kind) {
+            let needs_flag = matches!(kind, '=' | '^' | '$' | '*');
+            let value_part = trimmed_inner[op_end..].trim();
+            let has_flag = {
+                let mut pieces = value_part.rsplitn(2, char::is_whitespace);
+                let last = pieces.next().unwrap_or("");
+                let before = pieces.next().unwrap_or("");
+                !before.is_empty() && (last == "i" || last == "s")
+            };
+            if needs_flag && !has_flag {
+                out.push('[');
+                out.push_str(trimmed_inner);
+                out.push_str(" i]");
+            } else {
+                out.push_str(&bracket);
+            }
+        } else {
+            out.push_str(&bracket);
+        }
+    }
+    out
 }
 
 fn normalize_legacy_selector(raw: &str) -> String {
     let selector = raw.trim();
-    if let Some(rest) = selector.strip_prefix("class.") {
-        let rest = rest.trim_end_matches('.').trim();
-        let classes: Vec<&str> = rest
-            .split_whitespace()
-            .filter(|part| !part.is_empty())
-            .collect();
-        if !classes.is_empty() {
-            return format!(".{}", classes.join("."));
-        }
-    }
     if let Some(rest) = selector.strip_prefix("id.") {
-        let rest = rest.trim_end_matches('.').trim();
+        let rest = rest.split('.').next().unwrap_or("").trim();
         if !rest.is_empty() {
             return format!("#{rest}");
         }
     }
     if let Some(rest) = selector.strip_prefix("tag.") {
-        let rest = rest.trim_end_matches('.').trim();
+        let rest = rest.split('.').next().unwrap_or("").trim();
         if !rest.is_empty() {
             return rest.to_string();
         }
     }
-    if selector == "children" {
-        return "> *".to_string();
-    }
     selector.trim_end_matches('.').to_string()
+}
+
+fn jsoup_has_class(el: ElementRef<'_>, class_name: &str) -> bool {
+    let Some(class_attr) = el.value().attr("class") else {
+        return false;
+    };
+    if class_attr.is_empty() {
+        return false;
+    }
+    if class_attr.len() == class_name.len() {
+        return class_attr.eq_ignore_ascii_case(class_name);
+    }
+    class_attr
+        .split(char::is_whitespace)
+        .filter(|token| !token.is_empty())
+        .any(|token| token.len() == class_name.len() && token.eq_ignore_ascii_case(class_name))
+}
+
+fn collect_by_jsoup_class<'a>(el: ElementRef<'a>, class_name: &str, out: &mut Vec<ElementRef<'a>>) {
+    if jsoup_has_class(el, class_name) {
+        out.push(el);
+    }
+    for child in el.children() {
+        if let Some(child_el) = ElementRef::wrap(child) {
+            collect_by_jsoup_class(child_el, class_name, out);
+        }
+    }
 }
 
 fn extract_selector_index(selector: &str) -> (String, Option<IndexSelection>) {
@@ -689,35 +960,31 @@ fn extract_selector_index(selector: &str) -> (String, Option<IndexSelection>) {
                         base = stripped.trim_end().to_string();
                         selection.exclude = true;
                     }
-                    if !base.is_empty() {
-                        return (base, Some(selection));
-                    }
+                    return (base, Some(selection));
                 }
             }
         }
     }
     static LEGACY: OnceLock<Regex> = OnceLock::new();
     let legacy = LEGACY.get_or_init(|| {
-        Regex::new(r"^(.+?)([.!])(-?\d+(?::-?\d+)*)$").expect("valid legacy index regex")
+        Regex::new(r"^(.*?)([.!])(-?\d+(?::-?\d+)*)$").expect("valid legacy index regex")
     });
     if let Some(captures) = legacy.captures(trimmed) {
         let base = captures.get(1).map(|m| m.as_str()).unwrap_or("");
         let delim = captures.get(2).map(|m| m.as_str()).unwrap_or(".");
         let raw_indexes = captures.get(3).map(|m| m.as_str()).unwrap_or("");
-        if !base.is_empty() {
-            let tokens: Option<Vec<IndexToken>> = raw_indexes
-                .split(':')
-                .map(|item| item.parse::<i32>().ok().map(IndexToken::Single))
-                .collect();
-            if let Some(tokens) = tokens.filter(|tokens| !tokens.is_empty()) {
-                return (
-                    base.to_string(),
-                    Some(IndexSelection {
-                        tokens,
-                        exclude: delim == "!",
-                    }),
-                );
-            }
+        let tokens: Option<Vec<IndexToken>> = raw_indexes
+            .split(':')
+            .map(|item| item.parse::<i32>().ok().map(IndexToken::Single))
+            .collect();
+        if let Some(tokens) = tokens.filter(|tokens| !tokens.is_empty()) {
+            return (
+                base.to_string(),
+                Some(IndexSelection {
+                    tokens,
+                    exclude: delim == "!",
+                }),
+            );
         }
     }
     (trimmed.to_string(), None)
@@ -740,7 +1007,11 @@ fn parse_index_list(inner: &str) -> Option<IndexSelection> {
     }
     let mut tokens = Vec::new();
     for raw_part in content.split(',') {
-        let part = raw_part.trim();
+        let mut part = raw_part.trim();
+        if let Some(stripped) = part.strip_prefix('!') {
+            exclude = true;
+            part = stripped.trim_start();
+        }
         if part.is_empty() {
             continue;
         }
@@ -872,7 +1143,7 @@ fn matches_sibling_index(el: &ElementRef<'_>, target: i32) -> bool {
 }
 
 pub fn serialize_document(doc: &Html) -> String {
-    format!("<html>{}</html>", doc.root_element().inner_html())
+    outer_html(&doc.root_element())
 }
 
 pub fn select_outer_htmls(html: &str, selector: &str) -> Vec<String> {
@@ -951,11 +1222,51 @@ pub fn html_node_inner(html: &str) -> String {
     inner_html(&first)
 }
 
+fn element_attr<'a>(el: &ElementRef<'a>, name: &str) -> Option<&'a str> {
+    el.value()
+        .attrs()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
 pub fn html_node_attr(html: &str, name: &str) -> String {
     let doc = parse_document(html);
     let root = content_root(&doc);
     let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
-    first.value().attr(name).unwrap_or_default().to_string()
+    if let Some(abs_attr) = name.strip_prefix("abs:") {
+        return resolve_abs_attribute(&first, abs_attr).unwrap_or_default();
+    }
+    element_attr(&first, name).unwrap_or_default().to_string()
+}
+
+pub fn html_node_has_attr(html: &str, name: &str) -> bool {
+    let doc = parse_document(html);
+    let root = content_root(&doc);
+    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    element_attr(&first, name).is_some()
+}
+
+pub fn html_node_children(html: &str) -> Vec<String> {
+    let doc = parse_document(html);
+    let root = content_root(&doc);
+    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    first
+        .children()
+        .filter_map(ElementRef::wrap)
+        .map(|child| outer_html(&child))
+        .collect()
+}
+
+pub fn html_node_get_elements_by_class(html: &str, class_name: &str) -> Vec<String> {
+    let doc = parse_document(html);
+    let root = content_root(&doc);
+    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    let mut matches = Vec::new();
+    collect_by_jsoup_class(first, class_name, &mut matches);
+    matches
+        .into_iter()
+        .map(|element| outer_html(&element))
+        .collect()
 }
 
 pub fn html_node_tag(html: &str) -> String {
@@ -972,6 +1283,38 @@ fn content_root(doc: &Html) -> ElementRef<'_> {
         .unwrap_or_else(|| doc.root_element())
 }
 
+fn collect_element_data(el: ElementRef<'_>, out: &mut String) {
+    let name = el.value().name();
+    if name == "script" || name == "style" {
+        for child in el.children() {
+            if let Some(text) = child.value().as_text() {
+                out.push_str(&text.text);
+            }
+        }
+        return;
+    }
+    for child in el.children() {
+        match child.value() {
+            Node::Comment(comment) => out.push_str(&comment.comment),
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    collect_element_data(child_el, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn html_node_data(html: &str) -> String {
+    let doc = parse_document(html);
+    let root = content_root(&doc);
+    let first = root.children().find_map(ElementRef::wrap).unwrap_or(root);
+    let mut out = String::new();
+    collect_element_data(first, &mut out);
+    out
+}
+
 pub fn html_node_title(html: &str) -> String {
     let doc = parse_document(html);
     doc.select(&Selector::parse("title").expect("valid title selector"))
@@ -982,29 +1325,152 @@ pub fn html_node_title(html: &str) -> String {
         .to_string()
 }
 
+fn is_jsoup_block(name: &str) -> bool {
+    matches!(
+        name,
+        "html"
+            | "head"
+            | "body"
+            | "frameset"
+            | "script"
+            | "noscript"
+            | "style"
+            | "meta"
+            | "link"
+            | "title"
+            | "frame"
+            | "noframes"
+            | "section"
+            | "nav"
+            | "aside"
+            | "hgroup"
+            | "header"
+            | "footer"
+            | "p"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "pre"
+            | "div"
+            | "blockquote"
+            | "hr"
+            | "address"
+            | "figure"
+            | "figcaption"
+            | "form"
+            | "fieldset"
+            | "ins"
+            | "del"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "li"
+            | "table"
+            | "caption"
+            | "th"
+            | "td"
+            | "article"
+            | "main"
+            | "details"
+            | "template"
+            | "canvas"
+            | "video"
+            | "audio"
+    )
+}
+
+fn is_jsoup_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\x0C' | '\r' | '\u{00A0}')
+}
+
+fn last_char_is_whitespace(text: &str) -> bool {
+    text.chars().last().is_some_and(is_jsoup_whitespace)
+}
+
+fn append_normalised_whitespace(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        if is_jsoup_whitespace(ch) {
+            if !out.is_empty() && !last_char_is_whitespace(out) {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+fn append_element_text(el: ElementRef<'_>, out: &mut String) {
+    let name = el.value().name();
+    if !out.is_empty() && (name == "br" || is_jsoup_block(name)) && !last_char_is_whitespace(out) {
+        out.push(' ');
+    }
+    // Jsoup's TextNode traversal does not expose script/style data as text,
+    // while their block boundaries still separate surrounding text.
+    if name == "script" || name == "style" {
+        return;
+    }
+    for child in el.children() {
+        if let Some(node) = child.value().as_text() {
+            append_normalised_whitespace(out, &node.text);
+        } else if let Some(child_el) = ElementRef::wrap(child) {
+            append_element_text(child_el, out);
+        }
+    }
+}
+
 pub fn element_text(el: &ElementRef<'_>) -> String {
-    let joined = el.text().collect::<Vec<_>>().join(" ");
-    joined.trim().to_string()
+    let mut text = String::new();
+    append_element_text(*el, &mut text);
+    text.trim().to_string()
 }
 
 pub fn own_text(el: &ElementRef<'_>) -> String {
     let mut text = String::new();
     for child in el.children() {
         if let Some(node) = child.value().as_text() {
-            text.push_str(node.text.trim());
-            text.push(' ');
+            append_normalised_whitespace(&mut text, &node.text);
+        } else if let Some(child_el) = ElementRef::wrap(child) {
+            if child_el.value().name() == "br"
+                && !text.is_empty()
+                && !last_char_is_whitespace(&text)
+            {
+                text.push(' ');
+            }
         }
     }
     text.trim().to_string()
 }
 
+fn normalise_jsoup_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_whitespace = false;
+    for ch in text.chars() {
+        if is_jsoup_whitespace(ch) {
+            if !in_whitespace {
+                out.push(' ');
+                in_whitespace = true;
+            }
+        } else {
+            out.push(ch);
+            in_whitespace = false;
+        }
+    }
+    out
+}
+
 pub fn text_nodes(el: &ElementRef<'_>) -> String {
-    // Jsoup's Element.textNodes() returns direct child text nodes only.
-    // The extractor trims each node and joins non-empty values with newlines.
+    // Jsoup's TextNode.text() normalises whitespace, then Legado trims ASCII
+    // control/space characters (`it <= ' '`) from each direct text node.
     let mut out = Vec::new();
     for child in el.children() {
         if let Some(text) = child.value().as_text() {
-            let trimmed = text.text.trim();
+            let normalised = normalise_jsoup_whitespace(&text.text);
+            let trimmed = normalised.trim_matches(|ch: char| ch <= ' ');
             if !trimmed.is_empty() {
                 out.push(trimmed.to_string());
             }
@@ -1014,58 +1480,166 @@ pub fn text_nodes(el: &ElementRef<'_>) -> String {
 }
 
 pub fn inner_html(el: &ElementRef<'_>) -> String {
-    let raw = el.inner_html();
-    static SCRIPT_STYLE: OnceLock<Regex> = OnceLock::new();
-    let regex = SCRIPT_STYLE.get_or_init(|| {
-        Regex::new("(?is)<script\\b[^>]*>.*?</script>|<style\\b[^>]*>.*?</style>")
-            .expect("valid regex")
-    });
-    regex.replace_all(&raw, "").into_owned()
+    // Jsoup's `Element.html()` returns raw inner HTML, including script/style.
+    // Legado only strips script/style for the CSS `@html` extractor.
+    let mut out = String::new();
+    write_children(*el, &mut out, false);
+    out
 }
 
 pub fn outer_html(el: &ElementRef<'_>) -> String {
-    outer_html_impl(el, false)
+    serialize_element(*el, false)
 }
 
 // Legado CSS @html returns outer HTML with script/style elements removed.
 pub fn outer_html_without_scripts(el: &ElementRef<'_>) -> String {
-    outer_html_impl(el, true)
+    serialize_element(*el, true)
 }
 
-fn outer_html_impl(el: &ElementRef<'_>, skip_script_style: bool) -> String {
-    fn write(el: ElementRef<'_>, out: &mut String, skip_script_style: bool) {
-        let name = el.value().name();
-        if skip_script_style && (name == "script" || name == "style") {
-            return;
+fn escape_html_text(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\u{00A0}' => out.push_str("&nbsp;"),
+            _ => out.push(ch),
         }
-        out.push('<');
-        out.push_str(name);
-        for (key, value) in el.value().attrs() {
-            out.push(' ');
-            out.push_str(key);
+    }
+}
+
+fn escape_html_attr(value: &str, out: &mut String) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\u{00A0}' => out.push_str("&nbsp;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn should_collapse_attribute(key: &str, value: &str) -> bool {
+    const BOOLEAN_ATTRIBUTES: &[&str] = &[
+        "allowfullscreen",
+        "async",
+        "autofocus",
+        "checked",
+        "compact",
+        "declare",
+        "default",
+        "defer",
+        "disabled",
+        "formnovalidate",
+        "hidden",
+        "inert",
+        "ismap",
+        "itemscope",
+        "multiple",
+        "muted",
+        "nohref",
+        "noresize",
+        "noshade",
+        "novalidate",
+        "nowrap",
+        "open",
+        "readonly",
+        "required",
+        "reversed",
+        "seamless",
+        "selected",
+        "sortable",
+        "truespeed",
+        "typemustmatch",
+    ];
+    BOOLEAN_ATTRIBUTES.contains(&key.to_ascii_lowercase().as_str())
+        && (value.is_empty() || value.eq_ignore_ascii_case(key))
+}
+
+fn serialize_element(el: ElementRef<'_>, skip_script_style: bool) -> String {
+    let mut out = String::new();
+    write_element(el, &mut out, skip_script_style);
+    out
+}
+
+fn write_element(el: ElementRef<'_>, out: &mut String, skip_script_style: bool) {
+    let name = el.value().name();
+    if skip_script_style && (name == "script" || name == "style") {
+        return;
+    }
+    out.push('<');
+    out.push_str(name);
+    // scraper stores attributes in a hash map; sort them so serialization is
+    // deterministic. Jsoup preserves source order, which scraper does not keep.
+    let mut attrs: Vec<(&str, &str)> = el
+        .value()
+        .attrs()
+        .map(|(key, value)| (key, value))
+        .collect();
+    attrs.sort_by(|left, right| left.0.cmp(right.0));
+    for (key, value) in attrs {
+        out.push(' ');
+        out.push_str(key);
+        if !should_collapse_attribute(key, value) {
             out.push_str("=\"");
-            out.push_str(&value.replace('&', "&amp;").replace('"', "&quot;"));
+            escape_html_attr(value, out);
             out.push('"');
         }
-        out.push('>');
-        for child in el.children() {
-            match child.value() {
-                Node::Text(text) => out.push_str(&text.text),
-                Node::Element(_) => {
-                    if let Some(child_el) = ElementRef::wrap(child) {
-                        write(child_el, out, skip_script_style);
-                    }
+    }
+    out.push('>');
+    if !is_void_element(name) {
+        if name == "script" || name == "style" {
+            for child in el.children() {
+                if let Some(text) = child.value().as_text() {
+                    out.push_str(&text.text);
                 }
-                _ => {}
             }
+        } else {
+            write_children(el, out, skip_script_style);
         }
         out.push_str("</");
         out.push_str(name);
         out.push('>');
     }
-    let mut out = String::new();
-    write(*el, &mut out, skip_script_style);
-    out
+}
+
+fn write_children(el: ElementRef<'_>, out: &mut String, skip_script_style: bool) {
+    for child in el.children() {
+        match child.value() {
+            Node::Text(text) => escape_html_text(&text.text, out),
+            Node::Comment(comment) => {
+                out.push_str("<!--");
+                out.push_str(&comment.comment);
+                out.push_str("-->");
+            }
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    write_element(child_el, out, skip_script_style);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_void_element(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
 }
 
 pub fn extract_element(el: &ElementRef<'_>, extractor: &str) -> Option<String> {
@@ -1091,19 +1665,64 @@ pub fn extract_element(el: &ElementRef<'_>, extractor: &str) -> Option<String> {
                         .and_then(|s| s.strip_suffix(']'))
                 })
                 .unwrap_or(extractor);
-            el.value()
-                .attr(attr)
-                .and_then(|value| non_empty(value.to_string()))
+            let value = if let Some(abs_attr) = attr.strip_prefix("abs:") {
+                resolve_abs_attribute(el, abs_attr)?
+            } else {
+                element_attr(el, attr)?.to_string()
+            };
+            if value.trim().is_empty() {
+                None
+            } else {
+                Some(value)
+            }
         }
     }
 }
 
+fn resolve_abs_attribute(el: &ElementRef<'_>, attr: &str) -> Option<String> {
+    let raw = element_attr(el, attr)?.trim();
+    let mut root = *el;
+    while let Some(parent) = root.parent().and_then(ElementRef::wrap) {
+        root = parent;
+    }
+    let base = Selector::parse("base[href]")
+        .ok()
+        .and_then(|selector| root.select(&selector).next())
+        .and_then(|base| element_attr(&base, "href"))
+        .and_then(|href| url::Url::parse(href.trim()).ok());
+    if url::Url::parse(raw).is_ok() {
+        return Some(raw.to_string());
+    }
+    base.and_then(|base| base.join(raw).ok())
+        .map(|url| url.to_string())
+}
+
+pub fn is_attribute_extractor(extractor: &str) -> bool {
+    let lower = extractor.trim().to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "" | "text"
+            | "@text"
+            | "owntext"
+            | "@owntext"
+            | "textnodes"
+            | "@textnodes"
+            | "html"
+            | "@html"
+            | "all"
+            | "@all"
+            | "outerhtml"
+            | "@outerhtml"
+            | "innerhtml"
+            | "@innerhtml"
+    )
+}
+
 fn non_empty(value: String) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
+    if value.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(value)
     }
 }
 

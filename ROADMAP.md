@@ -26,6 +26,8 @@ media and file descriptors; corpus scan and upstream reference workflows.
 
 ## v0.2 — Compatibility and pipeline depth
 
+Execution checklist: [`docs/compat-plan.md`](docs/compat-plan.md).
+
 - Close rule/selector/JSONPath/Regex/legacy-field and JS-extension gaps observed
   in real sources and upstream Kotlin.
 - Complete pipeline coverage: explore formats, RSS, file downloads,
