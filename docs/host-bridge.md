@@ -133,6 +133,79 @@ if let Some(pending) = queue.next_request_timeout(Duration::from_millis(100)) {
 - `BrowserBroker::verification_code` can provide `java.getVerificationCode`
   results; otherwise the sync `BrowserCapability` hook is used.
 
+## Deferred task protocol
+
+`TaskBroker` + `TaskHandle` expose the same suspension model as a serializable,
+FFI-friendly task protocol. The engine runs one operation on a task worker
+with its own cancel token. Browser and verification requests become normal
+`TaskRequest` values; the worker suspends in place and resumes when the host
+answers with `TaskResponse`, without replaying the operation or encoding
+control flow into error strings.
+
+`TaskBroker` implements both `HttpTransport` and `BrowserBroker`, so a host
+without a blocking network stack can defer HTTP and browser work through the
+same event loop:
+
+```rust
+let broker = Arc::new(TaskBroker::new());
+let engine = Engine::new(Config::default().with_host(broker.host_bridge()))?;
+let source = engine.compile_json(raw)?;
+let session = SourceSession::new(source, broker.clone());
+let task = session.search("key", 1)?;
+
+// Host loop: any thread or event loop can pump requests.
+if let Some(request) = task.next_request_timeout(Duration::from_millis(100)) {
+    let json = serde_json::to_string(&request)?;
+    // ...load WebView / ask user / decode image, then respond...
+    let response: TaskResponse = serde_json::from_str(&reply)?;
+    task.complete(request.request_id(), response);
+}
+let result = task.wait()?;
+```
+
+- `TaskBroker::host_bridge()` wires the broker as HTTP transport, browser
+  broker, and event sink at once; add stores or other capabilities on the
+  returned `HostBridge`.
+- `SourceSession` / `RssSession` own a compiled source handle and spawn typed
+  operations (`search`, `explore`, `info`, `toc`, `content`, RSS equivalents)
+  on a broker. `spawn(|compiled| ...)` covers custom operations.
+
+- `TaskRequest` variants are `browser`, `verification_code`, and `http` (JSON
+  tagged by `type`, with `taskId` and `requestId`); `TaskResponse` carries the
+  matching response/error (`browser`/`browser_error`,
+  `verification_code`/`verification_error`, `http`/`http_error`).
+- One `TaskBroker` can be shared by concurrent tasks. `TaskHandle`
+  requests/cancellation are isolated by `task_id`; `TaskBroker::next_request`
+  is a shared pump over all tasks, while `next_request_for(task_id, ...)`
+  filters one task.
+- `HttpRequest.timeout` serializes as `timeoutMs` in protocol JSON. Cookie
+  helpers on the deferred transport are empty; inject a `CookieStore` when the
+  engine should manage cookies for deferred requests.
+- Requests are active until completed, cancelled, or failed. Completing twice,
+  using an unknown id, or mismatching the request kind returns `false`.
+- `TaskHandle::cancel` cancels the task token and clears pending requests;
+  dropping a handle also cancels its worker. `TaskHandle::wait` joins the
+  worker and maps a panic to `Error::Host`.
+- `HttpRequest`, `HttpResponse`, `BrowserRequest`, `BrowserResponse`,
+  `TaskRequest`, and `TaskResponse` derive `Serialize`/`Deserialize` with
+  camelCase fields; cancellation tokens are not serialized.
+- `TaskBroker` also implements `EventSink`. When attached via
+  `host_bridge()` or `with_event_sink`, emitted `EngineEvent`s are queued as
+  `TaskEvent { task_id, event }` and can be drained with `next_event` /
+  `next_event_timeout` (or per-task `next_event_for`), keeping logs,
+  progress, and warnings correlated with their task on the host loop. The
+  backlog is bounded (default 4096, oldest dropped first; configurable with
+  `with_event_capacity`).
+- `Error::code()` returns stable machine-readable codes (`cancelled`,
+  `timeout`, `host`, `http`, `js`, ...), `Error::Timeout` distinguishes
+  deadline failures from transport errors, and `Error` serializes as
+  `{ code, message }` (`ErrorInfo`) for FFI replies.
+- See `examples/task_host.rs` for a minimal host loop with deferred HTTP and
+  correlated events.
+- FFI hosts can keep `CompiledSource`/`TaskBroker` handles on the native side
+  and pass only request/response JSON across the boundary, instead of
+  resending source JSON or replaying the whole pipeline.
+
 ## Cancellation and concurrency control
 
 - `CancelToken` is cloneable and supports parent/child cancellation and

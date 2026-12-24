@@ -9,6 +9,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::browser::{BrowserBroker, BrowserHandshakeQueue};
 use crate::error::{Error, Result};
 use crate::event::{EventSink, SharedEventSink};
@@ -18,21 +20,51 @@ use crate::store::{
 };
 
 /// A transport-level HTTP request handed to a host supplied [`HttpTransport`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HttpRequest {
     pub method: String,
     pub url: String,
     pub headers: HashMap<String, String>,
     pub body: Option<Vec<u8>>,
+    #[serde(default, rename = "timeoutMs", with = "optional_duration_millis")]
     pub timeout: Option<Duration>,
     pub follow_redirects: bool,
     /// Active cancellation token, when the request runs under a cancelled
     /// engine operation. Host transports may check it to abort promptly.
+    #[serde(skip)]
     pub cancel: Option<crate::CancelToken>,
 }
 
+mod optional_duration_millis {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::time::Duration;
+
+    pub fn serialize<S>(value: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(duration) => {
+                let millis = duration.as_millis().min(u64::MAX as u128) as u64;
+                serializer.serialize_some(&millis)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let millis = Option::<u64>::deserialize(deserializer)?;
+        Ok(millis.map(Duration::from_millis))
+    }
+}
+
 /// A transport-level HTTP response returned by a host supplied [`HttpTransport`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HttpResponse {
     pub status: u16,
     pub final_url: String,
@@ -68,7 +100,8 @@ pub trait HttpTransport: Send + Sync {
 }
 
 /// Browser/WebView capability request.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BrowserRequest {
     pub url: String,
     pub html: Option<String>,
@@ -83,11 +116,13 @@ pub struct BrowserRequest {
     pub wait_for_user: bool,
     pub timeout_ms: Option<u64>,
     /// Active cancellation token for this browser operation.
+    #[serde(skip)]
     pub cancel: Option<crate::CancelToken>,
 }
 
 /// Browser/WebView capability response.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BrowserResponse {
     pub final_url: String,
     pub html: String,

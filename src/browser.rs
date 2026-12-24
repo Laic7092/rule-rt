@@ -221,10 +221,10 @@ pub(crate) fn browser_request(
                 }
                 if let Some(limit) = timeout {
                     if started.elapsed() >= limit {
-                        return Err(Error::Http(format!(
-                            "browser handshake timed out after {} ms",
-                            limit.as_millis()
-                        )));
+                        return Err(Error::Timeout {
+                            operation: "browser handshake".to_string(),
+                            after_ms: limit.as_millis() as u64,
+                        });
                     }
                 }
                 crate::cancel::sleep(Duration::from_millis(5))?;
@@ -232,10 +232,7 @@ pub(crate) fn browser_request(
         })();
         let cancel_request = matches!(&result, Err(Error::Cancelled))
             || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled)
-            || matches!(
-                &result,
-                Err(Error::Http(message)) if message.starts_with("browser handshake timed out")
-            );
+            || matches!(&result, Err(Error::Timeout { .. }));
         if cancel_request {
             broker.cancel(&request_id);
         }
