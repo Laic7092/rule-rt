@@ -64,6 +64,7 @@ fn main() -> ExitCode {
 struct Request {
     method: String,
     path: String,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
@@ -97,11 +98,15 @@ fn read_request(mut stream: TcpStream) -> std::io::Result<Request> {
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("/").to_string();
     let mut content_length = 0usize;
+    let mut headers = Vec::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
+            let name = name.trim().to_string();
+            let value = value.trim().to_string();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().unwrap_or(0);
             }
+            headers.push((name, value));
         }
     }
     let mut body = buffer[header_end..].to_vec();
@@ -113,7 +118,7 @@ fn read_request(mut stream: TcpStream) -> std::io::Result<Request> {
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_length);
-    Ok(Request { method, path, body })
+    Ok(Request { method, path, headers, body })
 }
 
 fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) -> std::io::Result<()> {
@@ -126,6 +131,85 @@ fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]
     stream.flush()
 }
 
+fn respond_with_headers(
+    stream: &mut TcpStream,
+    status: &str,
+    extra_headers: &[(String, String)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut header = format!("HTTP/1.1 {status}\r\n");
+    for (name, value) in extra_headers {
+        header.push_str(name);
+        header.push_str(": ");
+        header.push_str(value);
+        header.push_str("\r\n");
+    }
+    header.push_str(&format!(
+        "Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn parse_query(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(key), percent_decode(value))
+        })
+        .collect()
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'%' if idx + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[idx + 1..idx + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(value) => {
+                        out.push(value);
+                        idx += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[idx]);
+                        idx += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                idx += 1;
+            }
+            value => {
+                out.push(value);
+                idx += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.as_str())
+}
+
 fn json_response(stream: &mut TcpStream, value: Value) {
     let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"serialize\"}".to_vec());
     let _ = respond(stream, "200 OK", "application/json; charset=utf-8", &body);
@@ -135,6 +219,23 @@ fn handle(mut stream: TcpStream, state: &Shared) -> std::io::Result<()> {
     let request = read_request(stream.try_clone()?)?;
     if request.method == "GET" && (request.path == "/" || request.path == "/index.html") {
         return respond(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes());
+    }
+    if request.method == "GET" && (request.path == "/media" || request.path.starts_with("/media?")) {
+        let (_, query) = request.path.split_once('?').unwrap_or((request.path.as_str(), ""));
+        let params = parse_query(query);
+        let result = media_proxy(&params, &request.headers, state);
+        return match result {
+            Ok((status, headers, body)) => respond_with_headers(&mut stream, &status, &headers, &body),
+            Err(error) => {
+                let body = format!("media proxy error: {error}");
+                respond_with_headers(
+                    &mut stream,
+                    "502 Bad Gateway",
+                    &[("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())],
+                    body.as_bytes(),
+                )
+            }
+        };
     }
     if request.method != "POST" {
         return respond(&mut stream, "404 Not Found", "text/plain", b"not found");
@@ -152,6 +253,100 @@ fn handle(mut stream: TcpStream, state: &Shared) -> std::io::Result<()> {
         Err(error) => json_response(&mut stream, json!({"ok": false, "error": error})),
     }
     Ok(())
+}
+
+fn media_proxy(
+    params: &[(String, String)],
+    request_headers: &[(String, String)],
+    state: &Shared,
+) -> Result<(String, Vec<(String, String)>, Vec<u8>), String> {
+    let url = query_param(params, "url")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "missing media url".to_string())?;
+    let referer = query_param(params, "referer").unwrap_or("");
+    let mut extra = serde_json::Map::new();
+    if let Some(raw) = query_param(params, "headers").filter(|value| !value.is_empty()) {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+            for (key, value) in map {
+                if let Some(text) = value.as_str() {
+                    extra.insert(key, Value::String(text.to_string()));
+                }
+            }
+        }
+    }
+    if !referer.is_empty() {
+        extra.insert("Referer".to_string(), Value::String(referer.to_string()));
+    }
+    if let Some(range) = header_value(request_headers, "range") {
+        extra.insert("Range".to_string(), Value::String(range.to_string()));
+    }
+    let combined = if extra.is_empty() {
+        url.to_string()
+    } else {
+        let options = serde_json::json!({"headers": Value::Object(extra)});
+        format!("{url},{}", options)
+    };
+    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+        return Err("active source is not a book source".to_string());
+    };
+    let fetched = source.fetch_bytes(&combined).map_err(|error| error.to_string())?;
+    let status = match fetched.status {
+        200 => "200 OK".to_string(),
+        206 => "206 Partial Content".to_string(),
+        301 => "301 Moved Permanently".to_string(),
+        302 => "302 Found".to_string(),
+        304 => "304 Not Modified".to_string(),
+        400 => "400 Bad Request".to_string(),
+        403 => "403 Forbidden".to_string(),
+        404 => "404 Not Found".to_string(),
+        416 => "416 Range Not Satisfiable".to_string(),
+        code if code >= 400 => format!("{code} Error"),
+        _ => "200 OK".to_string(),
+    };
+    let mut headers = Vec::new();
+    for name in ["content-type", "content-range", "accept-ranges"] {
+        if let Some((_, value)) = fetched
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        {
+            if name == "content-type" {
+                headers.push(("Content-Type".to_string(), value.clone()));
+            } else if name == "content-range" {
+                headers.push(("Content-Range".to_string(), value.clone()));
+            } else if name == "accept-ranges" {
+                headers.push(("Accept-Ranges".to_string(), value.clone()));
+            }
+        }
+    }
+    if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+        headers.push((
+            "Content-Type".to_string(),
+            "application/octet-stream".to_string(),
+        ));
+    }
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("accept-ranges"))
+    {
+        headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
+    }
+    if let Some(filename) = query_param(params, "filename")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let safe: String = filename
+            .chars()
+            .filter(|ch| !matches!(ch, '\r' | '\n' | '"' | '\\'))
+            .collect();
+        headers.push((
+            "Content-Disposition".to_string(),
+            format!("attachment; filename=\"{safe}\""),
+        ));
+    }
+    Ok((status, headers, fetched.body))
 }
 
 fn engine() -> Result<Engine, String> {
@@ -221,9 +416,16 @@ fn dispatch(path: &str, payload: &Value, state: &Shared) -> Result<Value, String
             let name = source.source().book_source_name.clone();
             let url = source.source().book_source_url.clone();
             let kind = source.source_type();
+            let media_config = source.media_config();
             let mut guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
             guard.active = Some(Active::Book(source));
-            Ok(json!({"name": name, "url": url, "kind": kind, "report": report}))
+            Ok(json!({
+                "name": name,
+                "url": url,
+                "kind": kind,
+                "mediaConfig": media_config,
+                "report": report,
+            }))
         }
         "/api/rss/load" => {
             let raw = field_str(payload, "raw")?;
@@ -234,6 +436,24 @@ fn dispatch(path: &str, payload: &Value, state: &Shared) -> Result<Value, String
             let mut guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
             guard.active = Some(Active::Rss(source));
             Ok(json!({"name": name, "url": url, "report": report}))
+        }
+        "/api/book/media_config" => {
+            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+                return Err("active source is not a book source".to_string());
+            };
+            to_value(source.media_config())
+        }
+        "/api/book/download" => {
+            let book: Book = parse_json(payload.get("book").cloned().unwrap_or(Value::Null), "book")?;
+            let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+            let Active::Book(source) = guard.active.as_ref().ok_or("load a book source first")? else {
+                return Err("active source is not a book source".to_string());
+            };
+            source
+                .download_resources(&book)
+                .map_err(|error| error.to_string())
+                .and_then(to_value)
         }
         "/api/book/search" => {
             let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
