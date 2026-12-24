@@ -55,7 +55,7 @@ media and file descriptors; corpus scan and upstream reference workflows.
 
 - JVM, Rhino, or Android emulation; arbitrary Java reflection.
 - Bundled browser/WebView, UI, bookshelf, players, renderer, or downloader.
-- 1:1 Java API parity or preserving the old `legado-engine` ABI.
+- 1:1 Java API parity.
 - C ABI/FFI bindings for now; revisit only after the Rust API stabilizes.
 
 ## Milestone exit criteria

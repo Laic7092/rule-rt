@@ -6,8 +6,7 @@ implementation:
 - Repository: <https://github.com/LegadoTeam/legado>
 - Local checkout: `upstream/legado/` (git-ignored, not part of this repo)
 
-It is a source/behavior reference only. Do not treat the old Rust
-`legado-engine` as the target.
+It is a source/behavior reference only.
 
 ## Fetch or refresh
 

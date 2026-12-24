@@ -1,9 +1,0 @@
-[package]
-name = "bench-compare"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-rule-rt = { path = ".." }
-legado-engine = { path = "../../legado-engine" }
-serde_json = "1"

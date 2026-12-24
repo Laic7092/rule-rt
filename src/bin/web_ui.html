@@ -1,0 +1,1182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rule-rt tester</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1e222b;
+    --border: #2a2f3a;
+    --text: #e8ebf0;
+    --muted: #8b93a1;
+    --accent: #5b8cff;
+    --accent-soft: rgba(91,140,255,.14);
+    --ok: #38b277;
+    --err: #ef5b5b;
+    --warn: #d39b2f;
+    --radius: 10px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      color-scheme: light;
+      --bg: #f4f5f7;
+      --panel: #ffffff;
+      --panel-2: #f7f8fa;
+      --border: #e1e4ea;
+      --text: #1d2027;
+      --muted: #6b7280;
+      --accent: #3d6ff2;
+      --accent-soft: rgba(61,111,242,.10);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 13.5px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 11px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color .15s, background .15s, opacity .15s;
+  }
+  button:hover { border-color: var(--accent); }
+  button:active { transform: translateY(1px); }
+  button:disabled { opacity: .45; cursor: default; transform: none; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 550; }
+  button.primary:hover { filter: brightness(1.06); }
+  input, select, textarea {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 8px;
+    min-width: 0;
+  }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  textarea { resize: none; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.5px; line-height: 1.5; }
+
+  /* Header */
+  header {
+    height: 52px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  header h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; }
+  header h1 span { color: var(--accent); }
+  #importInput { flex: 1; max-width: 760px; }
+  #status { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 300px; }
+
+  /* Source summary bar */
+  .sourcebar {
+    height: 38px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 14px;
+    background: var(--panel-2);
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    overflow: hidden;
+  }
+  .sourcebar .name { color: var(--text); font-weight: 600; white-space: nowrap; }
+  .sourcebar .url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
+  .sourcebar .spacer { flex: 1; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--muted);
+    font-size: 11px;
+    white-space: nowrap;
+    flex: none;
+  }
+  .badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }
+  .badge.bad { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, var(--border)); }
+  .badge.info { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+  .badge.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+
+  /* Pipelines: everything visible in one screen */
+  main { flex: 1; min-height: 0; padding: 12px; }
+  .pipeline { height: 100%; min-height: 0; display: grid; gap: 12px; }
+  .book-pipeline { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .rss-pipeline { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .step {
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    transition: border-color .15s;
+  }
+  .step.complete { border-color: color-mix(in srgb, var(--ok) 35%, var(--border)); }
+  .step.error { border-color: color-mix(in srgb, var(--err) 45%, var(--border)); }
+  .step-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .step-dot {
+    width: 22px; height: 22px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--muted);
+    flex: none;
+  }
+  .step.complete .step-dot { background: var(--ok); border-color: var(--ok); color: #fff; }
+  .step.error .step-dot { background: var(--err); border-color: var(--err); color: #fff; }
+  .step-title { font-weight: 650; font-size: 13.5px; }
+  .step-status { margin-left: auto; font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .step.complete .step-status { color: var(--ok); }
+  .step.error .step-status { color: var(--err); }
+  .step-body {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 10px 12px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .row label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .grow { flex: 1; min-width: 80px; }
+  .w-page { width: 58px; }
+  .full { width: 100%; }
+  .msg { font-size: 12px; color: var(--muted); }
+  .msg:empty { display: none; }
+  .msg.error { color: var(--err); }
+
+  .list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel-2);
+    padding: 4px;
+    min-height: 0;
+  }
+  .list.grow-list { flex: 1; overflow: auto; }
+  .list:empty { display: none; }
+  .item {
+    text-align: left;
+    width: 100%;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 5px 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    white-space: normal;
+  }
+  .item:hover { background: var(--panel); border-color: var(--border); }
+  .item.selected { background: var(--accent-soft); border-color: var(--accent); }
+  .item .name { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .kv { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 3px 8px; font-size: 12.5px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; word-break: break-word; }
+
+  .content-text {
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.75;
+    padding: 10px 11px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 13px;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .chips:empty { display: none; }
+  .chip {
+    display: inline-block;
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .chip.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+
+  details.mini {
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    padding: 6px 8px;
+    background: var(--panel-2);
+    font-size: 12px;
+  }
+  details.mini > summary { cursor: pointer; color: var(--muted); user-select: none; }
+  details.mini[open] > summary { margin-bottom: 6px; }
+
+  .toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .toolbar .hint { color: var(--muted); font-size: 12px; }
+
+  /* Replace */
+  .replace-wrap { height: 100%; display: grid; place-items: start center; overflow: auto; padding-top: 4px; }
+  .tool-card {
+    width: min(900px, 100%);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .tool-card h2 { margin: 0; font-size: 15px; }
+  .tool-card textarea { width: 100%; }
+
+  /* Dialog */
+  dialog {
+    width: min(860px, 90vw);
+    max-height: 82vh;
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 0;
+    box-shadow: 0 24px 60px rgba(0,0,0,.45);
+  }
+  dialog::backdrop { background: rgba(0,0,0,.5); }
+  .dialog-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  .dialog-head h3 { margin: 0; font-size: 14px; }
+  .dialog-head .spacer { flex: 1; }
+  .dialog-body { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 8px; }
+  #source { width: 100%; height: 52vh; }
+  .dialog-body .hint { font-size: 12px; color: var(--muted); }
+
+  /* Toasts */
+  #toasts {
+    position: fixed;
+    top: 60px;
+    right: 14px;
+    z-index: 1000;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .toast {
+    min-width: 180px;
+    max-width: 340px;
+    padding: 9px 12px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: 8px;
+    box-shadow: 0 10px 28px rgba(0,0,0,.28);
+    font-size: 12.5px;
+    line-height: 1.45;
+    word-break: break-word;
+    animation: toastIn .18s ease;
+    transition: opacity .2s ease, transform .2s ease;
+    pointer-events: auto;
+  }
+  .toast.ok { border-left-color: var(--ok); }
+  .toast.error { border-left-color: var(--err); }
+  .toast.warn { border-left-color: var(--warn); }
+  .toast.leaving { opacity: 0; transform: translateX(14px); }
+  @keyframes toastIn {
+    from { opacity: 0; transform: translateX(14px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+
+  .hidden { display: none !important; }
+
+  @media (max-width: 1100px) {
+    body { overflow: auto; }
+    .book-pipeline, .rss-pipeline { grid-template-columns: repeat(2, minmax(0, 1fr)); height: auto; }
+    .step { min-height: 360px; }
+    main { overflow: visible; }
+  }
+  @media (max-width: 680px) {
+    header { flex-wrap: wrap; height: auto; padding: 8px 12px; }
+    #importInput { max-width: none; order: 5; flex-basis: 100%; }
+    #status { max-width: 45vw; }
+    .book-pipeline, .rss-pipeline { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>RuleRT <span>tester</span></h1>
+  <input id="importInput" spellcheck="false" placeholder="粘贴导入链接 / 分享文本 / base64 / JSON，自动识别书源 / RSS / 替换规则">
+  <button id="importBtn" class="primary">导入</button>
+  <span id="status">就绪</span>
+</header>
+
+<div class="sourcebar">
+  <span id="kindBadge" class="badge info">未加载</span>
+  <span id="sourceName" class="name"></span>
+  <span id="sourceUrl" class="url"></span>
+  <span id="sourceMode" class="badge hidden"></span>
+  <span id="sourceIssues" class="badge hidden"></span>
+  <span class="spacer"></span>
+  <button id="viewJsonBtn" style="padding:2px 8px;font-size:11.5px">查看 JSON</button>
+</div>
+
+<main>
+  <!-- BOOK -->
+  <div id="bookView" class="pipeline book-pipeline hidden">
+    <section class="step" id="stepSearch">
+      <div class="step-head">
+        <span class="step-dot">1</span>
+        <span class="step-title">搜索</span>
+        <span class="step-status">未运行</span>
+      </div>
+      <div class="step-body">
+        <div class="row">
+          <input id="key" class="grow" value="我的" placeholder="关键词">
+          <input id="searchPage" type="number" value="1" class="w-page" title="页码">
+          <button id="searchBtn" class="primary">搜索</button>
+        </div>
+        <div class="row">
+          <button id="fullChainBtn" style="width:100%">▶ 一键全链路</button>
+        </div>
+        <div id="msgSearch" class="msg"></div>
+        <div id="bookList" class="list grow-list"></div>
+        <details class="mini">
+          <summary>发现分类</summary>
+          <div class="row">
+            <select id="exploreEntry" class="grow"></select>
+            <button id="exploreEntriesBtn">读取</button>
+            <button id="exploreBtn">浏览</button>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <section class="step" id="stepInfo">
+      <div class="step-head">
+        <span class="step-dot">2</span>
+        <span class="step-title">详情</span>
+        <span class="step-status">未运行</span>
+      </div>
+      <div class="step-body">
+        <div class="row">
+          <input id="bookUrl" class="grow" placeholder="bookUrl">
+          <button id="infoBtn">获取</button>
+        </div>
+        <div id="msgInfo" class="msg"></div>
+        <div id="bookInfo"></div>
+      </div>
+    </section>
+
+    <section class="step" id="stepToc">
+      <div class="step-head">
+        <span class="step-dot">3</span>
+        <span class="step-title">目录</span>
+        <span class="step-status">未运行</span>
+      </div>
+      <div class="step-body">
+        <div class="row">
+          <button id="tocBtn">获取目录</button>
+          <span id="tocSummary" class="msg"></span>
+        </div>
+        <div id="msgToc" class="msg"></div>
+        <div id="chapterList" class="list grow-list"></div>
+      </div>
+    </section>
+
+    <section class="step" id="stepContent">
+      <div class="step-head">
+        <span class="step-dot">4</span>
+        <span class="step-title">正文</span>
+        <span class="step-status">未运行</span>
+      </div>
+      <div class="step-body">
+        <div class="row">
+          <input id="chapterUrl" class="grow" placeholder="chapterUrl">
+          <button id="contentBtn">获取</button>
+        </div>
+        <input id="chapterTitle" class="full hidden" placeholder="章节名">
+        <div id="msgContent" class="msg"></div>
+        <div id="contentMeta" class="chips"></div>
+        <div id="contentText" class="content-text hidden"></div>
+        <div class="row">
+          <span class="msg">附加：</span>
+          <button id="reviewSummaryBtn" style="padding:3px 8px;font-size:12px">评论摘要</button>
+          <button id="reviewDetailBtn" style="padding:3px 8px;font-size:12px">评论详情</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- RSS -->
+  <div id="rssView" class="pipeline rss-pipeline hidden">
+    <section class="step" id="rssStepEntries">
+      <div class="step-head">
+        <span class="step-dot">1</span>
+        <span class="step-title">分类</span>
+        <span class="step-status">未运行</span>
+      </div>
+      <div class="step-body">
+        <div class="row">
+          <select id="rssEntry" class="grow"></select>
+          <button id="rssEntriesBtn">读取</button>
+        </div>
+        <div class="row">
+          <input id="rssPage" type="number" value="1" class="w-page" title="页码">
+          <input id="rssKey" class="grow" placeholder="关键词（可选）">
+          <button id="rssArticlesBtn" class="primary">获取文章</button>
+        </div>
+        <div class="row">
+          <button id="rssFullBtn" style="width:100%">▶ 一键全链路</button>
+        </div>
+        <div id="msgRssEntries" class="msg"></div>
+      </div>
+    </section>
+
+    <section class="step" id="rssStepArticles">
+      <div class="step-head">
+        <span class="step-dot">2</span>
+        <span class="step-title">文章</span>
+        <span class="step-status">未运行</span>
+      </div>
+      <div class="step-body">
+        <div id="msgRssArticles" class="msg"></div>
+        <div id="articleList" class="list grow-list"></div>
+      </div>
+    </section>
+
+    <section class="step" id="rssStepContent">
+      <div class="step-head">
+        <span class="step-dot">3</span>
+        <span class="step-title">正文</span>
+        <span class="step-status">未运行</span>
+      </div>
+      <div class="step-body">
+        <div class="row">
+          <button id="rssContentBtn">获取正文</button>
+          <span id="rssContentSummary" class="msg"></span>
+        </div>
+        <div id="msgRssContent" class="msg"></div>
+        <div id="rssContentText" class="content-text hidden"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- REPLACE -->
+  <div id="replaceView" class="replace-wrap hidden">
+    <div class="tool-card">
+      <h2>替换测试</h2>
+      <div class="msg">规则来自当前 JSON（ReplaceRule 数组）</div>
+      <textarea id="replaceText" rows="10" spellcheck="false" placeholder="待处理文本"></textarea>
+      <div class="row">
+        <label>target</label>
+        <select id="replaceTarget"><option value="content">content</option><option value="title">title</option></select>
+        <input id="replaceBookName" placeholder="bookName（可选）" class="grow" style="max-width:220px">
+        <button id="replaceBtn" class="primary">执行替换</button>
+      </div>
+      <div id="replaceOut"></div>
+    </div>
+  </div>
+</main>
+
+<dialog id="sourceDialog">
+  <div class="dialog-head">
+    <h3>源 JSON</h3>
+    <span id="editHint" class="msg"></span>
+    <span class="spacer"></span>
+    <button id="closeDialogBtn">关闭</button>
+  </div>
+  <div class="dialog-body">
+    <textarea id="source" spellcheck="false"></textarea>
+    <div class="hint">修改后自动重新编译并识别类别。</div>
+  </div>
+</dialog>
+
+<div id="toasts"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let kind = null;
+let rawSource = '';
+let infoBook = null;
+let selectedChapter = null;
+let rssArticles = [];
+let rssArticle = null;
+let rssEntries = [];
+let compileTimer = null;
+
+function setStatus(text) { $('status').textContent = text; }
+
+const toastQueue = [];
+let toastBusy = false;
+
+function toast(message, type = 'info', duration = 2600) {
+  if (!message) return;
+  toastQueue.push({ message: String(message), type, duration });
+  pumpToasts();
+}
+
+function pumpToasts() {
+  if (toastBusy) return;
+  const item = toastQueue.shift();
+  if (!item) return;
+  toastBusy = true;
+  const node = document.createElement('div');
+  node.className = 'toast ' + item.type;
+  node.textContent = item.message;
+  $('toasts').append(node);
+  setTimeout(() => {
+    node.classList.add('leaving');
+    setTimeout(() => {
+      node.remove();
+      toastBusy = false;
+      pumpToasts();
+    }, 200);
+  }, item.duration);
+}
+
+async function api(path, body) {
+  const t0 = performance.now();
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  let payload;
+  try { payload = await res.json(); } catch { throw new Error(`HTTP ${res.status}`); }
+  const elapsed = Math.round(performance.now() - t0);
+  if (!payload.ok) {
+    const err = new Error(payload.error || 'unknown error');
+    err.elapsed = elapsed;
+    throw err;
+  }
+  return { data: payload.data, elapsed };
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function setStep(stepId, state, elapsed, label) {
+  const node = $(stepId);
+  node.classList.remove('complete', 'error');
+  if (state) node.classList.add(state);
+  const status = node.querySelector('.step-status');
+  if (state === 'complete') status.textContent = `完成${elapsed != null ? ' · ' + elapsed + ' ms' : ''}`;
+  else if (state === 'error') status.textContent = `失败${elapsed != null ? ' · ' + elapsed + ' ms' : ''}`;
+  else status.textContent = label || '未运行';
+}
+
+function showMsg(id, text, isError = false) {
+  const node = $(id);
+  node.textContent = text || '';
+  node.className = 'msg' + (isError ? ' error' : '');
+}
+
+function setSourceBar(kindLabel, name, url, mode, issues) {
+  $('kindBadge').textContent = kindLabel || '未加载';
+  $('kindBadge').className = 'badge ' + (kindLabel ? 'info' : '');
+  $('sourceName').textContent = name || '';
+  $('sourceUrl').textContent = url || '';
+  $('sourceUrl').title = url || '';
+  const modeEl = $('sourceMode');
+  if (mode) { modeEl.textContent = mode; modeEl.className = 'badge'; } else { modeEl.className = 'badge hidden'; }
+  const issueEl = $('sourceIssues');
+  if (issues == null) { issueEl.className = 'badge hidden'; }
+  else if (issues > 0) { issueEl.textContent = `${issues} issues`; issueEl.className = 'badge bad'; }
+  else { issueEl.textContent = 'no issues'; issueEl.className = 'badge ok'; }
+}
+
+function itemKind(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+  if ('bookSourceUrl' in item || 'bookSourceName' in item || 'ruleSearch' in item) return 'book';
+  if ('sourceUrl' in item || 'sourceName' in item || 'ruleArticles' in item) return 'rss';
+  if ('pattern' in item || 'replacement' in item || 'isRegex' in item) return 'replace';
+  return null;
+}
+
+function detectKind(raw) {
+  const value = JSON.parse(raw);
+  if (Array.isArray(value)) {
+    const kinds = value.map(itemKind).filter(Boolean);
+    if (kinds.includes('book')) return 'book';
+    if (kinds.includes('rss')) return 'rss';
+    if (kinds.includes('replace')) return 'replace';
+    throw new Error('无法识别 JSON 类别');
+  }
+  const k = itemKind(value);
+  if (!k) throw new Error('无法识别 JSON 类别');
+  return k;
+}
+
+function setKind(next) {
+  kind = next;
+  $('bookView').classList.toggle('hidden', next !== 'book');
+  $('rssView').classList.toggle('hidden', next !== 'rss');
+  $('replaceView').classList.toggle('hidden', next !== 'replace');
+}
+
+function resetBookSteps() {
+  ['stepSearch', 'stepInfo', 'stepToc', 'stepContent'].forEach((id) => setStep(id, null));
+}
+
+function resetRssSteps() {
+  ['rssStepEntries', 'rssStepArticles', 'rssStepContent'].forEach((id) => setStep(id, null));
+}
+
+async function loadSource(fromEditor = false) {
+  const raw = $('source').value.trim();
+  if (!raw) return;
+  let json;
+  try {
+    let detected = detectKind(raw);
+    json = JSON.parse(raw);
+    if (Array.isArray(json)) {
+      if (detected !== 'replace') json = json.find((item) => itemKind(item) === detected) || json[0];
+    }
+  } catch (err) {
+    if (fromEditor) $('editHint').textContent = '识别失败：' + err.message;
+    else { setSourceBar('解析失败', '', '', '', null); setStatus('JSON 解析失败：' + err.message); }
+    return;
+  }
+  const k = detectKind(JSON.stringify(json));
+  const rawOne = JSON.stringify(json);
+  rawSource = rawOne;
+  setKind(k);
+  if (k === 'replace') {
+    setSourceBar('替换规则', `${Array.isArray(json) ? json.length : 1} 条规则`, '', '', null);
+    if (fromEditor) { $('editHint').textContent = '已更新'; $('sourceDialog').close(); }
+    setStatus('就绪');
+    return;
+  }
+  if (fromEditor) $('editHint').textContent = '编译中...';
+  setStatus('编译中...');
+  const path = k === 'book' ? '/api/book/load' : '/api/rss/load';
+  try {
+    const { data, elapsed } = await api(path, { raw: rawOne });
+    const issues = (data.report && data.report.issues) || [];
+    setSourceBar(
+      k === 'book' ? '书源' : 'RSS 源',
+      data.name || '',
+      data.url || '',
+      data.report && data.report.mode,
+      issues.length,
+    );
+    if (fromEditor) {
+      $('editHint').textContent = issues.length ? `已编译，${issues.length} issue(s)` : '已编译';
+      $('sourceDialog').close();
+      toast(issues.length ? `已编译：${issues.length} issue(s)` : '编译成功', issues.length ? 'warn' : 'ok');
+    }
+    setStatus(`已加载：${data.name || ''} · ${elapsed} ms`);
+  } catch (err) {
+    setSourceBar('编译失败', '', '', '', null);
+    if (fromEditor) $('editHint').textContent = '编译失败：' + err.message;
+    setStatus('编译失败：' + err.message);
+  }
+}
+
+// Import (single entry, auto-detect category)
+$('importBtn').addEventListener('click', async () => {
+  const text = $('importInput').value.trim();
+  if (!text) { setStatus('请先粘贴导入内容'); return; }
+  setStatus('导入中...');
+  try {
+    const { data, elapsed } = await api('/api/import', { text });
+    const books = data.bookSources || [];
+    const rss = data.rssSources || [];
+    const replaces = data.replaceRules || [];
+    if (books.length) {
+      $('source').value = JSON.stringify(books[0], null, 2);
+      $('importInput').value = '';
+      await loadSource();
+      if (books.length > 1) setStatus(`识别为书源，共 ${books.length} 个，已载入第 1 个`);
+      else setStatus(`已导入书源 · ${elapsed} ms`);
+      toast(`已导入书源：${books[0].bookSourceName || '未命名'}` + (books.length > 1 ? `（共 ${books.length} 个）` : ''), 'ok');
+    } else if (rss.length) {
+      $('source').value = JSON.stringify(rss[0], null, 2);
+      $('importInput').value = '';
+      await loadSource();
+      if (rss.length > 1) setStatus(`识别为 RSS，共 ${rss.length} 个，已载入第 1 个`);
+      else setStatus(`已导入 RSS · ${elapsed} ms`);
+      toast(`已导入 RSS：${rss[0].sourceName || '未命名'}` + (rss.length > 1 ? `（共 ${rss.length} 个）` : ''), 'ok');
+    } else if (replaces.length) {
+      $('source').value = JSON.stringify(replaces, null, 2);
+      $('importInput').value = '';
+      await loadSource();
+      setStatus(`已导入替换规则 ${replaces.length} 条 · ${elapsed} ms`);
+      toast(`已导入替换规则 ${replaces.length} 条`, 'ok');
+    } else {
+      throw new Error('没有识别到书源 / RSS / 替换规则');
+    }
+  } catch (err) {
+    setStatus('导入失败：' + err.message);
+    toast('导入失败：' + err.message, 'error', 4000);
+  }
+});
+
+// Source dialog
+$('viewJsonBtn').addEventListener('click', () => {
+  $('source').value = rawSource || $('source').value;
+  $('editHint').textContent = '';
+  $('sourceDialog').showModal();
+});
+$('closeDialogBtn').addEventListener('click', () => $('sourceDialog').close());
+$('source').addEventListener('input', () => {
+  clearTimeout(compileTimer);
+  $('editHint').textContent = '等待输入...';
+  compileTimer = setTimeout(() => loadSource(true), 700);
+});
+
+// Book actions
+function resetPipelineView() {
+  resetBookSteps();
+  infoBook = null;
+  selectedChapter = null;
+  $('bookList').innerHTML = '';
+  $('chapterList').innerHTML = '';
+  $('bookInfo').innerHTML = '';
+  $('contentText').classList.add('hidden');
+  $('contentText').textContent = '';
+  $('contentMeta').innerHTML = '';
+  $('msgSearch').textContent = '';
+  $('msgInfo').textContent = '';
+  $('msgToc').textContent = '';
+  $('msgContent').textContent = '';
+  $('tocSummary').textContent = '';
+}
+
+function renderBookList(books) {
+  const box = $('bookList');
+  box.innerHTML = '';
+  books.forEach((book) => {
+    const btn = el('button', 'item');
+    btn.append(el('span', 'name', book.name || '(无标题)'));
+    btn.append(el('span', 'sub', [book.author, book.lastChapter].filter(Boolean).join(' · ') || book.bookUrl || ''));
+    btn.addEventListener('click', () => {
+      box.querySelectorAll('.item').forEach((n) => n.classList.remove('selected'));
+      btn.classList.add('selected');
+      $('bookUrl').value = book.bookUrl || '';
+      infoBook = null;
+      setStep('stepInfo', null);
+    });
+    box.append(btn);
+  });
+  if (books[0]) {
+    box.firstChild.classList.add('selected');
+    $('bookUrl').value = books[0].bookUrl || '';
+  }
+}
+
+function renderBookInfo(book) {
+  const box = $('bookInfo');
+  box.innerHTML = '';
+  const dl = el('dl', 'kv');
+  const add = (k, v) => { if (v) dl.append(el('dt', '', k), el('dd', '', v)); };
+  add('书名', book.name);
+  add('作者', book.author);
+  add('分类', book.kind);
+  add('最新', book.lastChapter);
+  add('更新', book.updateTime);
+  add('字数', book.wordCount);
+  add('简介', book.intro);
+  add('封面', book.coverUrl);
+  if (dl.children.length) box.append(dl);
+}
+
+function renderChapters(toc) {
+  const box = $('chapterList');
+  box.innerHTML = '';
+  const chapters = (toc.chapters || []).filter((c) => !c.isVolume);
+  chapters.forEach((chapter) => {
+    const btn = el('button', 'item');
+    btn.append(el('span', 'name', chapter.title || '(无标题)'));
+    btn.addEventListener('click', () => {
+      box.querySelectorAll('.item').forEach((n) => n.classList.remove('selected'));
+      btn.classList.add('selected');
+      selectedChapter = chapter;
+      $('chapterUrl').value = chapter.url || '';
+      $('chapterTitle').value = chapter.title || '';
+    });
+    box.append(btn);
+  });
+  $('tocSummary').textContent = `${chapters.length} 章` + (toc.truncated ? '（截断）' : '');
+  if (toc.warnings && toc.warnings.length) showMsg('msgToc', 'warnings: ' + toc.warnings.join('; '));
+  if (chapters.length) {
+    box.firstChild.classList.add('selected');
+    selectedChapter = chapters[0];
+    $('chapterUrl').value = chapters[0].url || '';
+    $('chapterTitle').value = chapters[0].title || '';
+  }
+}
+
+function renderContent(outcome) {
+  const meta = $('contentMeta');
+  meta.innerHTML = '';
+  if (outcome.truncated) meta.append(el('span', 'chip warn', 'truncated'));
+  if (outcome.nextUrl) meta.append(el('span', 'chip', 'nextUrl: ' + outcome.nextUrl));
+  if (outcome.media && outcome.media.length) meta.append(el('span', 'chip', 'media: ' + outcome.media.length));
+  if (outcome.warnings && outcome.warnings.length) meta.append(el('span', 'chip warn', 'warnings: ' + outcome.warnings.length));
+  const text = outcome.text || '';
+  const box = $('contentText');
+  box.textContent = text;
+  box.classList.toggle('hidden', !text);
+}
+
+async function doSearch(quiet = false) {
+  if (!quiet) setStatus('搜索中...');
+  try {
+    const { data, elapsed } = await api('/api/book/search', { key: $('key').value, page: parseInt($('searchPage').value || '1', 10) || 1 });
+    setStep('stepSearch', 'complete', elapsed);
+    showMsg('msgSearch', data.length ? `找到 ${data.length} 个结果` : '没有结果');
+    renderBookList(data);
+    setStatus('就绪');
+    return data;
+  } catch (err) {
+    setStep('stepSearch', 'error', err.elapsed);
+    showMsg('msgSearch', err.message, true);
+    throw err;
+  }
+}
+
+async function doInfo(bookUrl, quiet = false) {
+  if (!quiet) setStatus('获取详情...');
+  try {
+    if (!bookUrl) throw new Error('缺少 bookUrl');
+    const { data, elapsed } = await api('/api/book/info', { bookUrl });
+    infoBook = data;
+    $('bookUrl').value = data.bookUrl || bookUrl;
+    setStep('stepInfo', 'complete', elapsed);
+    showMsg('msgInfo', '');
+    renderBookInfo(data);
+    setStatus('就绪');
+    return data;
+  } catch (err) {
+    setStep('stepInfo', 'error', err.elapsed);
+    showMsg('msgInfo', err.message, true);
+    throw err;
+  }
+}
+
+async function doToc(quiet = false) {
+  if (!quiet) setStatus('获取目录...');
+  showMsg('msgToc', '');
+  try {
+    const book = infoBook ? { ...infoBook } : { bookUrl: $('bookUrl').value.trim(), tocUrl: '' };
+    if (!book.bookUrl) throw new Error('缺少 bookUrl');
+    const { data, elapsed } = await api('/api/book/toc', { book });
+    setStep('stepToc', 'complete', elapsed);
+    renderChapters(data);
+    setStatus('就绪');
+    return data;
+  } catch (err) {
+    setStep('stepToc', 'error', err.elapsed);
+    showMsg('msgToc', err.message, true);
+    throw err;
+  }
+}
+
+async function doContent(quiet = false) {
+  if (!quiet) setStatus('获取正文...');
+  try {
+    const book = infoBook ? { ...infoBook } : { bookUrl: $('bookUrl').value.trim(), tocUrl: '' };
+    const chapterUrl = $('chapterUrl').value.trim();
+    if (!chapterUrl) throw new Error('缺少 chapterUrl');
+    const chapter = { title: $('chapterTitle').value.trim(), url: chapterUrl };
+    const { data, elapsed } = await api('/api/book/content', { book, chapter });
+    setStep('stepContent', 'complete', elapsed);
+    showMsg('msgContent', '');
+    renderContent(data);
+    setStatus('就绪');
+    return data;
+  } catch (err) {
+    setStep('stepContent', 'error', err.elapsed);
+    showMsg('msgContent', err.message, true);
+    throw err;
+  }
+}
+
+async function fullChain() {
+  resetPipelineView();
+  $('fullChainBtn').disabled = true;
+  setStatus('全链路运行中...');
+  let lastError = null;
+  try {
+    setStep('stepSearch', null, null, '运行中');
+    const books = await doSearch(true);
+    for (let i = 0; i < books.length; i++) {
+      const candidate = books[i];
+      resetBookSteps();
+      setStep('stepSearch', 'complete', null);
+      $('chapterList').innerHTML = '';
+      $('tocSummary').textContent = '';
+      const box = $('bookList');
+      box.querySelectorAll('.item').forEach((n, idx) => n.classList.toggle('selected', idx === i));
+      $('bookUrl').value = candidate.bookUrl || '';
+      setStatus(`尝试第 ${i + 1}/${books.length} 个结果：${candidate.name || ''}`);
+      try {
+        const info = await doInfo(candidate.bookUrl, true);
+        const toc = await doToc(true);
+        const chapters = (toc.chapters || []).filter((c) => !c.isVolume);
+        if (!chapters.length) { lastError = new Error('目录为空'); continue; }
+        // fetchToc selects first chapter automatically
+        const content = await doContent(true);
+        if (!content || !String(content.text || '').trim()) {
+          lastError = new Error('正文为空');
+          continue;
+        }
+        setStatus(`全链路完成：${info.name || candidate.name || ''}`);
+        toast(`全链路完成：${info.name || candidate.name || ''}`, 'ok');
+        return;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    throw lastError || new Error('没有可用章节');
+  } catch (err) {
+    setStatus('全链路失败：' + err.message);
+    toast('全链路失败：' + err.message, 'error', 4000);
+  } finally {
+    $('fullChainBtn').disabled = false;
+  }
+}
+
+async function reviewCall(path) {
+  try {
+    const book = infoBook || { bookUrl: $('bookUrl').value.trim(), tocUrl: '' };
+    const chapter = selectedChapter || { title: $('chapterTitle').value.trim(), url: $('chapterUrl').value.trim() };
+    if (!book.bookUrl) throw new Error('缺少 bookUrl');
+    if (!chapter.url) throw new Error('缺少 chapterUrl');
+    const body = path.endsWith('review_detail')
+      ? { book, chapter, paraIndex: '1', paraData: '', page: '1' }
+      : { book, chapter };
+    const { data, elapsed } = await api('/api/book/' + path, body);
+    showMsg('msgContent', `${path} · ${elapsed} ms`);
+    $('contentText').textContent = JSON.stringify(data, null, 2);
+    $('contentText').classList.remove('hidden');
+  } catch (err) {
+    showMsg('msgContent', err.message, true);
+  }
+}
+
+// Book events
+$('searchBtn').addEventListener('click', () => doSearch().catch(() => {}));
+$('infoBtn').addEventListener('click', () => doInfo($('bookUrl').value.trim()).catch(() => {}));
+$('tocBtn').addEventListener('click', () => doToc().catch(() => {}));
+$('contentBtn').addEventListener('click', () => doContent().catch(() => {}));
+$('fullChainBtn').addEventListener('click', fullChain);
+$('reviewSummaryBtn').addEventListener('click', () => reviewCall('review_summary'));
+$('reviewDetailBtn').addEventListener('click', () => reviewCall('review_detail'));
+$('exploreEntriesBtn').addEventListener('click', async () => {
+  try {
+    const { data, elapsed } = await api('/api/book/explore_entries', {});
+    const sel = $('exploreEntry');
+    sel.innerHTML = '';
+    data.forEach((entry, i) => {
+      const opt = el('option', '', entry.title || '(未命名)');
+      opt.value = i;
+      sel.append(opt);
+    });
+    showMsg('msgSearch', `发现分类 ${data.length} 个`);
+    setStep('stepSearch', 'complete', elapsed);
+  } catch (err) { showMsg('msgSearch', err.message, true); setStep('stepSearch', 'error', err.elapsed); }
+});
+$('exploreBtn').addEventListener('click', async () => {
+  try {
+    let entries = [];
+    try { entries = (await api('/api/book/explore_entries', {})).data; } catch {}
+    const idx = parseInt($('exploreEntry').value || '0', 10) || 0;
+    const entry = entries[idx];
+    if (!entry) throw new Error('没有发现分类');
+    const { data, elapsed } = await api('/api/book/explore', { entry, page: parseInt($('searchPage').value || '1', 10) || 1 });
+    setStep('stepSearch', 'complete', elapsed);
+    showMsg('msgSearch', `找到 ${data.length} 个结果`);
+    renderBookList(data);
+  } catch (err) { showMsg('msgSearch', err.message, true); setStep('stepSearch', 'error', err.elapsed); }
+});
+
+// RSS
+function renderArticles(articles) {
+  const box = $('articleList');
+  box.innerHTML = '';
+  articles.forEach((article) => {
+    const btn = el('button', 'item');
+    btn.append(el('span', 'name', article.title || '(无标题)'));
+    btn.append(el('span', 'sub', [article.pubDate, article.link].filter(Boolean).join(' · ')));
+    btn.addEventListener('click', () => {
+      box.querySelectorAll('.item').forEach((n) => n.classList.remove('selected'));
+      btn.classList.add('selected');
+      rssArticle = article;
+      $('rssContentSummary').textContent = article.title || '';
+    });
+    box.append(btn);
+  });
+  if (articles[0]) {
+    box.firstChild.classList.add('selected');
+    rssArticle = articles[0];
+    $('rssContentSummary').textContent = articles[0].title || '';
+  }
+}
+
+async function rssLoadEntries(quiet = false) {
+  try {
+    const { data, elapsed } = await api('/api/rss/entries', {});
+    rssEntries = data || [];
+    setStep('rssStepEntries', 'complete', elapsed);
+    const sel = $('rssEntry');
+    sel.innerHTML = '';
+    rssEntries.forEach((entry, i) => {
+      const opt = el('option', '', entry.title || '(未命名)');
+      opt.value = i;
+      sel.append(opt);
+    });
+    showMsg('msgRssEntries', rssEntries.length ? `共 ${rssEntries.length} 个分类` : '无分类（使用默认 sortUrl）');
+    return rssEntries;
+  } catch (err) {
+    setStep('rssStepEntries', 'error', err.elapsed);
+    showMsg('msgRssEntries', err.message, true);
+    throw err;
+  }
+}
+
+async function rssLoadArticles(quiet = false) {
+  try {
+    const idx = parseInt($('rssEntry').value || '0', 10) || 0;
+    const body = {
+      page: parseInt($('rssPage').value || '1', 10) || 1,
+      key: $('rssKey').value || undefined,
+    };
+    if (rssEntries[idx]) body.entry = rssEntries[idx];
+    else body.sortName = '默认';
+    const { data, elapsed } = await api('/api/rss/articles', body);
+    rssArticles = data.articles || [];
+    setStep('rssStepEntries', 'complete', elapsed);
+    setStep('rssStepArticles', 'complete', elapsed);
+    const warnings = data.warnings && data.warnings.length ? ` · warnings: ${data.warnings.length}` : '';
+    showMsg('msgRssArticles', `共 ${rssArticles.length} 篇` + (data.truncated ? '（截断）' : '') + warnings);
+    renderArticles(rssArticles);
+    return data;
+  } catch (err) {
+    setStep('rssStepArticles', 'error', err.elapsed);
+    showMsg('msgRssArticles', err.message, true);
+    throw err;
+  }
+}
+
+async function rssLoadContent(quiet = false) {
+  try {
+    if (!rssArticle) throw new Error('请先选择文章');
+    const { data, elapsed } = await api('/api/rss/content', { article: rssArticle });
+    setStep('rssStepContent', 'complete', elapsed);
+    showMsg('msgRssContent', '');
+    const box = $('rssContentText');
+    box.textContent = data || '';
+    box.classList.toggle('hidden', !data);
+    return data;
+  } catch (err) {
+    setStep('rssStepContent', 'error', err.elapsed);
+    showMsg('msgRssContent', err.message, true);
+    throw err;
+  }
+}
+
+$('rssEntriesBtn').addEventListener('click', () => rssLoadEntries().catch(() => {}));
+$('rssArticlesBtn').addEventListener('click', () => rssLoadArticles().catch(() => {}));
+$('rssContentBtn').addEventListener('click', () => rssLoadContent().catch(() => {}));
+$('rssFullBtn').addEventListener('click', async () => {
+  resetRssSteps();
+  rssEntries = []; rssArticles = []; rssArticle = null;
+  $('articleList').innerHTML = '';
+  $('rssContentText').classList.add('hidden');
+  $('rssFullBtn').disabled = true;
+  setStatus('RSS 全链路运行中...');
+  try {
+    await rssLoadEntries(true);
+    await rssLoadArticles(true);
+    await rssLoadContent(true);
+    setStatus('RSS 全链路完成');
+    toast('RSS 全链路完成', 'ok');
+  } catch (err) {
+    setStatus('RSS 全链路失败：' + err.message);
+    toast('RSS 全链路失败：' + err.message, 'error', 4000);
+  } finally {
+    $('rssFullBtn').disabled = false;
+  }
+});
+
+// Replace
+$('replaceBtn').addEventListener('click', async () => {
+  const box = $('replaceOut');
+  let rules;
+  try {
+    rules = JSON.parse(rawSource || '[]');
+    if (!Array.isArray(rules)) rules = [rules];
+  } catch (err) {
+    box.innerHTML = `<div class="msg error">规则 JSON 非法：${escapeHtml(err.message)}</div>`;
+    return;
+  }
+  try {
+    const { data, elapsed } = await api('/api/replace', {
+      text: $('replaceText').value,
+      rules,
+      target: $('replaceTarget').value,
+      context: { bookName: $('replaceBookName').value },
+    });
+    box.innerHTML = `<div class="msg">${elapsed} ms</div><pre>${escapeHtml(JSON.stringify(data, null, 2))}</pre>`;
+  } catch (err) {
+    box.innerHTML = `<div class="msg error">${escapeHtml(err.message)}</div>`;
+  }
+});
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[ch]));
+}
+
+// Init
+(() => {
+  resetBookSteps();
+  resetRssSteps();
+  setSourceBar('未加载', '', '', '', null);
+})();
+</script>
+</body>
+</html>
