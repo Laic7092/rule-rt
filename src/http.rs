@@ -57,6 +57,12 @@ pub(crate) struct RequestOptions<'a> {
     pub raw_hex: bool,
 }
 
+/// Retry only transient failures. Client errors such as 429 already ask the
+/// caller to slow down; hammering them with blind retries deepens throttling.
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 500 | 502 | 503 | 504)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Fetched {
     pub final_url: String,
@@ -455,8 +461,7 @@ impl HttpSession {
                             } else {
                                 bytes.to_vec()
                             };
-                            let retryable_status =
-                                !status.is_success() && !(300..400).contains(&status.as_u16());
+                            let retryable_status = is_retryable_status(status.as_u16());
                             if retryable_status && attempt < retries {
                                 crate::cancel::sleep(Duration::from_millis(
                                     100 * (attempt as u64 + 1),
@@ -503,8 +508,7 @@ impl HttpSession {
                         Ok(response) => {
                             crate::cancel::check()?;
                             let status = response.status;
-                            let retryable_status =
-                                !(200..300).contains(&status) && !(300..400).contains(&status);
+                            let retryable_status = is_retryable_status(status);
                             if retryable_status && attempt < retries {
                                 crate::cancel::sleep(Duration::from_millis(
                                     100 * (attempt as u64 + 1),

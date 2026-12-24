@@ -122,6 +122,19 @@ impl Config {
     }
 }
 
+fn first_source_value(raw: &str, label: &str) -> Result<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    match value {
+        serde_json::Value::Array(mut items) => items.drain(..).next().ok_or_else(|| {
+            Error::InvalidRule {
+                rule: label.to_string(),
+                reason: format!("the JSON array contains no {label}"),
+            }
+        }),
+        other => Ok(other),
+    }
+}
+
 pub struct Engine {
     config: Config,
 }
@@ -132,7 +145,7 @@ impl Engine {
     }
 
     pub fn compile_json(&self, raw: &str) -> Result<CompiledSource> {
-        let source = serde_json::from_str(raw)?;
+        let source = serde_json::from_value(first_source_value(raw, "book source")?)?;
         self.compile(source)
     }
 
@@ -149,7 +162,7 @@ impl Engine {
     }
 
     pub fn compile_rss_json(&self, raw: &str) -> Result<crate::compile::CompiledRssSource> {
-        let source = serde_json::from_str(raw)?;
+        let source = serde_json::from_value(first_source_value(raw, "RSS source")?)?;
         self.compile_rss(source)
     }
 

@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cbc::cipher::{
@@ -65,16 +66,62 @@ fn js_config(runtime_state: Option<&RuntimeState>) -> JsConfig {
         .unwrap_or_default()
 }
 
-fn build_runtime(state: Option<&RuntimeState>) -> Result<Runtime> {
+#[derive(Clone)]
+struct JsDeadline {
+    until: Arc<Mutex<Instant>>,
+    timeout: Duration,
+}
+
+struct JsDeadlineRefresh(JsDeadline);
+
+impl Drop for JsDeadlineRefresh {
+    fn drop(&mut self) {
+        self.0.refresh();
+    }
+}
+
+impl JsDeadline {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            until: Arc::new(Mutex::new(Instant::now() + timeout)),
+            timeout,
+        }
+    }
+
+    fn expired(&self) -> bool {
+        let until = self
+            .until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Instant::now() >= *until
+    }
+
+    fn refresh(&self) {
+        let mut until = self
+            .until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *until = Instant::now() + self.timeout;
+    }
+
+    /// Blocking host calls do not execute JS, so their wall time must not be
+    /// counted against the script execution timeout.
+    fn guard(&self) -> JsDeadlineRefresh {
+        JsDeadlineRefresh(self.clone())
+    }
+}
+
+fn build_runtime(state: Option<&RuntimeState>) -> Result<(Runtime, JsDeadline)> {
     let config = js_config(state);
     let runtime = Runtime::new().map_err(|error| Error::Js(error.to_string()))?;
     runtime.set_max_stack_size(config.max_stack_size.max(64 * 1024));
     runtime.set_memory_limit(config.memory_limit.max(1024 * 1024));
-    let deadline = Instant::now() + config.timeout;
+    let deadline = JsDeadline::new(config.timeout);
+    let interrupt_deadline = deadline.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        crate::cancel::is_cancelled() || Instant::now() >= deadline
+        crate::cancel::is_cancelled() || interrupt_deadline.expired()
     })));
-    Ok(runtime)
+    Ok((runtime, deadline))
 }
 
 pub struct RuntimeGuard {
@@ -208,11 +255,11 @@ pub fn eval_js_with_bindings(
     };
     let _content = content_scope(&context_html, base_url, vars);
 
-    let runtime = build_runtime(runtime_state.as_ref())?;
+    let (runtime, deadline) = build_runtime(runtime_state.as_ref())?;
     let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
 
     let result = context.with(|ctx| {
-        install_host(&ctx, runtime_state.as_ref())?;
+        install_host(&ctx, runtime_state.as_ref(), deadline.clone())?;
         install_runtime_libraries(&ctx)?;
         let source = runtime_state.as_ref();
         if let Some(source) = source {
@@ -257,10 +304,10 @@ pub fn eval_login_check_response(
     }
     let runtime_state = active_runtime();
     let _content = content_scope(body, url, vars);
-    let runtime = build_runtime(runtime_state.as_ref())?;
+    let (runtime, deadline) = build_runtime(runtime_state.as_ref())?;
     let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
     let output = context.with(|ctx| {
-        install_host(&ctx, runtime_state.as_ref())?;
+        install_host(&ctx, runtime_state.as_ref(), deadline.clone())?;
         install_runtime_libraries(&ctx)?;
         if let Some(source) = runtime_state.as_ref() {
             if let Some(lib) = source
@@ -392,10 +439,10 @@ pub fn eval_url_script(
     crate::cancel::check()?;
     let runtime_state = active_runtime();
     let _content = content_scope("", base_url, vars);
-    let runtime = build_runtime(runtime_state.as_ref())?;
+    let (runtime, deadline) = build_runtime(runtime_state.as_ref())?;
     let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
     let result = context.with(|ctx| {
-        install_host(&ctx, runtime_state.as_ref())?;
+        install_host(&ctx, runtime_state.as_ref(), deadline.clone())?;
         install_runtime_libraries(&ctx)?;
         if let Some(source) = runtime_state.as_ref() {
             if let Some(lib) = source
@@ -461,18 +508,20 @@ fn install_runtime_libraries(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
+fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadline) -> Result<()> {
     let globals = ctx.globals();
     let native = Object::new(ctx.clone()).map_err(js_err)?;
 
     let http = state.map(|state| state.http.clone());
     let runtime_state = state.cloned();
+    let http_deadline = deadline.clone();
     native
         .set(
             "http",
             Function::new(
                 ctx.clone(),
                 move |method: String, url: String, body: String, headers_json: String| -> String {
+                    let _deadline_refresh = http_deadline.guard();
                     let Some(http) = http.as_ref() else {
                         return json!({"ok": false, "error": "no active http session"}).to_string();
                     };
@@ -595,12 +644,14 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
         .map_err(js_err)?;
 
     let browser_state = state.cloned();
+    let render_deadline = deadline.clone();
     native
         .set(
             "browserRender",
             Function::new(
                 ctx.clone(),
                 move |url: String, html: String, script: String| -> String {
+                    let _deadline_refresh = render_deadline.guard();
                     let Some(state) = browser_state.as_ref() else {
                         return json!({"ok": false, "error": "browser capability is not configured"})
                             .to_string();
@@ -665,12 +716,14 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
         )
         .map_err(js_err)?;
     let browser_state = state.cloned();
+    let open_deadline = deadline.clone();
     native
         .set(
             "browserOpen",
             Function::new(
                 ctx.clone(),
                 move |url: String, title: String, html: String| -> String {
+                    let _deadline_refresh = open_deadline.guard();
                     let Some(state) = browser_state.as_ref() else {
                         return json!({"ok": false, "error": "browser capability is not configured"})
                             .to_string();
@@ -735,10 +788,12 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
         )
         .map_err(js_err)?;
     let browser_state = state.cloned();
+    let verify_deadline = deadline.clone();
     native
         .set(
             "browserVerificationCode",
             Function::new(ctx.clone(), move |image_url: String| -> String {
+                let _deadline_refresh = verify_deadline.guard();
                 let Some(state) = browser_state.as_ref() else {
                     return json!({"ok": false, "error": "browser capability is not configured"})
                         .to_string();
@@ -1143,10 +1198,12 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
+    let sleep_deadline = deadline.clone();
     native
         .set(
             "sleep",
-            Function::new(ctx.clone(), |ms: f64| {
+            Function::new(ctx.clone(), move |ms: f64| {
+                let _deadline_refresh = sleep_deadline.guard();
                 if ms.is_finite() && ms > 0.0 {
                     std::thread::sleep(Duration::from_millis(ms.min(10_000.0) as u64));
                 }

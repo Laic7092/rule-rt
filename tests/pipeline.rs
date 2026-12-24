@@ -431,3 +431,102 @@ fn js_timeout_is_configurable() {
     assert!(result.is_err(), "{result:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
+
+#[test]
+fn compile_json_accepts_single_source_array() {
+    let (port, _handle) = serve();
+    let raw = format!("[{}]", html_source(port));
+    let engine = Engine::new(Config::default()).unwrap();
+    let source = engine.compile_json(&raw).unwrap();
+    let books = source.search("x", 1).unwrap();
+    assert_eq!(books.len(), 2);
+    assert!(engine.compile_json("[]").is_err());
+}
+
+#[test]
+fn js_timeout_does_not_count_blocking_host_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _handle = thread::spawn(move || {
+        for stream in listener.incoming().take(8) {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            thread::sleep(std::time::Duration::from_millis(120));
+            let body = b"slow";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "slow-js-http",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/search?q={{{{key}}}}",
+        "ruleSearch": {{
+            "bookList": "@js:(function(){{ var a=java.ajax('http://127.0.0.1:{port}/a'); var b=java.ajax('http://127.0.0.1:{port}/b'); return [JSON.stringify({{name:String(a)+String(b), bookUrl:'/book/1'}})]; }})()",
+            "name": "$.name",
+            "bookUrl": "$.bookUrl"
+        }}
+    }}"##
+    );
+    let js = rule_rt::JsConfig {
+        timeout: std::time::Duration::from_millis(100),
+        ..Default::default()
+    };
+    let source = Engine::new(Config::default().with_js_config(js))
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let books = source.search("x", 1).unwrap();
+    assert_eq!(books.len(), 1, "{books:?}");
+    assert_eq!(books[0].name, "slowslow");
+}
+
+#[test]
+fn http_429_is_not_blindly_retried() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let _handle = thread::spawn(move || {
+        for stream in listener.incoming().take(8) {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            counter.fetch_add(1, Ordering::SeqCst);
+            let body = b"<html><body>search too fast</body></html>";
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "retry-429",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/search?q={{{{key}}}}",
+        "ruleSearch": {{
+            "bookList": "div.book",
+            "name": "a@text"
+        }}
+    }}"##
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let books = source.search("x", 1).unwrap();
+    assert!(books.is_empty());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
