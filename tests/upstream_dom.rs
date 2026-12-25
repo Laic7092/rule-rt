@@ -874,3 +874,33 @@ fn rule_splitting_keeps_balanced_values_templates_and_put_order() {
     assert_eq!(book.word_count, "one-two");
     assert_eq!(book.update_time, "three");
 }
+
+#[test]
+fn js_dom_mutations_are_visible_to_later_fields_and_css_rules() {
+    let html = r#"<html><body><div id="book" data-x="old"><a id="link" href="/b/1">Book</a></div></body></html>"#;
+    let (port, _handle) = serve_html(html);
+    let raw = format!(
+        r##"{{
+            "bookSourceName": "shared-dom",
+            "bookSourceUrl": "http://127.0.0.1:{port}",
+            "searchUrl": "/page",
+            "ruleSearch": {{
+                "bookList": "#book",
+                "name": "@js:result.attr('data-x', 'new'); java.getString('a@href')",
+                "author": "@js:result.attr('data-x')",
+                "intro": "[data-x=new]@text",
+                "bookUrl": "a@href"
+            }}
+        }}"##
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let books = source.search("x", 1).unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].name, "/b/1");
+    assert_eq!(books[0].author, "new");
+    assert_eq!(books[0].intro, "Book");
+    assert!(books[0].book_url.ends_with("/b/1"));
+}

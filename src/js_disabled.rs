@@ -73,6 +73,11 @@ pub enum JsInput {
     Html(String),
     Elements(Vec<String>),
     Json(serde_json::Value),
+    Document {
+        doc: crate::dom::DocumentHandle,
+        node: ego_tree::NodeId,
+    },
+    DocumentElements(Vec<JsElementHandle>),
 }
 
 fn disabled() -> Error {

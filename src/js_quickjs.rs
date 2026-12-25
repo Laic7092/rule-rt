@@ -254,6 +254,7 @@ impl RuntimeState {
 #[derive(Default)]
 struct ContentScopeCache {
     html: Option<Rc<str>>,
+    body: Option<ContentBody>,
     base_url: Option<Rc<str>>,
     vars: Option<Rc<HashMap<String, String>>>,
 }
@@ -266,7 +267,7 @@ thread_local! {
 }
 
 struct RegisteredDoc {
-    doc: scraper::Html,
+    handle: dom::DocumentHandle,
     document_root_id: Option<NodeId>,
     wrapper_root_id: Option<NodeId>,
     #[allow(dead_code)]
@@ -287,14 +288,22 @@ thread_local! {
     static DOC_REGISTRY: RefCell<Vec<RegisteredDoc>> = const { RefCell::new(Vec::new()) };
 }
 
-fn register_document(html: &str) -> u32 {
-    let doc = dom::parse_document(html);
-    let document_root_id = Some(doc.root_element().id());
-    let wrapper_root_id = Some(dom::wrapper_root_id(html, &doc));
+fn register_entry(
+    handle: dom::DocumentHandle,
+    document_root_id: Option<NodeId>,
+    wrapper_root_id: Option<NodeId>,
+) -> u32 {
     DOC_REGISTRY.with(|cell| {
         let mut registry = cell.borrow_mut();
+        if let Some(index) = registry.iter().position(|entry| {
+            entry.handle.ptr_eq(&handle)
+                && entry.document_root_id == document_root_id
+                && entry.wrapper_root_id == wrapper_root_id
+        }) {
+            return index as u32 + 1;
+        }
         registry.push(RegisteredDoc {
-            doc,
+            handle,
             document_root_id,
             wrapper_root_id,
             version: 0,
@@ -303,12 +312,56 @@ fn register_document(html: &str) -> u32 {
     })
 }
 
+fn register_document(html: &str) -> u32 {
+    let handle = dom::DocumentHandle::parse(html);
+    let document_root_id = Some(handle.root_id());
+    let wrapper_root_id = Some(handle.with(|tree| dom::wrapper_root_id(html, tree)));
+    register_entry(handle, document_root_id, wrapper_root_id)
+}
+
+fn register_shared_document(
+    handle: dom::DocumentHandle,
+    wrapper_root_id: NodeId,
+    document_root_id: Option<NodeId>,
+) -> u32 {
+    register_entry(handle, document_root_id, Some(wrapper_root_id))
+}
+
 fn clear_documents() {
     DOC_REGISTRY.with(|cell| cell.borrow_mut().clear());
 }
 
+#[derive(Clone)]
+enum ContentBody {
+    Html(Rc<str>),
+    Document {
+        doc: dom::DocumentHandle,
+        node: NodeId,
+    },
+    Elements(Vec<crate::js::JsElementHandle>),
+}
+
+impl ContentBody {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Html(left), Self::Html(right)) => left == right,
+            (
+                Self::Document { doc: left, node: left_node },
+                Self::Document { doc: right, node: right_node },
+            ) => left.ptr_eq(right) && left_node == right_node,
+            (Self::Elements(left), Self::Elements(right)) => {
+                left.len() == right.len()
+                    && left.iter().zip(right).all(|(left, right)| {
+                        left.node == right.node && left.doc.ptr_eq(&right.doc)
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
 struct ContentScope {
-    html: Rc<str>,
+    body: ContentBody,
     base_url: Rc<str>,
     vars: Rc<HashMap<String, String>>,
 }
@@ -323,10 +376,41 @@ impl Drop for ContentGuard {
     }
 }
 
-fn content_scope(html: &str, base_url: &str, vars: &HashMap<String, String>) -> ContentGuard {
-    let (html, base_url, vars) = ACTIVE_CONTENT_CACHE.with(|cache| {
+fn activate_content(
+    body: ContentBody,
+    base_url: Rc<str>,
+    vars: Rc<HashMap<String, String>>,
+) -> ContentGuard {
+    ACTIVE_CONTENT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let previous = slot.take();
+        let current = match &previous {
+            Some(previous)
+                if previous.body.same(&body)
+                    && previous.base_url == base_url
+                    && previous.vars.as_ref() == vars.as_ref() =>
+            {
+                Rc::clone(previous)
+            }
+            _ => Rc::new(ContentScope {
+                body,
+                base_url,
+                vars,
+            }),
+        };
+        *slot = Some(current);
+        ContentGuard { previous }
+    })
+}
+
+fn content_scope_body(
+    body: ContentBody,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> ContentGuard {
+    let (body, base_url, vars) = ACTIVE_CONTENT_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let html = reuse_or_replace_str(&mut cache.html, html);
+        cache.body = Some(body.clone());
         let base_url = reuse_or_replace_str(&mut cache.base_url, base_url);
         let vars = match &cache.vars {
             Some(existing) if existing.as_ref() == vars => Rc::clone(existing),
@@ -336,28 +420,55 @@ fn content_scope(html: &str, base_url: &str, vars: &HashMap<String, String>) -> 
                 value
             }
         };
-        (html, base_url, vars)
+        (body, base_url, vars)
     });
-    ACTIVE_CONTENT.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let previous = slot.take();
-        let current = match &previous {
-            Some(previous)
-                if previous.html == html
-                    && previous.base_url == base_url
-                    && previous.vars.as_ref() == vars.as_ref() =>
-            {
-                Rc::clone(previous)
+    activate_content(body, base_url, vars)
+}
+
+fn content_scope(html: &str, base_url: &str, vars: &HashMap<String, String>) -> ContentGuard {
+    let (body, base_url, vars) = ACTIVE_CONTENT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let html = reuse_or_replace_str(&mut cache.html, html);
+        let body = ContentBody::Html(html);
+        cache.body = Some(body.clone());
+        let base_url = reuse_or_replace_str(&mut cache.base_url, base_url);
+        let vars = match &cache.vars {
+            Some(existing) if existing.as_ref() == vars => Rc::clone(existing),
+            _ => {
+                let value = Rc::new(vars.clone());
+                cache.vars = Some(Rc::clone(&value));
+                value
             }
-            _ => Rc::new(ContentScope {
-                html,
-                base_url,
-                vars,
-            }),
         };
-        *slot = Some(current);
-        ContentGuard { previous }
-    })
+        (body, base_url, vars)
+    });
+    activate_content(body, base_url, vars)
+}
+
+fn content_scope_input(
+    input: &JsInput,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> ContentGuard {
+    match input {
+        JsInput::Text(text) => content_scope(text, base_url, vars),
+        JsInput::Html(html) => content_scope(html, base_url, vars),
+        JsInput::Elements(items) => content_scope(&items.join("\n"), base_url, vars),
+        JsInput::Json(value) => content_scope(&value.to_string(), base_url, vars),
+        JsInput::Document { doc, node } => content_scope_body(
+            ContentBody::Document {
+                doc: doc.clone(),
+                node: *node,
+            },
+            base_url,
+            vars,
+        ),
+        JsInput::DocumentElements(handles) => content_scope_body(
+            ContentBody::Elements(handles.clone()),
+            base_url,
+            vars,
+        ),
+    }
 }
 
 fn reuse_or_replace_str(slot: &mut Option<Rc<str>>, value: &str) -> Rc<str> {
@@ -385,6 +496,11 @@ pub enum JsInput {
     Html(String),
     Elements(Vec<String>),
     Json(serde_json::Value),
+    Document {
+        doc: dom::DocumentHandle,
+        node: NodeId,
+    },
+    DocumentElements(Vec<crate::js::JsElementHandle>),
 }
 
 thread_local! {
@@ -465,13 +581,7 @@ fn eval_js_with_bindings_mode(
 ) -> Result<String> {
     crate::cancel::check()?;
     let runtime_state = active_runtime();
-    let context_html = match input {
-        JsInput::Text(text) => text.clone(),
-        JsInput::Html(html) => html.clone(),
-        JsInput::Elements(items) => items.join("\n"),
-        JsInput::Json(value) => value.to_string(),
-    };
-    let _content = content_scope(&context_html, base_url, vars);
+    let _content = content_scope_input(input, base_url, vars);
 
     with_js_context(runtime_state.as_ref(), |ctx| {
         set_input(ctx, input, base_url, vars, runtime_state.as_deref())?;
@@ -931,81 +1041,80 @@ fn doc_op(
             return match op {
                 "context" => "null".to_string(),
                 "select" | "childrenContext" => "[]".to_string(),
-                "hasAttr" | "hasClass" => String::new(),
                 _ => String::new(),
             };
         };
         let root_id = entry.root_id(document_mode);
-        let element = root_id.and_then(|root_id| {
-            dom::element_at_root_path(&entry.doc, root_id, &path)
-        });
-        match op {
-            "text" => element
-                .map(|element| dom::element_text(&element))
-                .unwrap_or_default(),
-            "ownText" => element
-                .map(|element| dom::own_text(&element))
-                .unwrap_or_default(),
-            "innerHtml" => element
-                .map(|element| dom::inner_html(&element))
-                .unwrap_or_default(),
-            "outerHtml" => element
-                .map(|element| dom::outer_html(&element))
-                .unwrap_or_default(),
-            "documentHtml" => dom::serialize_document(&entry.doc),
-            "attr" => element
-                .and_then(|element| dom::element_attr_value(&element, arg1))
-                .unwrap_or_default(),
-            "hasAttr" => {
-                if element
+        entry.handle.with(|tree| {
+            let element = root_id.and_then(|root_id| dom::element_at_root_path(tree, root_id, &path));
+            match op {
+                "text" => element
+                    .map(|element| dom::element_text(&element))
+                    .unwrap_or_default(),
+                "ownText" => element
+                    .map(|element| dom::own_text(&element))
+                    .unwrap_or_default(),
+                "innerHtml" => element
+                    .map(|element| dom::inner_html(&element))
+                    .unwrap_or_default(),
+                "outerHtml" => element
+                    .map(|element| dom::outer_html(&element))
+                    .unwrap_or_default(),
+                "documentHtml" => dom::serialize_document(tree),
+                "attr" => element
                     .and_then(|element| dom::element_attr_value(&element, arg1))
-                    .is_some()
-                {
-                    "1".to_string()
-                } else {
-                    String::new()
+                    .unwrap_or_default(),
+                "hasAttr" => {
+                    if element
+                        .and_then(|element| dom::element_attr_value(&element, arg1))
+                        .is_some()
+                    {
+                        "1".to_string()
+                    } else {
+                        String::new()
+                    }
                 }
-            }
-            "data" => element
-                .map(|element| dom::element_data_value(&element))
-                .unwrap_or_default(),
-            "tagName" => element
-                .map(|element| element.value().name().to_string())
-                .unwrap_or_default(),
-            "title" => element
-                .map(|element| dom::element_title_value(&element))
-                .unwrap_or_default(),
-            "hasClass" => {
-                if element.is_some_and(|element| dom::element_has_class_value(&element, arg1)) {
-                    "1".to_string()
-                } else {
-                    String::new()
+                "data" => element
+                    .map(|element| dom::element_data_value(&element))
+                    .unwrap_or_default(),
+                "tagName" => element
+                    .map(|element| element.value().name().to_string())
+                    .unwrap_or_default(),
+                "title" => element
+                    .map(|element| dom::element_title_value(&element))
+                    .unwrap_or_default(),
+                "hasClass" => {
+                    if element.is_some_and(|element| dom::element_has_class_value(&element, arg1)) {
+                        "1".to_string()
+                    } else {
+                        String::new()
+                    }
                 }
+                "childrenContext" => {
+                    let contexts = element
+                        .map(dom::element_children_contexts)
+                        .unwrap_or_default();
+                    serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
+                }
+                "context" => root_id
+                    .and_then(|root_id| dom::context_at_root_in_doc(tree, root_id, &path))
+                    .and_then(|context| serde_json::to_string(&context).ok())
+                    .unwrap_or_else(|| "null".to_string()),
+                "select" => {
+                    let root = if arg2 == "document" {
+                        Some(tree.root_element())
+                    } else {
+                        element
+                    };
+                    let contexts = match root {
+                        Some(root) => dom::select_contexts_in_element(tree, root, arg1),
+                        None => Vec::new(),
+                    };
+                    serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
+                }
+                _ => String::new(),
             }
-            "childrenContext" => {
-                let contexts = element
-                    .map(dom::element_children_contexts)
-                    .unwrap_or_default();
-                serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
-            }
-            "context" => root_id
-                .and_then(|root_id| dom::context_at_root_in_doc(&entry.doc, root_id, &path))
-                .and_then(|context| serde_json::to_string(&context).ok())
-                .unwrap_or_else(|| "null".to_string()),
-            "select" => {
-                let root = if arg2 == "document" {
-                    Some(entry.doc.root_element())
-                } else {
-                    element
-                };
-                let contexts = match root {
-                    Some(root) => dom::select_contexts_in_element(&entry.doc, root, arg1),
-                    None => return "[]".to_string(),
-                };
-                serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
-            }
-            _ => String::new(),
-        }
+        })
     })
 }
 
@@ -1026,13 +1135,15 @@ fn doc_select_by(
         else {
             return "[]".to_string();
         };
-        let Some(root) = entry
-            .root_id(document_mode)
-            .and_then(|root_id| dom::element_at_root_path(&entry.doc, root_id, &path))
-        else {
-            return "[]".to_string();
-        };
-        let contexts = dom::select_by_in_element(root, op, key, value);
+        let contexts = entry.handle.with(|tree| {
+            let Some(root) = entry
+                .root_id(document_mode)
+                .and_then(|root_id| dom::element_at_root_path(tree, root_id, &path))
+            else {
+                return Vec::new();
+            };
+            dom::select_by_in_element(root, op, key, value)
+        });
         serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
     })
 }
@@ -1059,9 +1170,10 @@ fn mutate_document(
         let Some(root_id) = entry.root_id(document_mode) else {
             return "{\"found\":false}".to_string();
         };
-        let Some(mutation) =
-            dom::mutate_document_tree(&mut entry.doc, root_id, &path, op, name, value)
-        else {
+        let mutation = entry.handle.with_mut(|tree| {
+            dom::mutate_document_tree(tree, root_id, &path, op, name, value)
+        });
+        let Some(mutation) = mutation else {
             return "{\"found\":false}".to_string();
         };
         if entry.document_root_id == Some(root_id) {
@@ -2045,6 +2157,32 @@ fn set_input(
         JsInput::Json(value) => ctx
             .json_parse(value.to_string())
             .map_err(|error| Error::Js(error.to_string()))?,
+        JsInput::Document { doc, node } => {
+            let document_root = doc.root_id();
+            let doc_id = register_shared_document(doc.clone(), *node, Some(document_root));
+            globals.set("__initialDocId", doc_id).map_err(js_err)?;
+            eval_raw(ctx, "(__wrapDom(__initialDocId))").map_err(Error::Js)?
+        }
+        JsInput::DocumentElements(handles) => {
+            let doc_ids: Vec<u32> = handles
+                .iter()
+                .map(|handle| {
+                    let document_root = handle.doc.root_id();
+                    register_shared_document(
+                        handle.doc.clone(),
+                        handle.node,
+                        Some(document_root),
+                    )
+                })
+                .collect();
+            globals
+                .set(
+                    "__initialDocIds",
+                    serde_json::to_string(&doc_ids).unwrap_or_else(|_| "[]".into()),
+                )
+                .map_err(js_err)?;
+            eval_raw(ctx, "(__wrapDomElements(__initialDocIds))").map_err(Error::Js)?
+        }
     };
     globals.set("result", result_v.clone()).map_err(js_err)?;
     globals.set("__initialResult", result_v).map_err(js_err)?;
@@ -2168,9 +2306,48 @@ fn eval_raw<'js>(ctx: &Ctx<'js>, code: &str) -> std::result::Result<JsValue<'js>
     }
 }
 
+fn content_elements_html(handles: &[crate::js::JsElementHandle]) -> String {
+    handles
+        .iter()
+        .map(|handle| dom::node_outer_html(&handle.doc, handle.node).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn content_item(body: &ContentBody) -> Option<Item<'static>> {
+    match body {
+        ContentBody::Document { doc, node } => Some(Item::Node {
+            doc: doc.clone(),
+            node: *node,
+        }),
+        _ => None,
+    }
+}
+
+fn content_html(body: &ContentBody) -> Option<String> {
+    match body {
+        ContentBody::Html(html) => Some(html.to_string()),
+        ContentBody::Elements(handles) => Some(content_elements_html(handles)),
+        ContentBody::Document { .. } => None,
+    }
+}
+
 fn get_string_from_content(rule: &str) -> Option<String> {
     let content = active_content()?;
-    get_string_from_html_in(rule, &content.html, &content)
+    if let Some(item) = content_item(&content.body) {
+        return with_compiled_rule(rule, |plan| {
+            let _scope = content_scope_body(
+                content.body.clone(),
+                content.base_url.as_ref(),
+                content.vars.as_ref(),
+            );
+            plan.eval_string(&item, &content.base_url, &content.vars)
+                .ok()
+                .flatten()
+        });
+    }
+    let html = content_html(&content.body)?;
+    get_string_from_html_in(rule, &html, &content)
 }
 
 fn get_string_from_html(rule: &str, html: &str) -> Option<String> {
@@ -2232,7 +2409,37 @@ fn get_string_from_html_in(rule: &str, html: &str, content: &ContentScope) -> Op
 
 fn get_string_list_from_content(rule: &str) -> Result<Vec<String>> {
     let content = active_content().ok_or_else(|| Error::Js("no content".to_string()))?;
-    get_string_list_from_html_in(rule, &content.html, &content)
+    if let Some(item) = content_item(&content.body) {
+        return with_compiled_rule(rule, |plan| {
+            let _scope = content_scope_body(
+                content.body.clone(),
+                content.base_url.as_ref(),
+                content.vars.as_ref(),
+            );
+            if let Some(value) = plan.eval_string(&item, &content.base_url, &content.vars)? {
+                if !value.trim().is_empty() {
+                    return Ok(value
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string)
+                        .collect());
+                }
+            }
+            let items = match &content.body {
+                ContentBody::Document { doc, node } => {
+                    plan.select_list_node(doc, *node, &content.base_url, &content.vars)?
+                }
+                _ => Vec::new(),
+            };
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(items.iter().filter_map(item_to_text).collect())
+        });
+    }
+    let html = content_html(&content.body).ok_or_else(|| Error::Js("no content".to_string()))?;
+    get_string_list_from_html_in(rule, &html, &content)
 }
 
 fn get_string_list_from_html(rule: &str, html: &str) -> Result<Vec<String>> {
@@ -2268,7 +2475,31 @@ fn get_string_list_from_html_in(
 
 fn get_elements_from_content(rule: &str) -> Result<Vec<String>> {
     let content = active_content().ok_or_else(|| Error::Js("no content".to_string()))?;
-    get_elements_from_html_in(rule, &content.html, &content)
+    if let ContentBody::Document { doc, node } = &content.body {
+        return with_compiled_rule(rule, |plan| {
+            let _scope = content_scope_body(
+                content.body.clone(),
+                content.base_url.as_ref(),
+                content.vars.as_ref(),
+            );
+            let items = plan.select_list_node(doc, *node, &content.base_url, &content.vars)?;
+            Ok(items
+                .iter()
+                .map(|item| match item {
+                    Item::Element(element) => dom::outer_html(element),
+                    Item::Node { doc, node } => {
+                        dom::node_outer_html(doc, *node).unwrap_or_default()
+                    }
+                    Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
+                    Item::Json(value) => value.to_string(),
+                    Item::OwnedJson(value) => value.to_string(),
+                })
+                .filter(|value| !value.trim().is_empty())
+                .collect())
+        });
+    }
+    let html = content_html(&content.body).ok_or_else(|| Error::Js("no content".to_string()))?;
+    get_elements_from_html_in(rule, &html, &content)
 }
 
 fn get_elements_from_html(rule: &str, html: &str) -> Result<Vec<String>> {
@@ -2288,6 +2519,9 @@ fn get_elements_from_html_in(
             .iter()
             .map(|item| match item {
                 Item::Element(element) => dom::outer_html(element),
+                Item::Node { doc, node } => {
+                    dom::node_outer_html(doc, *node).unwrap_or_default()
+                }
                 Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
                 Item::Json(value) => value.to_string(),
                 Item::OwnedJson(value) => value.to_string(),

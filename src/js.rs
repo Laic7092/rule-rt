@@ -4,6 +4,14 @@
 //! QuickJS sandbox. Without it every JavaScript-dependent operation returns an
 //! explicit [`Error::UnsupportedRule`] instead of silently degrading.
 
+/// A shared DOM node passed into the JavaScript runtime without serializing
+/// its HTML.
+#[derive(Debug, Clone)]
+pub struct JsElementHandle {
+    pub doc: crate::dom::DocumentHandle,
+    pub node: ego_tree::NodeId,
+}
+
 /// Response changes decided by `loginCheckJs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginCheckResponse {

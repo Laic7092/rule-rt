@@ -14,6 +14,10 @@ use crate::spec::{MediaKind, MediaResource};
 pub(crate) fn body_root_item(body: &ParsedBody) -> Item<'_> {
     match body {
         ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+        ParsedBody::Shared(doc) => Item::Node {
+            doc: doc.clone(),
+            node: doc.root_id(),
+        },
         ParsedBody::Json(value) => Item::Json(value),
         ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
     }
@@ -22,15 +26,22 @@ pub(crate) fn body_root_item(body: &ParsedBody) -> Item<'_> {
 pub(crate) fn item_to_body(item: &Item<'_>) -> ParsedBody {
     match item {
         Item::Element(element) => ParsedBody::parse(&crate::dom::outer_html(element)),
+        Item::Node { doc, node } => match crate::dom::node_outer_html(doc, *node) {
+            Some(html) => ParsedBody::parse_shared(&html),
+            None => ParsedBody::Shared(doc.clone()),
+        },
         Item::Json(value) => ParsedBody::Json((*value).clone()),
         Item::OwnedJson(value) => ParsedBody::Json(value.clone()),
-        Item::Markup(markup) | Item::Text(markup) => ParsedBody::parse(markup),
+        Item::Markup(markup) | Item::Text(markup) => ParsedBody::parse_shared(markup),
     }
 }
 
 pub(crate) fn item_to_text(item: &Item<'_>) -> Option<String> {
     match item {
         Item::Element(element) => Some(crate::dom::element_text(element)),
+        Item::Node { doc, node } => {
+            doc.with_node(*node, |element| crate::dom::element_text(&element))
+        }
         Item::Markup(markup) | Item::Text(markup) => Some(markup.to_string()),
         Item::Json(value) => Some(value.to_string()),
         Item::OwnedJson(value) => Some(value.to_string()),

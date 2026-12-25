@@ -401,7 +401,7 @@ impl CompiledSource {
             &self.source.book_source_url,
             Some(page),
         );
-        let body = ParsedBody::parse(&fetched.body);
+        let body = ParsedBody::parse_shared(&fetched.body);
         let field_base = self.field_base(&fetched.final_url);
         self.parse_books(plan, &body, &field_base, &mut vars)
     }
@@ -430,7 +430,7 @@ impl CompiledSource {
             &self.source.book_source_url,
             Some(page),
         );
-        let body = ParsedBody::parse(&fetched.body);
+        let body = ParsedBody::parse_shared(&fetched.body);
         let field_base = self.field_base(&fetched.final_url);
         self.parse_books(plan, &body, &field_base, &mut vars)
     }
@@ -446,7 +446,7 @@ impl CompiledSource {
         let mut vars = self.operation_vars(None, 1, None, None);
         let fetched = self.fetch_url(book_url, &self.source_base, &vars)?;
         crate::event::progress(&self.host, "info", &self.source.book_source_url, Some(1));
-        let body = ParsedBody::parse(&fetched.body);
+        let body = ParsedBody::parse_shared(&fetched.body);
         let field_base = self.field_base(&fetched.final_url);
 
         let Some(plan) = self.info.as_ref() else {
@@ -458,11 +458,7 @@ impl CompiledSource {
         };
 
         if let Some(init_plan) = plan.init.as_ref() {
-            let root_item = match &body {
-                ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-                ParsedBody::Json(value) => Item::Json(value),
-                ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
-            };
+            let root_item = body_root_item(&body);
             self.apply_puts(init_plan, &root_item, field_base.as_str(), &mut vars)?;
             let computed = if let Some(groups) =
                 init_plan.eval_regex_groups(&root_item, field_base.as_str(), &vars)?
@@ -470,11 +466,11 @@ impl CompiledSource {
                 let value = serde_json::Value::Array(
                     groups.into_iter().map(serde_json::Value::String).collect(),
                 );
-                Some(ParsedBody::parse(&value.to_string()))
+                Some(ParsedBody::parse_shared(&value.to_string()))
             } else {
                 init_plan
                     .eval_string(&root_item, field_base.as_str(), &vars)?
-                    .map(|text| ParsedBody::parse(&text))
+                    .map(|text| ParsedBody::parse_shared(&text))
             };
             let init_body = computed;
             return self.info_from_body(
@@ -742,16 +738,12 @@ impl CompiledSource {
         fetched: &Fetched,
         vars: &mut HashMap<String, String>,
     ) -> Result<ParsedTocPage> {
-        let mut body = ParsedBody::parse(&fetched.body);
+        let mut body = ParsedBody::parse_shared(&fetched.body);
         let field_base = self.field_base(&fetched.final_url);
         let mut warnings = Vec::new();
         if let Some(init_plan) = plan.init.as_ref() {
             let computed = {
-                let root_item = match &body {
-                    ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-                    ParsedBody::Json(value) => Item::Json(value),
-                    ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
-                };
+                let root_item = body_root_item(&body);
                 self.apply_puts(init_plan, &root_item, field_base.as_str(), vars)?;
                 if let Some(groups) =
                     init_plan.eval_regex_groups(&root_item, field_base.as_str(), vars)?
@@ -765,15 +757,11 @@ impl CompiledSource {
                 }
             };
             if let Some(output) = computed.filter(|output| !output.trim().is_empty()) {
-                body = ParsedBody::parse(&output);
+                body = ParsedBody::parse_shared(&output);
             }
         }
         if let Some(pre_plan) = plan.pre_update_js.as_ref() {
-            let root_item = match &body {
-                ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-                ParsedBody::Json(value) => Item::Json(value),
-                ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
-            };
+            let root_item = body_root_item(&body);
             self.apply_puts(pre_plan, &root_item, field_base.as_str(), vars)?;
             if let Err(error) = pre_plan.eval_string(&root_item, field_base.as_str(), vars) {
                 if matches!(error, Error::Cancelled) {
@@ -1439,22 +1427,18 @@ impl CompiledSource {
         field_base: &Url,
         vars: &mut HashMap<String, String>,
     ) -> Result<ParsedBody> {
-        let original = ParsedBody::parse(raw);
+        let original = ParsedBody::parse_shared(raw);
         let Some(web_plan) = plan.web_js.as_ref() else {
             return Ok(original);
         };
         let output = {
-            let root_item = match &original {
-                ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-                ParsedBody::Json(value) => Item::Json(value),
-                ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
-            };
+            let root_item = body_root_item(&original);
             self.apply_puts(web_plan, &root_item, field_base.as_str(), vars)?;
             web_plan.eval_string(&root_item, field_base.as_str(), vars)?
         };
         match output {
-            Some(output) if !output.trim().is_empty() => Ok(ParsedBody::parse(&output)),
-            _ => Ok(ParsedBody::parse(raw)),
+            Some(output) if !output.trim().is_empty() => Ok(ParsedBody::parse_shared(&output)),
+            _ => Ok(ParsedBody::parse_shared(raw)),
         }
     }
 

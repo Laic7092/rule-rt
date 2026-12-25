@@ -215,7 +215,7 @@ impl CompiledRssSource {
         }
         let fetched = self.fetch_url(&target, &self.source_base, &vars)?;
         let field_base = self.field_base(&fetched.final_url);
-        let body = ParsedBody::parse(&fetched.body);
+        let body = ParsedBody::parse_shared(&fetched.body);
         let mut warnings = fetched.warnings.clone();
 
         let Some(list_rule) = self.plan.articles.as_ref() else {
@@ -473,7 +473,7 @@ impl CompiledRssSource {
         get_next_page_url: bool,
         vars: &mut HashMap<String, String>,
     ) -> Result<(String, Vec<String>)> {
-        let body = ParsedBody::parse(html);
+        let body = ParsedBody::parse_shared(html);
         let text = crate::engine::eval_on_body_plan(&self.plan.content, &body, base_url, vars)?
             .unwrap_or_default();
         let mut next_urls = Vec::new();

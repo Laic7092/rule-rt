@@ -4,12 +4,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use ego_tree::NodeId;
 use regex::Regex;
 use scraper::{ElementRef, Html};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::dom::{self, CssSelector, Item, ParsedBody};
+use crate::dom::{self, CssSelector, DocumentHandle, Item, ParsedBody};
 use crate::error::{Error, Result};
 use crate::js::{self, JsInput};
 
@@ -162,6 +163,11 @@ pub struct RulePlan {
 #[derive(Clone, Copy)]
 enum BodyRef<'a> {
     Html(&'a Html),
+    Shared(&'a DocumentHandle),
+    Node {
+        doc: &'a DocumentHandle,
+        node: NodeId,
+    },
     Json(&'a Value),
     Text(&'a str),
 }
@@ -170,18 +176,27 @@ impl<'a> BodyRef<'a> {
     fn from_parsed(body: &'a ParsedBody) -> Self {
         match body {
             ParsedBody::Html(doc) => Self::Html(doc),
+            ParsedBody::Shared(doc) => Self::Shared(doc),
             ParsedBody::Json(value) => Self::Json(value),
             ParsedBody::Text(text) => Self::Text(text),
         }
     }
 
     fn is_html(self) -> bool {
-        matches!(self, Self::Html(_))
+        matches!(self, Self::Html(_) | Self::Shared(_) | Self::Node { .. })
     }
 
     fn item(self) -> Item<'a> {
         match self {
             Self::Html(doc) => Item::Element(doc.root_element()),
+            Self::Shared(doc) => Item::Node {
+                doc: doc.clone(),
+                node: doc.root_id(),
+            },
+            Self::Node { doc, node } => Item::Node {
+                doc: doc.clone(),
+                node,
+            },
             Self::Json(value) => Item::Json(value),
             Self::Text(text) => Item::Text(Cow::Borrowed(text)),
         }
@@ -730,6 +745,16 @@ impl RulePlan {
         self.select_list_body(BodyRef::Text(text), base_url, vars)
     }
 
+    pub(crate) fn select_list_node<'a>(
+        &self,
+        doc: &'a DocumentHandle,
+        node: NodeId,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<Vec<Item<'a>>> {
+        self.select_list_body(BodyRef::Node { doc, node }, base_url, vars)
+    }
+
     fn select_list_body<'a>(
         &self,
         body: BodyRef<'a>,
@@ -1037,6 +1062,17 @@ fn eval_css_string(css: &CssRule, item: &Item<'_>, _base_url: &str) -> Option<St
                 dedupe,
             )
         }
+        Item::Node { doc, node } => doc
+            .with_node(*node, |element| {
+                let selected = select_within_steps(element, &css.steps);
+                join_extracted_values(
+                    selected
+                        .into_iter()
+                        .filter_map(|el| dom::extract_element(&el, &css.extractor)),
+                    dedupe,
+                )
+            })
+            .flatten(),
         Item::Markup(markup) => {
             let doc = dom::parse_fragment(markup);
             eval_css_on_document(&doc, css)
@@ -1123,6 +1159,9 @@ fn eval_xpath_string(
         Item::Element(element) => Ok(join_values(
             dom::select_xpath_strings_element(*element, &full).into_iter(),
         )),
+        Item::Node { doc, node } => Ok(join_values(
+            dom::select_xpath_strings_node(doc, *node, &full).into_iter(),
+        )),
         Item::Markup(markup) | Item::Text(markup) => Ok(join_values(
             dom::select_xpath_strings(markup, &full).into_iter(),
         )),
@@ -1132,6 +1171,28 @@ fn eval_xpath_string(
 
 fn list_css_steps(css: &CssRule) -> &[CssSelector] {
     &css.list_steps
+}
+
+fn select_list_from_shared<'a>(
+    doc: &DocumentHandle,
+    node: NodeId,
+    steps: &[CssSelector],
+) -> Vec<Item<'a>> {
+    let ids: Vec<NodeId> = doc.with(|tree| {
+        let Some(root) = dom::element_by_id(tree, node) else {
+            return Vec::new();
+        };
+        select_within_steps(root, steps)
+            .into_iter()
+            .map(|element| element.id())
+            .collect()
+    });
+    ids.into_iter()
+        .map(|node| Item::Node {
+            doc: doc.clone(),
+            node,
+        })
+        .collect()
 }
 
 fn select_leaf_list<'a>(
@@ -1149,6 +1210,8 @@ fn select_leaf_list<'a>(
         Leaf::Regex { pattern } => {
             let source = match body {
                 BodyRef::Html(doc) => dom::serialize_document(doc),
+                BodyRef::Shared(doc) => doc.with(dom::serialize_document),
+                BodyRef::Node { doc, node } => dom::node_outer_html(doc, node).unwrap_or_default(),
                 BodyRef::Json(value) => value.to_string(),
                 BodyRef::Text(text) => text.to_string(),
             };
@@ -1165,6 +1228,8 @@ fn select_leaf_list<'a>(
         Leaf::RegexStages(patterns) => {
             let source = match body {
                 BodyRef::Html(doc) => dom::serialize_document(doc),
+                BodyRef::Shared(doc) => doc.with(dom::serialize_document),
+                BodyRef::Node { doc, node } => dom::node_outer_html(doc, node).unwrap_or_default(),
                 BodyRef::Json(value) => value.to_string(),
                 BodyRef::Text(text) => text.to_string(),
             };
@@ -1186,6 +1251,20 @@ fn select_leaf_list<'a>(
                 let elements = select_from_document(doc, steps);
                 Ok(elements.into_iter().map(Item::Element).collect())
             }
+            BodyRef::Shared(doc) => {
+                let steps = list_css_steps(css);
+                if steps.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(select_list_from_shared(doc, doc.root_id(), steps))
+            }
+            BodyRef::Node { doc, node } => {
+                let steps = list_css_steps(css);
+                if steps.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(select_list_from_shared(doc, node, steps))
+            }
             _ => Ok(Vec::new()),
         },
         Leaf::Flexible { css, json } => match body {
@@ -1198,6 +1277,32 @@ fn select_leaf_list<'a>(
                     }
                     let elements = select_from_document(doc, steps);
                     Ok(elements.into_iter().map(Item::Element).collect())
+                }
+                Err(reason) => Err(Error::InvalidRule {
+                    rule: json.as_str().to_string(),
+                    reason: reason.clone(),
+                }),
+            },
+            BodyRef::Shared(doc) => match css {
+                Ok(css) => {
+                    let steps = list_css_steps(css);
+                    if steps.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    Ok(select_list_from_shared(doc, doc.root_id(), steps))
+                }
+                Err(reason) => Err(Error::InvalidRule {
+                    rule: json.as_str().to_string(),
+                    reason: reason.clone(),
+                }),
+            },
+            BodyRef::Node { doc, node } => match css {
+                Ok(css) => {
+                    let steps = list_css_steps(css);
+                    if steps.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    Ok(select_list_from_shared(doc, node, steps))
                 }
                 Err(reason) => Err(Error::InvalidRule {
                     rule: json.as_str().to_string(),
@@ -1230,6 +1335,26 @@ fn select_leaf_list<'a>(
                     .map(Item::Element)
                     .collect())
             }
+            BodyRef::Shared(doc) => {
+                let Ok(css) = css else {
+                    return Ok(Vec::new());
+                };
+                let steps = list_css_steps(css);
+                if steps.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(select_list_from_shared(doc, doc.root_id(), steps))
+            }
+            BodyRef::Node { doc, node } => {
+                let Ok(css) = css else {
+                    return Ok(Vec::new());
+                };
+                let steps = list_css_steps(css);
+                if steps.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(select_list_from_shared(doc, node, steps))
+            }
             _ => Ok(Vec::new()),
         },
         Leaf::XPath { path, extractor } => match body {
@@ -1245,11 +1370,34 @@ fn select_leaf_list<'a>(
                     .map(|value| Item::Markup(Cow::Owned(value)))
                     .collect())
             }
+            BodyRef::Shared(doc) => {
+                let full = match extractor {
+                    Some(ext) if ext.starts_with('@') => format!("{path}{ext}"),
+                    Some(ext) => format!("{path}::{ext}"),
+                    None => path.clone(),
+                };
+                let markup = doc.with(|tree| dom::select_xpath_markup_in_document(tree, &full));
+                Ok(markup
+                    .into_iter()
+                    .map(|value| Item::Markup(Cow::Owned(value)))
+                    .collect())
+            }
+            BodyRef::Node { doc, node } => {
+                let full = match extractor {
+                    Some(ext) if ext.starts_with('@') => format!("{path}{ext}"),
+                    Some(ext) => format!("{path}::{ext}"),
+                    None => path.clone(),
+                };
+                let markup = dom::select_xpath_markup_node(doc, node, &full);
+                Ok(markup
+                    .into_iter()
+                    .map(|value| Item::Markup(Cow::Owned(value)))
+                    .collect())
+            }
             _ => Ok(Vec::new()),
         },
     }
 }
-
 fn json_rule_list<'a>(value: &'a Value, path: &JsonPath) -> Result<Vec<Item<'a>>> {
     if path.is_inner_template() {
         return Ok(json_value_string(value, path)
@@ -1397,6 +1545,7 @@ fn join_values(values: impl Iterator<Item = String>) -> Option<String> {
 fn regex_source_for_item(item: &Item<'_>) -> String {
     match item {
         Item::Element(element) => dom::outer_html(element),
+        Item::Node { doc, node } => dom::node_outer_html(doc, *node).unwrap_or_default(),
         Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
         Item::Json(value) => value.to_string(),
         Item::OwnedJson(value) => value.to_string(),
@@ -1550,6 +1699,19 @@ fn eval_js_leaf_mode(
                 JsInput::Text(dom::outer_html(element))
             }
             Item::Element(element) => JsInput::Html(dom::outer_html(element)),
+            Item::Node { doc, node } => {
+                if doc
+                    .node_name(*node)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("html"))
+                {
+                    JsInput::Text(dom::node_outer_html(doc, *node).unwrap_or_default())
+                } else {
+                    JsInput::Document {
+                        doc: doc.clone(),
+                        node: *node,
+                    }
+                }
+            }
             Item::Markup(markup) | Item::Text(markup) => {
                 let value = markup.to_string();
                 if looks_like_html(&value) {
@@ -1595,30 +1757,55 @@ fn eval_js_list<'a>(
         let items = prefix.select_list_body(body, base_url, vars)?;
         let has_dom_elements = items
             .iter()
-            .any(|item| matches!(item, Item::Element(_) | Item::Markup(_)))
+            .any(|item| matches!(item, Item::Element(_) | Item::Node { .. } | Item::Markup(_)))
             || (items.is_empty() && body.is_html() && plan_is_dom_selector(prefix));
-        let rendered = items
-            .iter()
-            .map(|item| match item {
-                Item::Element(element) => dom::outer_html(element),
-                Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
-                Item::Json(value) => (*value).to_string(),
-                Item::OwnedJson(value) => value.to_string(),
-            })
-            .collect::<Vec<_>>();
-        if has_dom_elements {
-            JsInput::Elements(rendered)
+        let all_handles =
+            !items.is_empty() && items.iter().all(|item| matches!(item, Item::Node { .. }));
+        if all_handles {
+            let handles = items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Node { doc, node } => Some(js::JsElementHandle {
+                        doc: doc.clone(),
+                        node: *node,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            JsInput::DocumentElements(handles)
         } else {
-            let html = rendered.join("\n");
-            if looks_like_html(&html) {
-                JsInput::Html(html)
+            let rendered = items
+                .iter()
+                .map(|item| match item {
+                    Item::Element(element) => dom::outer_html(element),
+                    Item::Node { doc, node } => {
+                        dom::node_outer_html(doc, *node).unwrap_or_default()
+                    }
+                    Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
+                    Item::Json(value) => (*value).to_string(),
+                    Item::OwnedJson(value) => value.to_string(),
+                })
+                .collect::<Vec<_>>();
+            if has_dom_elements {
+                JsInput::Elements(rendered)
             } else {
-                JsInput::Text(html)
+                let html = rendered.join("\n");
+                if looks_like_html(&html) {
+                    JsInput::Html(html)
+                } else {
+                    JsInput::Text(html)
+                }
             }
         }
     } else {
         match body {
             BodyRef::Html(doc) => JsInput::Text(dom::outer_html(&doc.root_element())),
+            BodyRef::Shared(doc) => {
+                JsInput::Text(doc.with(|tree| dom::outer_html(&tree.root_element())))
+            }
+            BodyRef::Node { doc, node } => {
+                JsInput::Text(dom::node_outer_html(doc, node).unwrap_or_default())
+            }
             BodyRef::Json(value) => JsInput::Json(value.clone()),
             BodyRef::Text(text) => JsInput::Text(text.to_string()),
         }
@@ -1891,6 +2078,10 @@ fn eval_capture_template(raw: &str, item: &Item<'_>) -> Option<String> {
 fn parsed_root_item(parsed: &ParsedBody) -> Item<'_> {
     match parsed {
         ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+        ParsedBody::Shared(doc) => Item::Node {
+            doc: doc.clone(),
+            node: doc.root_id(),
+        },
         ParsedBody::Json(value) => Item::Json(value),
         ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
     }
@@ -1932,7 +2123,7 @@ fn eval_plan_on_text(
     if matches!(plan.expr, Expr::Leaf(Leaf::Identity) | Expr::Empty) {
         return plan.eval_string(&Item::Text(Cow::Borrowed(text)), base_url, vars);
     }
-    let parsed = ParsedBody::parse(text);
+    let parsed = ParsedBody::parse_shared(text);
     let root = parsed_root_item(&parsed);
     plan.eval_string(&root, base_url, vars)
 }
@@ -1995,6 +2186,7 @@ fn eval_sequence_list(
 fn own_item_owned(item: Item<'_>) -> Item<'static> {
     match item {
         Item::Element(element) => Item::Markup(Cow::Owned(dom::outer_html(&element))),
+        Item::Node { doc, node } => Item::Node { doc, node },
         Item::Markup(markup) => Item::Markup(Cow::Owned(markup.into_owned())),
         Item::Text(text) => Item::Text(Cow::Owned(text.into_owned())),
         Item::Json(value) => Item::OwnedJson(value.clone()),
@@ -2022,7 +2214,7 @@ fn select_sequence_list(
     let Some(text) = eval_sequence_string(prefix, &root, base_url, vars)? else {
         return Ok(Vec::new());
     };
-    let parsed = ParsedBody::parse(&text);
+    let parsed = ParsedBody::parse_shared(&text);
     let parsed_body = BodyRef::from_parsed(&parsed);
     let items = last.select_list_body(parsed_body, base_url, vars)?;
     Ok(items.into_iter().map(own_item_owned).collect())
@@ -2535,6 +2727,7 @@ fn parse_last_occurrence(pattern: &str) -> Option<Regex> {
 fn identity_string(item: &Item<'_>) -> Option<String> {
     let text = match item {
         Item::Element(element) => dom::outer_html(element),
+        Item::Node { doc, node } => dom::node_outer_html(doc, *node).unwrap_or_default(),
         Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
         Item::Json(value) => value.to_string(),
         Item::OwnedJson(value) => value.to_string(),
@@ -2701,6 +2894,19 @@ fn item_to_js_input(item: &Item<'_>) -> JsInput {
                 JsInput::Html(html)
             } else {
                 JsInput::Text(html)
+            }
+        }
+        Item::Node { doc, node } => {
+            if doc
+                .node_name(*node)
+                .is_some_and(|name| name.eq_ignore_ascii_case("html"))
+            {
+                JsInput::Text(dom::node_outer_html(doc, *node).unwrap_or_default())
+            } else {
+                JsInput::Document {
+                    doc: doc.clone(),
+                    node: *node,
+                }
             }
         }
         Item::Markup(markup) | Item::Text(markup) => {

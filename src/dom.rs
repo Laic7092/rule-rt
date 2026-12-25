@@ -17,9 +17,66 @@ use crate::parse_core::{
     preprocess_legacy_self_closing, should_collapse_attribute,
 };
 
+#[derive(Clone)]
+pub struct DocumentHandle {
+    inner: Rc<RefCell<Html>>,
+}
+
+impl std::fmt::Debug for DocumentHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentHandle").finish_non_exhaustive()
+    }
+}
+
+impl DocumentHandle {
+    pub(crate) fn parse(input: &str) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(parse_document(input))),
+        }
+    }
+
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&Html) -> R) -> R {
+        let tree = self.inner.borrow();
+        f(&tree)
+    }
+
+    pub(crate) fn with_mut<R>(&self, f: impl FnOnce(&mut Html) -> R) -> R {
+        let mut tree = self.inner.borrow_mut();
+        f(&mut tree)
+    }
+
+    pub(crate) fn with_node<R>(
+        &self,
+        node: NodeId,
+        f: impl FnOnce(ElementRef<'_>) -> R,
+    ) -> Option<R> {
+        self.with(|tree| {
+            let element = ElementRef::wrap(tree.tree.get(node)?)?;
+            Some(f(element))
+        })
+    }
+
+    pub(crate) fn root_id(&self) -> NodeId {
+        self.with(|tree| tree.root_element().id())
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub(crate) fn node_outer_html(&self, node: NodeId) -> Option<String> {
+        self.with_node(node, |element| outer_html(&element))
+    }
+
+    pub(crate) fn node_name(&self, node: NodeId) -> Option<String> {
+        self.with_node(node, |element| element.value().name().to_string())
+    }
+}
+
 #[derive(Debug)]
 pub enum ParsedBody {
     Html(Html),
+    Shared(DocumentHandle),
     Json(Value),
     Text(String),
 }
@@ -148,6 +205,17 @@ impl ParsedBody {
         Self::Html(parse_document(body))
     }
 
+    pub(crate) fn parse_shared(body: &str) -> Self {
+        let trimmed = body.trim_start_matches('\u{feff}').trim();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                return Self::Json(value);
+            }
+            return Self::Text(body.to_string());
+        }
+        Self::Shared(DocumentHandle::parse(body))
+    }
+
     pub fn as_html(&self) -> Option<&Html> {
         match self {
             Self::Html(html) => Some(html),
@@ -166,6 +234,7 @@ impl ParsedBody {
 #[derive(Debug, Clone)]
 pub enum Item<'a> {
     Element(ElementRef<'a>),
+    Node { doc: DocumentHandle, node: NodeId },
     Json(&'a Value),
     OwnedJson(Value),
     Text(Cow<'a, str>),
@@ -1128,6 +1197,33 @@ fn matches_sibling_index(el: &ElementRef<'_>, target: i32) -> bool {
 
 pub fn serialize_document(doc: &Html) -> String {
     outer_html(&doc.root_element())
+}
+
+pub(crate) fn node_outer_html(doc: &DocumentHandle, node: NodeId) -> Option<String> {
+    doc.node_outer_html(node)
+}
+
+pub(crate) fn select_xpath_strings_node(
+    doc: &DocumentHandle,
+    node: NodeId,
+    rule: &str,
+) -> Vec<String> {
+    doc.with_node(node, |element| select_xpath_strings_element(element, rule))
+        .unwrap_or_default()
+}
+
+pub(crate) fn select_xpath_markup_node(
+    doc: &DocumentHandle,
+    node: NodeId,
+    rule: &str,
+) -> Vec<String> {
+    let (path, _) = split_xpath_axis(rule);
+    doc.with_node(node, |element| {
+        build_xpath_package_from_element(element)
+            .map(|package| evaluate_xpath_markup(&package, &path))
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2681,6 +2777,40 @@ mod tests {
         let first = cached_selector("#cached-selector-test").unwrap();
         let second = cached_selector("#cached-selector-test").unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn structural_root_tree_mutations_update_root_id() {
+        let mut doc = parse_document(
+            r#"<html><body><div id="a"><span>x</span></div><div id="b">y</div></body></html>"#,
+        );
+        let a_id = doc
+            .select(&Selector::parse("#a").unwrap())
+            .next()
+            .unwrap()
+            .id();
+        let before =
+            mutate_document_tree(&mut doc, a_id, &[], "before", "", r#"<b id="pre">p</b>"#)
+                .unwrap();
+        assert!(before.root.starts_with("<b"));
+        let before_id = before.root_id.expect("new root");
+        let wrapped = mutate_document_tree(
+            &mut doc,
+            before_id,
+            &[],
+            "wrap",
+            "",
+            r#"<section class="w"></section>"#,
+        )
+        .unwrap();
+        assert!(wrapped.root.starts_with("<section"));
+        let wrapped_id = wrapped.root_id.expect("wrapper root");
+        let unwrapped = mutate_document_tree(&mut doc, wrapped_id, &[], "unwrap", "", "").unwrap();
+        assert!(unwrapped.root.starts_with("<b"));
+        let unwrapped_id = unwrapped.root_id.expect("child root");
+        let removed = mutate_document_tree(&mut doc, unwrapped_id, &[], "remove", "", "").unwrap();
+        assert_eq!(removed.root, "");
+        assert!(removed.root_id.is_none());
     }
 
     #[test]

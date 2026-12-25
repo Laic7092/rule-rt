@@ -84,7 +84,7 @@ impl CompiledSource {
         }
         let _runtime = self.review_runtime(book, chapter, &ReviewPageLocals::new("", "", "1"));
         let mut vars = self.review_vars(book, chapter, "", "", "1");
-        let parsed = ParsedBody::parse(body);
+        let parsed = ParsedBody::parse_shared(body);
         let root = body_root_item(&parsed);
         if let Err(error) = self.apply_puts(list_rule, &root, base_url, &mut vars) {
             if matches!(error, Error::Cancelled) {
@@ -240,7 +240,7 @@ impl CompiledSource {
             &locals.para_data,
             &locals.page,
         );
-        let parsed = ParsedBody::parse(body);
+        let parsed = ParsedBody::parse_shared(body);
         let root = body_root_item(&parsed);
         let list_items = match plan.detail_list.as_ref() {
             Some(rule) => {
@@ -339,7 +339,7 @@ impl CompiledSource {
             &locals.para_data,
             &locals.page,
         );
-        let parsed = ParsedBody::parse(body);
+        let parsed = ParsedBody::parse_shared(body);
         let root = body_root_item(&parsed);
         self.apply_puts(list_rule, &root, base_url, &mut vars)?;
         let list = list_rule.select_list(&parsed, base_url, &vars)?;
