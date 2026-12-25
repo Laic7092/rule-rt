@@ -186,6 +186,16 @@
       this.__html = String(result);
     } else if (op === 'remove') {
       this.__html = '';
+    } else {
+      if (op === 'before' && this.__path && this.__path.length > 0) {
+        this.__path[this.__path.length - 1] += 1;
+      }
+      var updated = N.elementHtmlAt(
+        owner.__html,
+        !!owner.__isDocument,
+        JSON.stringify(this.__path || [])
+      );
+      if (updated != null) this.__html = String(updated);
     }
     return true;
   };
@@ -208,17 +218,13 @@
     return this.__isDocument ? N.documentHtml(this.__html) : this.__html;
   };
   JsElement.prototype.body = function () {
-    if (this.__isDocument) {
-      var body = this.select('body').first();
-      if (body) return body;
-    }
+    var body = this.select('body').first();
+    if (body) return body;
     return new JsElement(N.body(this.__html));
   };
   JsElement.prototype.head = function () {
-    if (this.__isDocument) {
-      var head = this.select('head').first();
-      if (head) return head;
-    }
+    var head = this.select('head').first();
+    if (head) return head;
     return new JsElement(N.head(this.__html));
   };
   JsElement.prototype.data = function () { return N.data(this.__html); };
@@ -314,7 +320,8 @@
   JsElement.prototype.tagName = function () { return N.tagName(this.__html); };
   JsElement.prototype.title = function () { return N.title(this.__html); };
   JsElement.prototype.children = function () {
-    return new JsElements(parseJson(N.children(this.__html), []));
+    var contexts = parseJson(N.childrenContext(this.__html), []);
+    return contextsToElements(contexts, this.__owner || this, this.__path || []);
   };
   JsElement.prototype.hasClass = function (cls) {
     return !!N.hasClass(this.__html, String(cls));
@@ -329,11 +336,9 @@
       ancestors: ancestors.slice(1)
     };
     var el = new JsElement(ctx.parent, parentCtx);
-    el.__owner = this.__owner || this;
     var path = (this.__path || []).slice(0, -1);
+    el.__owner = this.__owner || this;
     if ((this.__path || []).length === 0) {
-      el = new JsElement(ctx.parent, parentCtx);
-      el.__owner = el;
       el.__path = [];
       return el;
     }
@@ -357,11 +362,9 @@
     }
     return new JsElements(out);
   };
-  JsElement.prototype.__sibling = function (offset) {
+  JsElement.prototype.__siblingAt = function (i) {
     var ctx = this.__ctx;
-    if (!ctx || !ctx.siblings || ctx.index == null) return null;
-    var i = ctx.index + offset;
-    if (i < 0 || i >= ctx.siblings.length) return null;
+    if (!ctx || !ctx.siblings || i == null || i < 0 || i >= ctx.siblings.length) return null;
     var el = new JsElement(ctx.siblings[i], {
       html: ctx.siblings[i],
       parent: ctx.parent == null ? null : ctx.parent,
@@ -377,24 +380,22 @@
     }
     return el;
   };
+  JsElement.prototype.__sibling = function (offset) {
+    var ctx = this.__ctx;
+    if (!ctx || ctx.index == null) return null;
+    return this.__siblingAt(ctx.index + offset);
+  };
   JsElement.prototype.previousElementSibling = function () { return this.__sibling(-1); };
   JsElement.prototype.nextElementSibling = function () { return this.__sibling(1); };
   JsElement.prototype.firstElementSibling = function () {
     var ctx = this.__ctx;
     if (!ctx || !ctx.siblings || !ctx.siblings.length) return null;
-    return new JsElement(ctx.siblings[0], {
-      html: ctx.siblings[0], parent: ctx.parent, ancestors: ctx.ancestors || [],
-      siblings: ctx.siblings, index: 0
-    });
+    return this.__siblingAt(0);
   };
   JsElement.prototype.lastElementSibling = function () {
     var ctx = this.__ctx;
     if (!ctx || !ctx.siblings || !ctx.siblings.length) return null;
-    var i = ctx.siblings.length - 1;
-    return new JsElement(ctx.siblings[i], {
-      html: ctx.siblings[i], parent: ctx.parent, ancestors: ctx.ancestors || [],
-      siblings: ctx.siblings, index: i
-    });
+    return this.__siblingAt(ctx.siblings.length - 1);
   };
   JsElement.prototype.siblingElements = function () {
     var ctx = this.__ctx;
@@ -402,10 +403,8 @@
     if (!ctx || !ctx.siblings) return new JsElements(out);
     for (var i = 0; i < ctx.siblings.length; i++) {
       if (i === ctx.index) continue;
-      out.push(new JsElement(ctx.siblings[i], {
-        html: ctx.siblings[i], parent: ctx.parent, ancestors: ctx.ancestors || [],
-        siblings: ctx.siblings, index: i
-      }));
+      var sibling = this.__siblingAt(i);
+      if (sibling) out.push(sibling);
     }
     return new JsElements(out);
   };

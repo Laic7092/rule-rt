@@ -164,8 +164,9 @@ Fixed and tested in this phase:
 - Content pipeline: `ruleContent.subContent` is evaluated on the first page
   body; text sources append it before replacement rules, media sources expose
   it as `ContentOutcome.subContent` (fetching HTTP URLs when requested).
-  `ruleContent.replaceRegex` now runs once on the full trimmed
-  chapter content and supports `@js:`/`<js>` replacement rules as well as
+  `ruleContent.replaceRegex` now runs once on the trimmed chapter content
+  (each line is trimmed and lines are joined with `\n` preserving blank lines)
+  and supports `@js:`/`<js>` replacement rules as well as
   `##pattern##replacement` and dynamic `{{...}}` templates.
 - `nextContentUrl` list rules support newline lists and JS arrays; multiple
   URLs are fetched once in order, their own next links are ignored, and page

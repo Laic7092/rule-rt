@@ -14,6 +14,15 @@ use reqwest::redirect::Policy;
 use crate::error::{Error, Result};
 use crate::event::{EngineEvent, SharedEventSink};
 use crate::host::{HostBridge, HttpRequest, HttpTransport};
+#[cfg(feature = "http")]
+use crate::net_core::{
+    compression_action, decode_deflate_body, explicit_timeout_ms, push_response_header,
+    strip_content_encoding_headers, transparent_decoding_enabled, CompressionAction,
+};
+use crate::net_core::{
+    decode_body, effective_timeout, ensure_xml_declaration, has_header, insert_cookie_if_absent,
+    is_retryable_status, merge_header_layers, resolve_retry_count, retry_delay,
+};
 use crate::rate_limit::RateLimiter;
 use crate::spec::BookSource;
 use crate::store::{SharedCacheStore, SharedCookieStore};
@@ -59,9 +68,6 @@ pub(crate) struct RequestOptions<'a> {
 
 /// Retry only transient failures. Client errors such as 429 already ask the
 /// caller to slow down; hammering them with blind retries deepens throttling.
-fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 408 | 425 | 500 | 502 | 503 | 504)
-}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Fetched {
@@ -239,20 +245,12 @@ impl HttpSession {
         let forced_charset = options.forced_charset;
         let response = self.request_bytes(method, url, headers, body, options)?;
         let content_type = header_value(&response.headers, "content-type");
-        let mut body = if raw_hex {
+        let body = if raw_hex {
             hex::encode(&response.body)
         } else {
-            decode_body(&response.body, content_type, forced_charset)
+            let decoded = decode_body(&response.body, content_type, forced_charset);
+            ensure_xml_declaration(decoded, content_type)
         };
-        if !raw_hex
-            && content_type.is_some_and(is_xml_content_type)
-            && !body
-                .trim_start()
-                .get(..5)
-                .is_some_and(|head| head.eq_ignore_ascii_case("<?xml"))
-        {
-            body = format!("<?xml version=\"1.0\"?>{body}");
-        }
         Ok(Fetched {
             final_url: response.final_url,
             body,
@@ -324,44 +322,34 @@ impl HttpSession {
             follow_redirects,
             ..
         } = options;
-        let retries = retry
-            .map(|value| value.min(10) as usize)
-            .unwrap_or_else(|| {
-                let method = method.trim().to_ascii_uppercase();
-                if method == "GET" || method == "HEAD" {
-                    2
-                } else {
-                    0
-                }
-            });
-        let mut merged_headers = HashMap::new();
-        if matches!(self.backend, Backend::Host(_)) {
-            merged_headers.extend(self.default_headers.clone());
-        }
-        if let Some(script) = &self.header_js {
+        let retries = resolve_retry_count(method, retry);
+        let dynamic_headers = if let Some(script) = &self.header_js {
+            let mut dynamic = HashMap::new();
             for (key, value) in crate::js::eval_source_header(script, &self.source_url) {
                 if !key.trim().eq_ignore_ascii_case("proxy") {
-                    merged_headers.insert(key, value);
+                    dynamic.insert(key, value);
                 }
             }
-        }
-        merged_headers.extend(self.login_headers_for(url));
-        merged_headers.extend(headers.clone());
+            dynamic
+        } else {
+            HashMap::new()
+        };
+        let login_headers = self.login_headers_for(url);
+        let empty_headers = HashMap::new();
+        let base_headers = if matches!(self.backend, Backend::Host(_)) {
+            &self.default_headers
+        } else {
+            &empty_headers
+        };
+        let mut merged_headers =
+            merge_header_layers(base_headers, &dynamic_headers, &login_headers, headers);
         if let Some(store) = &self.cookie_store {
-            let has_cookie = merged_headers
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case("cookie"));
-            if !has_cookie {
+            if !has_header(&merged_headers, "cookie") {
                 let cookie = store.cookie_header(url);
-                if !cookie.trim().is_empty() {
-                    merged_headers.insert("Cookie".to_string(), cookie);
-                }
+                insert_cookie_if_absent(&mut merged_headers, &cookie);
             }
         }
-        let timeout = timeout_ms
-            .filter(|ms| *ms > 0)
-            .map(|ms| Duration::from_millis(ms.min(i32::MAX as u64)))
-            .unwrap_or(self.default_timeout);
+        let timeout = effective_timeout(self.default_timeout, timeout_ms);
 
         match &self.backend {
             #[cfg(feature = "http")]
@@ -374,14 +362,8 @@ impl HttpSession {
             } => {
                 let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
                     .map_err(|error| Error::Http(format!("invalid method `{method}`: {error}")))?;
-                let has_request_header = |needle: &str| {
-                    self.default_headers
-                        .keys()
-                        .chain(merged_headers.keys())
-                        .any(|name| name.eq_ignore_ascii_case(needle))
-                };
                 let transparent =
-                    !has_request_header("accept-encoding") && !has_request_header("range");
+                    transparent_decoding_enabled(&self.default_headers, &merged_headers);
                 if transparent {
                     merged_headers.insert(
                         "Accept-Encoding".to_string(),
@@ -398,8 +380,8 @@ impl HttpSession {
                 for attempt in 0..=retries {
                     crate::cancel::check()?;
                     let mut request = client.request(method_parsed.clone(), url);
-                    if let Some(ms) = timeout_ms.filter(|ms| *ms > 0) {
-                        request = request.timeout(Duration::from_millis(ms.min(i32::MAX as u64)));
+                    if let Some(timeout) = explicit_timeout_ms(timeout_ms) {
+                        request = request.timeout(timeout);
                     }
                     for (name, value) in &merged_headers {
                         if let (Ok(name), Ok(value)) = (
@@ -430,57 +412,33 @@ impl HttpSession {
                                 let Ok(value) = value.to_str() else {
                                     continue;
                                 };
-                                let key = name.as_str().to_string();
-                                if key.eq_ignore_ascii_case("set-cookie")
-                                    && response_headers.contains_key(&key)
-                                {
-                                    let combined =
-                                        response_headers.entry(key).or_insert_with(String::new);
-                                    if !combined.is_empty() {
-                                        combined.push('\n');
-                                    }
-                                    combined.push_str(value);
-                                } else {
-                                    response_headers.insert(key, value.to_string());
-                                }
+                                push_response_header(
+                                    &mut response_headers,
+                                    name.as_str().to_string(),
+                                    value.to_string(),
+                                );
                             }
-                            let content_encoding = response_headers
-                                .iter()
-                                .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
-                                .map(|(_, value)| value.to_ascii_lowercase())
-                                .unwrap_or_default();
-                            let deflate_body = content_encoding
-                                .split(',')
-                                .any(|part| part.trim() == "deflate");
-                            let compressed_body = content_encoding
-                                .split(',')
-                                .any(|part| matches!(part.trim(), "deflate" | "gzip" | "br"));
+                            let action = compression_action(
+                                transparent,
+                                header_value(&response_headers, "content-encoding"),
+                            );
                             let bytes = response.bytes().map_err(|error| {
                                 Error::Http(format!("read body from {url}: {error}"))
                             })?;
-                            let bytes = if transparent && deflate_body {
-                                response_headers.retain(|name, _| {
-                                    !name.eq_ignore_ascii_case("content-encoding")
-                                        && !name.eq_ignore_ascii_case("content-length")
-                                });
-                                decode_deflate_body(&bytes)?
-                            } else if transparent && compressed_body {
-                                // reqwest normally strips these while decoding
-                                // gzip/br; keep the same contract for any
-                                // decoder path that leaves them behind.
-                                response_headers.retain(|name, _| {
-                                    !name.eq_ignore_ascii_case("content-encoding")
-                                        && !name.eq_ignore_ascii_case("content-length")
-                                });
-                                bytes.to_vec()
-                            } else {
-                                bytes.to_vec()
+                            let bytes = match action {
+                                CompressionAction::Deflate => {
+                                    strip_content_encoding_headers(&mut response_headers);
+                                    decode_deflate_body(&bytes)?
+                                }
+                                CompressionAction::PassthroughCompressed => {
+                                    strip_content_encoding_headers(&mut response_headers);
+                                    bytes.to_vec()
+                                }
+                                CompressionAction::Raw => bytes.to_vec(),
                             };
                             let retryable_status = is_retryable_status(status.as_u16());
                             if retryable_status && attempt < retries {
-                                crate::cancel::sleep(Duration::from_millis(
-                                    100 * (attempt as u64 + 1),
-                                ))?;
+                                crate::cancel::sleep(retry_delay(attempt))?;
                                 continue;
                             }
                             return Ok(FetchedBytes {
@@ -494,9 +452,7 @@ impl HttpSession {
                             crate::cancel::check()?;
                             last_error = Some(error.to_string());
                             if attempt < retries {
-                                crate::cancel::sleep(Duration::from_millis(
-                                    100 * (attempt as u64 + 1),
-                                ))?;
+                                crate::cancel::sleep(retry_delay(attempt))?;
                             }
                         }
                     }
@@ -525,9 +481,7 @@ impl HttpSession {
                             let status = response.status;
                             let retryable_status = is_retryable_status(status);
                             if retryable_status && attempt < retries {
-                                crate::cancel::sleep(Duration::from_millis(
-                                    100 * (attempt as u64 + 1),
-                                ))?;
+                                crate::cancel::sleep(retry_delay(attempt))?;
                                 continue;
                             }
                             let final_url = if response.final_url.as_str().trim().is_empty() {
@@ -553,9 +507,7 @@ impl HttpSession {
                             crate::cancel::check()?;
                             last_error = Some(error.to_string());
                             if attempt < retries {
-                                crate::cancel::sleep(Duration::from_millis(
-                                    100 * (attempt as u64 + 1),
-                                ))?;
+                                crate::cancel::sleep(retry_delay(attempt))?;
                             }
                         }
                     }
@@ -699,38 +651,11 @@ fn is_login_header_site(source_key: &str, target_url: &str) -> bool {
     target_domain.eq_ignore_ascii_case(&source_domain)
 }
 
-#[cfg(feature = "http")]
-fn decode_deflate_body(bytes: &[u8]) -> Result<Vec<u8>> {
-    use flate2::read::{DeflateDecoder, ZlibDecoder};
-    use std::io::Read;
-
-    let mut out = Vec::new();
-    if ZlibDecoder::new(bytes).read_to_end(&mut out).is_ok() {
-        return Ok(out);
-    }
-    out.clear();
-    DeflateDecoder::new(bytes)
-        .read_to_end(&mut out)
-        .map_err(|error| Error::Http(format!("read deflate body: {error}")))?;
-    Ok(out)
-}
-
 fn header_value<'a>(headers: &'a HashMap<String, String>, needle: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(needle))
         .map(|(_, value)| value.as_str())
-}
-
-fn is_xml_content_type(value: &str) -> bool {
-    let mime = value
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    (mime.starts_with("application/") || mime.starts_with("text/"))
-        && (mime.ends_with("/xml") || mime.ends_with("+xml"))
 }
 
 fn extract_proxy_option(header: Option<&str>) -> Result<Option<String>> {
@@ -800,58 +725,4 @@ fn parse_source_headers(header: Option<&str>) -> HashMap<String, String> {
         map.insert(key, value);
     }
     map
-}
-
-fn decode_body(bytes: &[u8], content_type: Option<&str>, forced_charset: Option<&str>) -> String {
-    if let Some(label) = forced_charset.filter(|label| !label.trim().is_empty()) {
-        if let Some(encoding) = encoding_rs::Encoding::for_label(label.trim().as_bytes()) {
-            let (text, _, _) = encoding.decode(bytes);
-            return text.into_owned();
-        }
-    }
-    if let Some((encoding, _bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
-        let (text, _, _) = encoding.decode(bytes);
-        return text.into_owned();
-    }
-    if let Some(label) = content_type.and_then(content_type_charset) {
-        if let Some(encoding) = encoding_rs::Encoding::for_label(label.trim().as_bytes()) {
-            let (text, _, _) = encoding.decode(bytes);
-            return text.into_owned();
-        }
-    }
-    if let Some(label) = sniff_meta_charset(bytes) {
-        if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
-            let (text, _, _) = encoding.decode(bytes);
-            return text.into_owned();
-        }
-    }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_string();
-    }
-    let (text, _, _) = encoding_rs::GB18030.decode(bytes);
-    text.into_owned()
-}
-
-fn content_type_charset(content_type: &str) -> Option<&str> {
-    content_type.split(';').find_map(|part| {
-        let part = part.trim();
-        let value = part
-            .strip_prefix("charset=")
-            .or_else(|| part.strip_prefix("CHARSET="))?;
-        Some(value.trim_matches(['"', '\'']))
-    })
-}
-
-fn sniff_meta_charset(bytes: &[u8]) -> Option<String> {
-    let head_len = bytes.len().min(4096);
-    let head = String::from_utf8_lossy(&bytes[..head_len]);
-    let lower = head.to_ascii_lowercase();
-    let idx = lower.find("charset=")?;
-    let rest = &head[idx + "charset=".len()..];
-    let rest = rest.trim_start_matches([' ', '"', '\'']);
-    let charset: String = rest
-        .chars()
-        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-        .collect();
-    (!charset.is_empty()).then_some(charset)
 }

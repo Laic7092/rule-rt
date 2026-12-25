@@ -1422,6 +1422,15 @@ pub fn html_node_children(html: &str) -> Vec<String> {
         .collect()
 }
 
+pub fn html_node_children_contexts(html: &str) -> Vec<SelectedContext> {
+    let doc = parse_document(html);
+    let root = wrapper_element(html, &doc);
+    root.children()
+        .filter_map(ElementRef::wrap)
+        .map(|child| context_for_element(child, root))
+        .collect()
+}
+
 fn matching_contexts<'a>(root: ElementRef<'a>, matches: &[ElementRef<'a>]) -> Vec<SelectedContext> {
     matches
         .iter()
@@ -2323,6 +2332,24 @@ pub fn mutate_element_html(
     let mut out = String::new();
     let found = write_element_with_mutation(root, path, op, name, value, &mut out);
     found.then_some(out)
+}
+
+/// Return the current outer HTML at an element path, if it still exists.
+pub fn outer_html_at_path(root_html: &str, document_mode: bool, path: &[usize]) -> Option<String> {
+    let doc = parse_document(root_html);
+    let root = if document_mode {
+        doc.root_element()
+    } else {
+        wrapper_element(root_html, &doc)
+    };
+    let mut current = root;
+    for index in path {
+        current = current
+            .children()
+            .filter_map(ElementRef::wrap)
+            .nth(*index)?;
+    }
+    Some(outer_html(&current))
 }
 
 pub fn extract_element(el: &ElementRef<'_>, extractor: &str) -> Option<String> {

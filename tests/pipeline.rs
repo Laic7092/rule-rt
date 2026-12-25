@@ -749,3 +749,61 @@ fn multi_next_content_urls_fetch_once_in_order_and_ignore_followup_links() {
     assert!(!outcome.text.contains("ignored"));
     assert!(!outcome.truncated);
 }
+
+#[test]
+fn multi_next_content_urls_apply_content_web_js_to_every_page() {
+    let (port, _handle) = serve();
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "multi-content-web-js",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "ruleContent": {{
+            "content": "#content@text",
+            "webJs": "@js:result.replace('two','TWO')",
+            "nextContentUrl": "@js:['/content/multi2','/content/multi3']"
+        }}
+    }}"##
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let outcome = source
+        .content_outcome(
+            &rule_rt::Book::default(),
+            &rule_rt::Chapter {
+                url: format!("http://127.0.0.1:{port}/content/multi1"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome.text, "one\nTWO\nthree");
+}
+
+#[test]
+fn js_timeout_interrupts_scripts_that_sleep_in_a_loop() {
+    let (port, _handle) = serve();
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "js-sleep-timeout",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/search?q={{{{key}}}}",
+        "ruleSearch": {{
+            "bookList": "@js:(function(){{ while (true) {{ java.sleep(2); }} }})()",
+            "name": "a.name@text"
+        }}
+    }}"##
+    );
+    let js = rule_rt::JsConfig {
+        timeout: std::time::Duration::from_millis(80),
+        ..Default::default()
+    };
+    let source = Engine::new(Config::default().with_js_config(js))
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let started = std::time::Instant::now();
+    let result = source.search("x", 1);
+    assert!(result.is_err(), "{result:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}

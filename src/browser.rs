@@ -112,6 +112,9 @@ impl BrowserHandshakeQueue {
         if !state.active.contains(request_id) {
             return false;
         }
+        state
+            .pending
+            .retain(|request| request.request_id != request_id);
         state.responses.insert(request_id.to_string(), result);
         self.wake.notify_all();
         true
@@ -159,6 +162,9 @@ impl BrowserBroker for BrowserHandshakeQueue {
         if let Some(result) = state.responses.remove(request_id) {
             state.active.remove(request_id);
             return result.map(Some);
+        }
+        if !state.active.contains(request_id) {
+            return Err(Error::Cancelled);
         }
         Ok(None)
     }

@@ -68,46 +68,76 @@ fn js_config(runtime_state: Option<&RuntimeState>) -> JsConfig {
 
 #[derive(Clone)]
 struct JsDeadline {
-    until: Arc<Mutex<Instant>>,
-    timeout: Duration,
+    state: Arc<Mutex<JsDeadlineState>>,
 }
 
-struct JsDeadlineRefresh(JsDeadline);
+struct JsDeadlineState {
+    deadline: Instant,
+    paused_at: Option<Instant>,
+    pause_depth: usize,
+}
 
-impl Drop for JsDeadlineRefresh {
+struct JsDeadlinePause(JsDeadline);
+
+impl Drop for JsDeadlinePause {
     fn drop(&mut self) {
-        self.0.refresh();
+        self.0.resume();
     }
 }
 
 impl JsDeadline {
     fn new(timeout: Duration) -> Self {
         Self {
-            until: Arc::new(Mutex::new(Instant::now() + timeout)),
-            timeout,
+            state: Arc::new(Mutex::new(JsDeadlineState {
+                deadline: Instant::now() + timeout,
+                paused_at: None,
+                pause_depth: 0,
+            })),
         }
     }
 
     fn expired(&self) -> bool {
-        let until = self
-            .until
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Instant::now() >= *until
+        let now = state.paused_at.unwrap_or_else(Instant::now);
+        now >= state.deadline
     }
 
-    fn refresh(&self) {
-        let mut until = self
-            .until
+    /// Blocking host calls do not execute JS, so pause the script timeout
+    /// while they run and resume with the remaining budget afterwards.
+    fn pause(&self) -> JsDeadlinePause {
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *until = Instant::now() + self.timeout;
+        if state.pause_depth == 0 {
+            state.paused_at = Some(Instant::now());
+        }
+        state.pause_depth += 1;
+        JsDeadlinePause(self.clone())
     }
 
-    /// Blocking host calls do not execute JS, so their wall time must not be
-    /// counted against the script execution timeout.
-    fn guard(&self) -> JsDeadlineRefresh {
-        JsDeadlineRefresh(self.clone())
+    fn resume(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.pause_depth == 0 {
+            return;
+        }
+        state.pause_depth -= 1;
+        if state.pause_depth == 0 {
+            if let Some(paused_at) = state.paused_at.take() {
+                let elapsed = Instant::now().saturating_duration_since(paused_at);
+                state.deadline += elapsed;
+            }
+        }
+    }
+
+    fn guard(&self) -> JsDeadlinePause {
+        self.pause()
     }
 }
 
@@ -280,6 +310,7 @@ fn eval_js_with_bindings_mode(
     };
     let _content = content_scope(&context_html, base_url, vars);
 
+    let timeout = js_config(runtime_state.as_ref()).timeout;
     let (runtime, deadline) = build_runtime(runtime_state.as_ref())?;
     let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
 
@@ -307,6 +338,12 @@ fn eval_js_with_bindings_mode(
     if crate::cancel::is_cancelled() {
         return Err(Error::Cancelled);
     }
+    if deadline.expired() {
+        return Err(Error::Timeout {
+            operation: "javascript evaluation".to_string(),
+            after_ms: timeout.as_millis() as u64,
+        });
+    }
     result
 }
 
@@ -329,6 +366,7 @@ pub fn eval_login_check_response(
     }
     let runtime_state = active_runtime();
     let _content = content_scope(body, url, vars);
+    let timeout = js_config(runtime_state.as_ref()).timeout;
     let (runtime, deadline) = build_runtime(runtime_state.as_ref())?;
     let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
     let output = context.with(|ctx| {
@@ -405,6 +443,12 @@ pub fn eval_login_check_response(
     if crate::cancel::is_cancelled() {
         return Err(Error::Cancelled);
     }
+    if deadline.expired() {
+        return Err(Error::Timeout {
+            operation: "javascript evaluation".to_string(),
+            after_ms: timeout.as_millis() as u64,
+        });
+    }
     let output = output?;
     Ok(parse_login_check_output(&output, body, url, status))
 }
@@ -467,6 +511,7 @@ pub fn eval_url_script(
     crate::cancel::check()?;
     let runtime_state = active_runtime();
     let _content = content_scope("", base_url, vars);
+    let timeout = js_config(runtime_state.as_ref()).timeout;
     let (runtime, deadline) = build_runtime(runtime_state.as_ref())?;
     let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
     let result = context.with(|ctx| {
@@ -494,6 +539,12 @@ pub fn eval_url_script(
     });
     if crate::cancel::is_cancelled() {
         return Err(Error::Cancelled);
+    }
+    if deadline.expired() {
+        return Err(Error::Timeout {
+            operation: "javascript evaluation".to_string(),
+            after_ms: timeout.as_millis() as u64,
+        });
     }
     result
 }
@@ -887,6 +938,19 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
         .map_err(js_err)?;
     native
         .set(
+            "elementHtmlAt",
+            Function::new(
+                ctx.clone(),
+                |html: String, document_mode: bool, path: String| -> Option<String> {
+                    let path: Vec<usize> = serde_json::from_str(&path).ok()?;
+                    dom::outer_html_at_path(&html, document_mode, &path)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
             "documentHtml",
             Function::new(ctx.clone(), |html: String| -> String {
                 dom::document_outer_html(&html)
@@ -991,6 +1055,16 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             Function::new(ctx.clone(), |html: String| -> String {
                 let values = dom::html_node_children(&html);
                 serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "childrenContext",
+            Function::new(ctx.clone(), |html: String| -> String {
+                let contexts = dom::html_node_children_contexts(&html);
+                serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
             })
             .map_err(js_err)?,
         )
@@ -1369,9 +1443,16 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
         .set(
             "sleep",
             Function::new(ctx.clone(), move |ms: f64| {
-                let _deadline_refresh = sleep_deadline.guard();
                 if ms.is_finite() && ms > 0.0 {
-                    std::thread::sleep(Duration::from_millis(ms.min(10_000.0) as u64));
+                    let total = Duration::from_millis(ms.min(10_000.0) as u64);
+                    let until = Instant::now() + total;
+                    while !crate::cancel::is_cancelled() && !sleep_deadline.expired() {
+                        let now = Instant::now();
+                        if now >= until {
+                            break;
+                        }
+                        std::thread::sleep((until - now).min(Duration::from_millis(10)));
+                    }
                 }
             })
             .map_err(js_err)?,

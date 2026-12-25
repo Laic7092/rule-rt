@@ -1053,36 +1053,12 @@ impl CompiledSource {
                 first_page_body = Some(fetched.body.clone());
                 first_page_base = Some(fetched.final_url.clone());
             }
-            let original_body = ParsedBody::parse(&fetched.body);
             let field_base = self.field_base(&fetched.final_url);
             // Upstream only uses `contentRule.sourceRegex` to sniff/short-circuit a
             // WebView response; normal HTTP content parsing uses the response body
             // as-is. Extracting just the regex match here would truncate the HTML
             // to the opening tag (for example `<div id="txt"`).
-            let working_body = &original_body;
-            let web_body = if let Some(web_js) = self
-                .source
-                .rule_content
-                .as_ref()
-                .and_then(|rule| rule.web_js.as_deref())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                let root_item = match working_body {
-                    ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-                    ParsedBody::Json(value) => Item::Json(value),
-                    ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
-                };
-                let web_plan = RulePlan::compile(web_js);
-                self.apply_puts(&web_plan, &root_item, field_base.as_str(), &mut vars)?;
-                match web_plan.eval_string(&root_item, field_base.as_str(), &vars)? {
-                    Some(output) if !output.trim().is_empty() => Some(ParsedBody::parse(&output)),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let body = web_body.as_ref().unwrap_or(working_body);
+            let body = &self.parse_content_body(&fetched.body, &field_base, &mut vars)?;
             let mut text = self
                 .eval_on_body(&content_rule, body, &field_base, &mut vars)?
                 .unwrap_or_default();
@@ -1148,8 +1124,8 @@ impl CompiledSource {
                 continue;
             }
 
-            // Multiple next-page URLs: upstream fetches them concurrently
-            // without following each page's own nextContentUrl.
+            // Multiple next-page URLs are fetched once in rule order; their
+            // own nextContentUrl links are ignored to match upstream semantics.
             let remaining = self.max_content_pages.saturating_sub(page + 1);
             if remaining == 0 {
                 truncated = true;
@@ -1169,17 +1145,23 @@ impl CompiledSource {
                     self.max_content_pages
                 ));
             }
-            for extra_url in next_urls.into_iter().take(take) {
+            for (extra_index, extra_url) in next_urls.into_iter().take(take).enumerate() {
                 crate::cancel::check()?;
                 if !visited.insert(extra_url.clone()) {
                     continue;
                 }
                 let fetched = self.fetch_url(&extra_url, &self.source_base, &vars)?;
                 warnings.extend(fetched.warnings.clone());
-                let extra_body = ParsedBody::parse(&fetched.body);
+                crate::event::progress(
+                    &self.host,
+                    "content",
+                    &self.source.book_source_url,
+                    Some(page as i32 + 2 + extra_index as i32),
+                );
                 let extra_base = self.field_base(&fetched.final_url);
+                let extra_body = &self.parse_content_body(&fetched.body, &extra_base, &mut vars)?;
                 let mut extra = self
-                    .eval_on_body(&content_rule, &extra_body, &extra_base, &mut vars)?
+                    .eval_on_body(&content_rule, extra_body, &extra_base, &mut vars)?
                     .unwrap_or_default();
                 extra = self.apply_image_rules(plan, &extra, extra_base.as_str(), &vars)?;
                 if !extra.is_empty() && self.source.source_type() != 0 {
@@ -1594,6 +1576,39 @@ impl CompiledSource {
             .eval_string(item, base_url, vars)?
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()))
+    }
+
+    fn parse_content_body(
+        &self,
+        raw: &str,
+        field_base: &Url,
+        vars: &mut HashMap<String, String>,
+    ) -> Result<ParsedBody> {
+        let original = ParsedBody::parse(raw);
+        let Some(web_js) = self
+            .source
+            .rule_content
+            .as_ref()
+            .and_then(|rule| rule.web_js.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(original);
+        };
+        let output = {
+            let root_item = match &original {
+                ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+                ParsedBody::Json(value) => Item::Json(value),
+                ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
+            };
+            let web_plan = RulePlan::compile(web_js);
+            self.apply_puts(&web_plan, &root_item, field_base.as_str(), vars)?;
+            web_plan.eval_string(&root_item, field_base.as_str(), vars)?
+        };
+        match output {
+            Some(output) if !output.trim().is_empty() => Ok(ParsedBody::parse(&output)),
+            _ => Ok(ParsedBody::parse(raw)),
+        }
     }
 
     pub(crate) fn eval_on_body_first(

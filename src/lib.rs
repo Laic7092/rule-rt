@@ -18,6 +18,7 @@ mod http;
 mod import;
 mod js;
 mod json_lenient;
+mod net_core;
 mod rate_limit;
 mod replace;
 #[cfg(feature = "js")]

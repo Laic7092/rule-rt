@@ -76,6 +76,7 @@ impl TaskScope {
         let results: Vec<Mutex<Option<R>>> = (0..len).map(|_| Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
         let first_error: Mutex<Option<Error>> = Mutex::new(None);
+        let current_task = CURRENT_TASK.with(|slot| slot.borrow().clone());
 
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -88,6 +89,9 @@ impl TaskScope {
                         break;
                     }
                     let task_token = self.token.child();
+                    let _task_guard = current_task.as_ref().map(|(broker, task_id)| {
+                        TaskContextGuard::enter(broker.clone(), task_id.clone())
+                    });
                     let _guard = crate::cancel::enter(task_token.clone());
                     let item = items[index]
                         .lock()
@@ -449,6 +453,9 @@ impl TaskBroker {
             }
             _ => return false,
         }
+        state
+            .pending
+            .retain(|request| request.request_id() != request_id);
         self.wake.notify_all();
         true
     }
@@ -603,6 +610,9 @@ impl BrowserBroker for TaskBroker {
             state.request_tasks.remove(request_id);
             return result.map(Some);
         }
+        if !state.active.contains_key(request_id) {
+            return Err(Error::Cancelled);
+        }
         Ok(None)
     }
 
@@ -611,6 +621,7 @@ impl BrowserBroker for TaskBroker {
     }
 
     fn verification_code(&self, image_url: &str) -> Result<String> {
+        crate::cancel::check()?;
         let task_id = self.current_task();
         let request_id = format!(
             "verify-{}",
@@ -633,20 +644,29 @@ impl BrowserBroker for TaskBroker {
         }
         let started = Instant::now();
         let timeout = Duration::from_secs(120);
-        loop {
-            crate::cancel::check()?;
-            if let Some(result) = self.take_code_result(&request_id)? {
-                return result;
+        let result = loop {
+            if let Err(error) = crate::cancel::check() {
+                break Err(error);
+            }
+            match self.take_code_result(&request_id) {
+                Ok(Some(result)) => break result,
+                Ok(None) => {}
+                Err(error) => break Err(error),
             }
             if started.elapsed() >= timeout {
-                self.cancel(&request_id);
-                return Err(Error::Timeout {
+                break Err(Error::Timeout {
                     operation: "verification code".to_string(),
                     after_ms: timeout.as_millis() as u64,
                 });
             }
-            crate::cancel::sleep(Duration::from_millis(5))?;
+            if let Err(error) = crate::cancel::sleep(Duration::from_millis(5)) {
+                break Err(error);
+            }
+        };
+        if result.is_err() {
+            self.cancel(&request_id);
         }
+        result
     }
 }
 
@@ -742,7 +762,10 @@ impl<T: Send + 'static> TaskHandle<T> {
             .ok_or_else(|| Error::Host("task already joined".to_string()))?;
         match join.join() {
             Ok(result) => result,
-            Err(_) => Err(Error::Host("task worker panicked".to_string())),
+            Err(_) => {
+                self.broker.cancel_task(&self.task_id);
+                Err(Error::Host("task worker panicked".to_string()))
+            }
         }
     }
 }

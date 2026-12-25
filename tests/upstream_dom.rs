@@ -814,6 +814,40 @@ fn js_dom_attribute_helpers_wrap_unwrap_clone_and_context_mutations_match_jsoup(
 }
 
 #[test]
+fn js_dom_bound_children_siblings_writes_are_visible_to_later_reads() {
+    let html = r#"<html><head><title>T</title></head><body id="main"><div id="wrap"><a id="a" class="x">A</a><b id="b">B</b><i id="c">C</i></div></body></html>"#;
+    let js = r#"
+        var doc = org.jsoup.Jsoup.parse(result);
+        var b = doc.selectFirst('#b');
+        b.firstElementSibling().attr('data-first', '1');
+        b.lastElementSibling().attr('data-last', '1');
+        b.siblingElements().first().attr('data-sib', '1');
+        doc.selectFirst('#wrap').children().first().appendText('!');
+        var a = doc.selectFirst('#a');
+        a.attr('class', 'y');
+        doc.body().attr('data-body', 'yes');
+        doc.head().attr('data-head', 'yes');
+        [
+            doc.selectFirst('#a').attr('data-first'),
+            doc.selectFirst('#c').attr('data-last'),
+            doc.selectFirst('#a').attr('data-sib'),
+            doc.selectFirst('#a').text(),
+            a.attr('class'),
+            a.outerHtml().indexOf('class="y"') >= 0,
+            doc.selectFirst('#wrap').children().first().text(),
+            doc.selectFirst('body').attr('data-body'),
+            doc.selectFirst('head').attr('data-head')
+        ].join('|');
+    "#;
+    let rule = format!(
+        r#""name": {}"#,
+        serde_json::to_string(&format!("@js:{js}")).expect("js rule")
+    );
+    let book = search(html, &rule);
+    assert_eq!(book.name, "1|1|1|A!|y|true|A!|yes|yes");
+}
+
+#[test]
 fn rule_splitting_keeps_balanced_values_templates_and_put_order() {
     let html = r#"<html><body><div id="root"><p data-k="a&&b">one</p><p data-k="x">two</p><span>three</span></div></body></html>"#;
     let rules = r##"

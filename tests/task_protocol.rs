@@ -539,3 +539,174 @@ fn errors_serialize_with_stable_code_and_message_for_host_protocol() {
     assert_eq!(info.code, "timeout");
     assert!(info.message.contains("http request"));
 }
+
+#[test]
+fn task_browser_cancel_all_unblocks_pending_request() {
+    let broker = Arc::new(TaskBroker::new());
+    let host = HostBridge::new().with_browser_broker(broker.clone());
+    let engine = Engine::new(Config::default().with_host(host)).unwrap();
+    let source = engine.compile_json(&webview_source()).unwrap();
+
+    let task = TaskHandle::spawn(broker.clone(), move || source.search("query", 1)).unwrap();
+    let request = task
+        .next_request_timeout(Duration::from_secs(1))
+        .expect("task should yield a browser request");
+    let request_id = request.request_id().to_string();
+    let started = Instant::now();
+    broker.cancel_all();
+    let error = task.wait().unwrap_err();
+    assert!(matches!(error, Error::Cancelled), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!broker.is_active(&request_id));
+}
+
+#[test]
+fn task_verification_code_cancellation_cleans_active_request() {
+    let broker = Arc::new(TaskBroker::new());
+    let host = HostBridge::new()
+        .with_transport(Arc::new(StaticTransport))
+        .with_browser_broker(broker.clone());
+    let engine = Engine::new(Config::default().with_host(host)).unwrap();
+    let source = engine
+        .compile_json(
+            &json!({
+                "bookSourceName": "task-verify-cancel",
+                "bookSourceUrl": "http://verify-cancel.example",
+                "searchUrl": "/search?q={{key}}",
+                "ruleSearch": {
+                    "bookList": "div.book",
+                    "name": "@js:java.getVerificationCode('http://verify-cancel.example/code.png')",
+                    "bookUrl": "a.name@href"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    let task = TaskHandle::spawn(broker.clone(), move || source.search("query", 1)).unwrap();
+    let request = task
+        .next_request_timeout(Duration::from_secs(1))
+        .expect("task should yield a verification request");
+    let request_id = request.request_id().to_string();
+    task.cancel_token().cancel();
+    let error = task.wait().unwrap_err();
+    assert!(matches!(error, Error::Cancelled), "{error:?}");
+    assert!(!broker.is_active(&request_id));
+}
+
+#[test]
+fn task_complete_removes_request_from_pending_queue() {
+    let broker = Arc::new(TaskBroker::new());
+    let host = broker.host_bridge();
+    let engine = Engine::new(Config::default().with_host(host)).unwrap();
+    let source = engine
+        .compile_json(
+            &json!({
+                "bookSourceName": "task-complete-pending",
+                "bookSourceUrl": "http://complete.example",
+                "searchUrl": "/search?q={{key}}",
+                "ruleSearch": {
+                    "bookList": "div.book",
+                    "name": "a.name@text",
+                    "bookUrl": "a.name@href"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let task = TaskHandle::spawn(broker.clone(), move || source.search("query", 1)).unwrap();
+    let started = Instant::now();
+    while !broker.is_active("http-1") {
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "request was not queued"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let response = HttpResponse {
+        status: 200,
+        final_url: "http://complete.example/search?q=query".to_string(),
+        headers: HashMap::new(),
+        body: br#"<html><body><div class="book"><a class="name" href="/b/1">Complete Book</a></div></body></html>"#.to_vec(),
+    };
+    assert!(broker.complete("http-1", TaskResponse::Http { response }));
+    assert!(broker.next_request().is_none());
+    let books = task.wait().unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].name, "Complete Book");
+}
+
+#[test]
+fn concurrent_toc_requests_keep_parent_task_identity() {
+    let broker = Arc::new(TaskBroker::new());
+    let host = broker.host_bridge();
+    let engine = Engine::new(Config::default().with_host(host).with_thread_count(2)).unwrap();
+    let source = engine
+        .compile_json(
+            &json!({
+                "bookSourceName": "task-toc-child",
+                "bookSourceUrl": "http://child-task.example",
+                "ruleToc": {
+                    "chapterList": "#list li",
+                    "chapterName": "a@text",
+                    "chapterUrl": "a@href",
+                    "nextTocUrl": "@js:['/toc/2','/toc/3']"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let book = rule_rt::Book {
+        book_url: "http://child-task.example/book/1".to_string(),
+        toc_url: "http://child-task.example/toc/1".to_string(),
+        ..Default::default()
+    };
+    let task = TaskHandle::spawn(broker.clone(), move || source.toc_outcome(&book)).unwrap();
+    let root = task
+        .next_request_timeout(Duration::from_secs(1))
+        .expect("root toc request");
+    assert_eq!(root.task_id(), task.task_id());
+    let root_response = HttpResponse {
+        status: 200,
+        final_url: "http://child-task.example/toc/1".to_string(),
+        headers: HashMap::new(),
+        body: br#"<html><body><ul id="list"><li><a href="/content/1">Chapter 1</a></li></ul></body></html>"#.to_vec(),
+    };
+    assert!(task.complete(
+        root.request_id(),
+        TaskResponse::Http {
+            response: root_response
+        }
+    ));
+
+    let mut children = Vec::new();
+    while children.len() < 2 {
+        let request = task
+            .next_request_timeout(Duration::from_secs(1))
+            .expect("child toc request");
+        assert_eq!(request.task_id(), task.task_id());
+        let TaskRequest::Http { task_id, .. } = &request else {
+            panic!("expected http request, got {request:?}");
+        };
+        assert_eq!(task_id, task.task_id());
+        children.push(request);
+    }
+    for request in children {
+        let TaskRequest::Http { request: http, .. } = &request else {
+            unreachable!();
+        };
+        let page = http.url.rsplit('/').next().unwrap_or("");
+        let response = HttpResponse {
+            status: 200,
+            final_url: http.url.clone(),
+            headers: HashMap::new(),
+            body: format!(
+                r#"<html><body><ul id="list"><li><a href="/content/{page}">Chapter {page}</a></li></ul></body></html>"#
+            )
+            .into_bytes(),
+        };
+        assert!(task.complete(request.request_id(), TaskResponse::Http { response }));
+    }
+    let toc = task.wait().unwrap();
+    assert_eq!(toc.chapters.len(), 3, "{toc:?}");
+}
