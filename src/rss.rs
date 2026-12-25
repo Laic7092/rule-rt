@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use url::Url;
 
@@ -19,6 +20,15 @@ impl CompiledRssSource {
     }
 
     fn runtime(&self, key: Option<&str>, page: i32, article: Option<&RssArticle>) -> RuntimeGuard {
+        self.runtime_shared(key, page, article.cloned().map(Arc::new))
+    }
+
+    fn runtime_shared(
+        &self,
+        key: Option<&str>,
+        page: i32,
+        article: Option<Arc<RssArticle>>,
+    ) -> RuntimeGuard {
         RuntimeState {
             http: self.http.clone(),
             host: self.host.clone(),
@@ -30,7 +40,7 @@ impl CompiledRssSource {
             page,
             book: None,
             chapter: None,
-            rss_article: article.cloned(),
+            rss_article: article,
             cancel: self.cancel.clone(),
             js: self.js.clone(),
         }
@@ -263,17 +273,17 @@ impl CompiledRssSource {
         let mut articles = Vec::new();
         for item in &items {
             crate::cancel::check()?;
-            let mut article = RssArticle {
+            let mut article = Arc::new(RssArticle {
                 origin: self.source.source_url.clone(),
                 sort: sort_name.to_string(),
                 group: "默认分组".to_string(),
                 article_type: self.source.rss_type(),
                 variable: stored_variable.clone(),
                 ..Default::default()
-            };
+            });
             let mut item_vars = vars.clone();
             let title = {
-                let _article_runtime = self.runtime(key, page, Some(&article));
+                let _article_runtime = self.runtime_shared(key, page, Some(Arc::clone(&article)));
                 crate::engine::eval_field_plan(
                     &self.plan.title,
                     item,
@@ -282,12 +292,12 @@ impl CompiledRssSource {
                 )?
             }
             .unwrap_or_default();
-            article.title = title;
+            Arc::make_mut(&mut article).title = title;
             if article.title.trim().is_empty() {
                 continue;
             }
             let pub_date = {
-                let _article_runtime = self.runtime(key, page, Some(&article));
+                let _article_runtime = self.runtime_shared(key, page, Some(Arc::clone(&article)));
                 crate::engine::eval_field_plan(
                     &self.plan.pub_date,
                     item,
@@ -295,9 +305,9 @@ impl CompiledRssSource {
                     &mut item_vars,
                 )?
             };
-            article.pub_date = pub_date;
+            Arc::make_mut(&mut article).pub_date = pub_date;
             let description = {
-                let _article_runtime = self.runtime(key, page, Some(&article));
+                let _article_runtime = self.runtime_shared(key, page, Some(Arc::clone(&article)));
                 crate::engine::eval_field_plan(
                     &self.plan.description,
                     item,
@@ -305,9 +315,9 @@ impl CompiledRssSource {
                     &mut item_vars,
                 )?
             };
-            article.description = description;
+            Arc::make_mut(&mut article).description = description;
             let raw_image = {
-                let _article_runtime = self.runtime(key, page, Some(&article));
+                let _article_runtime = self.runtime_shared(key, page, Some(Arc::clone(&article)));
                 match crate::engine::eval_field_plan(
                     &self.plan.image,
                     item,
@@ -328,11 +338,11 @@ impl CompiledRssSource {
                 let image = resolve_url(&self.source_base, &raw_image);
                 if !image.is_empty() {
                     let image = self.decode_cover_url(&image).unwrap_or(image);
-                    article.image = Some(image);
+                    Arc::make_mut(&mut article).image = Some(image);
                 }
             }
             let raw_link = {
-                let _article_runtime = self.runtime(key, page, Some(&article));
+                let _article_runtime = self.runtime_shared(key, page, Some(Arc::clone(&article)));
                 crate::engine::eval_field_plan(
                     &self.plan.link,
                     item,
@@ -341,10 +351,13 @@ impl CompiledRssSource {
                 )?
             }
             .unwrap_or_default();
-            article.link = resolve_url(&field_base, &raw_link);
+            Arc::make_mut(&mut article).link = resolve_url(&field_base, &raw_link);
             item_vars.insert("title".to_string(), article.title.clone());
             item_vars.insert("link".to_string(), article.link.clone());
-            articles.push(article);
+            articles.push(match Arc::try_unwrap(article) {
+                Ok(article) => article,
+                Err(article) => (*article).clone(),
+            });
         }
         if self.plan.reverse {
             articles.reverse();

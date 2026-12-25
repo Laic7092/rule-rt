@@ -5,6 +5,7 @@
 // fails with a clear unsupported error.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cancel::CancelToken;
@@ -52,9 +53,9 @@ pub struct RuntimeState {
     pub cache: SharedCacheStore,
     pub key: Option<String>,
     pub page: i32,
-    pub book: Option<Book>,
-    pub chapter: Option<Chapter>,
-    pub rss_article: Option<RssArticle>,
+    pub book: Option<Arc<Book>>,
+    pub chapter: Option<Arc<Chapter>>,
+    pub rss_article: Option<Arc<RssArticle>>,
     pub cancel: CancelToken,
     pub js: JsConfig,
 }

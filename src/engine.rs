@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use url::Url;
@@ -245,6 +246,21 @@ impl CompiledSource {
         book: Option<&Book>,
         chapter: Option<&Chapter>,
     ) -> crate::js::RuntimeGuard {
+        self.runtime_arcs(
+            key,
+            page,
+            book.map(|book| Arc::new(book.clone())),
+            chapter.map(|chapter| Arc::new(chapter.clone())),
+        )
+    }
+
+    fn runtime_arcs(
+        &self,
+        key: Option<&str>,
+        page: i32,
+        book: Option<Arc<Book>>,
+        chapter: Option<Arc<Chapter>>,
+    ) -> crate::js::RuntimeGuard {
         crate::js::RuntimeState {
             http: self.http.clone(),
             host: self.host.clone(),
@@ -254,8 +270,8 @@ impl CompiledSource {
             cache: self.cache.clone(),
             key: key.map(str::to_string),
             page,
-            book: book.cloned(),
-            chapter: chapter.cloned(),
+            book,
+            chapter,
             rss_article: None,
             cancel: self.cancel.clone(),
             js: self.js.clone(),
@@ -541,7 +557,8 @@ impl CompiledSource {
     }
 
     pub fn toc_outcome(&self, book: &Book) -> Result<TocOutcome> {
-        let _runtime = self.runtime(None, 1, Some(book), None);
+        let book_arc = Arc::new(book.clone());
+        let _runtime = self.runtime_arcs(None, 1, Some(Arc::clone(&book_arc)), None);
         if self.source.source_type() == 3
             && self
                 .toc
@@ -691,9 +708,14 @@ impl CompiledSource {
         {
             for (index, chapter) in chapters.iter_mut().enumerate() {
                 crate::cancel::check()?;
-                let current = chapter.clone();
-                let _chapter_runtime = self.runtime(None, 1, Some(book), Some(&current));
-                let vars = self.operation_vars(None, 1, Some(book), Some(&current));
+                let current = Arc::new(chapter.clone());
+                let _chapter_runtime = self.runtime_arcs(
+                    None,
+                    1,
+                    Some(Arc::clone(&book_arc)),
+                    Some(Arc::clone(&current)),
+                );
+                let vars = self.operation_vars(None, 1, Some(book), Some(current.as_ref()));
                 let bindings = [
                     ("gInt", serde_json::json!(0)),
                     ("index", serde_json::json!(index + 1)),
@@ -837,10 +859,11 @@ impl CompiledSource {
     ) -> Result<Vec<(Vec<String>, Vec<Chapter>)>> {
         let parent_cancel = crate::cancel::current().unwrap_or_else(|| self.cancel.clone());
         let snapshot = vars.clone();
+        let book = Arc::new(book.clone());
         let scope = crate::task::TaskScope::new(self.thread_count);
         scope.map(jobs, move |(page_no, url), _| {
             let _parent = crate::cancel::enter(parent_cancel.clone());
-            let _runtime = self.runtime(None, 1, Some(book), None);
+            let _runtime = self.runtime_arcs(None, 1, Some(Arc::clone(&book)), None);
             crate::cancel::check()?;
             let fetched = self.fetch_url(&url, &self.source_base, &snapshot)?;
             crate::event::progress(

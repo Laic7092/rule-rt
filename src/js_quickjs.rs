@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,9 +36,9 @@ pub struct RuntimeState {
     pub cache: SharedCacheStore,
     pub key: Option<String>,
     pub page: i32,
-    pub book: Option<Book>,
-    pub chapter: Option<Chapter>,
-    pub rss_article: Option<RssArticle>,
+    pub book: Option<Arc<Book>>,
+    pub chapter: Option<Arc<Chapter>>,
+    pub rss_article: Option<Arc<RssArticle>>,
     pub cancel: CancelToken,
     pub js: JsConfig,
 }
@@ -178,6 +179,10 @@ fn install_active_deadline(deadline: JsDeadline) -> ActiveDeadlineGuard {
     ActiveDeadlineGuard { previous }
 }
 
+fn active_deadline() -> Option<JsDeadline> {
+    ACTIVE_JS_DEADLINE.with(|slot| slot.borrow().clone())
+}
+
 const MAX_SESSION_EVALS: u64 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,7 +225,7 @@ impl Drop for SessionActiveGuard {
 
 
 pub struct RuntimeGuard {
-    previous: Option<RuntimeState>,
+    previous: Option<Arc<RuntimeState>>,
     _cancel_guard: crate::cancel::CancelGuard,
 }
 
@@ -228,6 +233,7 @@ impl Drop for RuntimeGuard {
     fn drop(&mut self) {
         crate::dom::clear_query_cache();
         crate::rule::clear_compiled_rule_cache();
+        ACTIVE_CONTENT_CACHE.with(|cache| *cache.borrow_mut() = ContentScopeCache::default());
         ACTIVE_RUNTIME.with(|cell| *cell.borrow_mut() = self.previous.take());
     }
 }
@@ -235,7 +241,7 @@ impl Drop for RuntimeGuard {
 impl RuntimeState {
     pub fn enter(self) -> RuntimeGuard {
         let _cancel_guard = crate::cancel::enter(self.cancel.clone());
-        let previous = ACTIVE_RUNTIME.with(|cell| cell.borrow_mut().replace(self));
+        let previous = ACTIVE_RUNTIME.with(|cell| cell.borrow_mut().replace(Arc::new(self)));
         RuntimeGuard {
             previous,
             _cancel_guard,
@@ -243,20 +249,28 @@ impl RuntimeState {
     }
 }
 
-thread_local! {
-    static ACTIVE_RUNTIME: RefCell<Option<RuntimeState>> = const { RefCell::new(None) };
-    static ACTIVE_CONTENT: RefCell<Option<ContentScope>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct ContentScopeCache {
+    html: Option<Rc<str>>,
+    base_url: Option<Rc<str>>,
+    vars: Option<Rc<HashMap<String, String>>>,
 }
 
-#[derive(Clone)]
+thread_local! {
+    static ACTIVE_RUNTIME: RefCell<Option<Arc<RuntimeState>>> = const { RefCell::new(None) };
+    static ACTIVE_CONTENT: RefCell<Option<Rc<ContentScope>>> = const { RefCell::new(None) };
+    static ACTIVE_CONTENT_CACHE: RefCell<ContentScopeCache> =
+        RefCell::new(ContentScopeCache::default());
+}
+
 struct ContentScope {
-    html: String,
-    base_url: String,
-    vars: HashMap<String, String>,
+    html: Rc<str>,
+    base_url: Rc<str>,
+    vars: Rc<HashMap<String, String>>,
 }
 
 struct ContentGuard {
-    previous: Option<ContentScope>,
+    previous: Option<Rc<ContentScope>>,
 }
 
 impl Drop for ContentGuard {
@@ -266,20 +280,58 @@ impl Drop for ContentGuard {
 }
 
 fn content_scope(html: &str, base_url: &str, vars: &HashMap<String, String>) -> ContentGuard {
-    let current = ContentScope {
-        html: html.to_string(),
-        base_url: base_url.to_string(),
-        vars: vars.clone(),
-    };
-    let previous = ACTIVE_CONTENT.with(|cell| cell.borrow_mut().replace(current));
-    ContentGuard { previous }
+    let (html, base_url, vars) = ACTIVE_CONTENT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let html = reuse_or_replace_str(&mut cache.html, html);
+        let base_url = reuse_or_replace_str(&mut cache.base_url, base_url);
+        let vars = match &cache.vars {
+            Some(existing) if existing.as_ref() == vars => Rc::clone(existing),
+            _ => {
+                let value = Rc::new(vars.clone());
+                cache.vars = Some(Rc::clone(&value));
+                value
+            }
+        };
+        (html, base_url, vars)
+    });
+    ACTIVE_CONTENT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let previous = slot.take();
+        let current = match &previous {
+            Some(previous)
+                if previous.html == html
+                    && previous.base_url == base_url
+                    && previous.vars.as_ref() == vars.as_ref() =>
+            {
+                Rc::clone(previous)
+            }
+            _ => Rc::new(ContentScope {
+                html,
+                base_url,
+                vars,
+            }),
+        };
+        *slot = Some(current);
+        ContentGuard { previous }
+    })
 }
 
-fn active_runtime() -> Option<RuntimeState> {
+fn reuse_or_replace_str(slot: &mut Option<Rc<str>>, value: &str) -> Rc<str> {
+    if let Some(existing) = slot {
+        if existing.as_ref() == value {
+            return Rc::clone(existing);
+        }
+    }
+    let owned: Rc<str> = Rc::from(value);
+    *slot = Some(Rc::clone(&owned));
+    owned
+}
+
+fn active_runtime() -> Option<Arc<RuntimeState>> {
     ACTIVE_RUNTIME.with(|cell| cell.borrow().clone())
 }
 
-fn active_content() -> Option<ContentScope> {
+fn active_content() -> Option<Rc<ContentScope>> {
     ACTIVE_CONTENT.with(|cell| cell.borrow().clone())
 }
 
@@ -378,7 +430,7 @@ fn eval_js_with_bindings_mode(
     let _content = content_scope(&context_html, base_url, vars);
 
     with_js_context(runtime_state.as_ref(), |ctx| {
-        set_input(ctx, input, base_url, vars, runtime_state.as_ref())?;
+        set_input(ctx, input, base_url, vars, runtime_state.as_deref())?;
         set_bindings(ctx, bindings)?;
         run_script_mode(ctx, script, scalar)
     })
@@ -409,7 +461,7 @@ pub fn eval_login_check_response(
             &JsInput::Text(body.to_string()),
             url,
             vars,
-            runtime_state.as_ref(),
+            runtime_state.as_deref(),
         )?;
         let envelope = json!({
             "body": body,
@@ -525,7 +577,7 @@ pub fn eval_url_script(
             &JsInput::Text(result_input.to_string()),
             base_url,
             vars,
-            runtime_state.as_ref(),
+            runtime_state.as_deref(),
         )?;
         run_script(ctx, script)
     })
@@ -565,7 +617,9 @@ fn source_info_value(source: &BookSource) -> serde_json::Value {
     })
 }
 
-fn book_info_value(source: &BookSource, book: &Book) -> serde_json::Value {
+fn book_info_value(source: &BookSource, book: Option<&Book>) -> serde_json::Value {
+    let default_book = Book::default();
+    let book = book.unwrap_or(&default_book);
     let mut value = serde_json::to_value(book).unwrap_or_else(|_| json!({}));
     if let Some(map) = value.as_object_mut() {
         map.entry("origin".to_string())
@@ -603,10 +657,9 @@ fn book_info_value(source: &BookSource, book: &Book) -> serde_json::Value {
     value
 }
 
-fn chapter_info_value(
-    book: Option<&Book>,
-    chapter: &Chapter,
-) -> serde_json::Value {
+fn chapter_info_value(book: Option<&Book>, chapter: Option<&Chapter>) -> serde_json::Value {
+    let default_chapter = Chapter::default();
+    let chapter = chapter.unwrap_or(&default_chapter);
     let mut value = serde_json::to_value(chapter).unwrap_or_else(|_| json!({}));
     if let Some(map) = value.as_object_mut() {
         map.entry("baseUrl".to_string())
@@ -625,6 +678,11 @@ fn chapter_info_value(
         map.entry("variable".to_string()).or_insert_with(|| json!(""));
     }
     value
+}
+
+fn rss_info_value(article: Option<&RssArticle>) -> serde_json::Value {
+    let default_article = RssArticle::default();
+    serde_json::to_value(article.unwrap_or(&default_article)).unwrap_or_else(|_| json!({}))
 }
 
 fn session_key(state: Option<&RuntimeState>) -> JsSessionKey {
@@ -647,21 +705,17 @@ fn session_key(state: Option<&RuntimeState>) -> JsSessionKey {
             .unwrap_or_default(),
         book_info: state
             .map(|state| {
-                book_info_value(&state.source, &state.book.clone().unwrap_or_default())
-                    .to_string()
+                book_info_value(&state.source, state.book.as_deref()).to_string()
             })
             .unwrap_or_default(),
         chapter_info: state
             .map(|state| {
-                chapter_info_value(state.book.as_ref(), &state.chapter.clone().unwrap_or_default())
-                    .to_string()
+                chapter_info_value(state.book.as_deref(), state.chapter.as_deref()).to_string()
             })
             .unwrap_or_default(),
         rss_info: state
             .map(|state| {
-                serde_json::to_value(state.rss_article.clone().unwrap_or_default())
-                    .unwrap_or_else(|_| json!({}))
-                    .to_string()
+                rss_info_value(state.rss_article.as_deref()).to_string()
             })
             .unwrap_or_default(),
         memory_limit: config.memory_limit,
@@ -723,7 +777,7 @@ fn reset_baseline(ctx: &Ctx<'_>, baseline: &Persistent<Object<'static>>) -> Resu
 
 fn build_session(
     key: JsSessionKey,
-    state: Option<&RuntimeState>,
+    state: Option<&Arc<RuntimeState>>,
     config: &JsConfig,
     deadline: &JsDeadline,
 ) -> Result<JsSession> {
@@ -732,7 +786,7 @@ fn build_session(
     let baseline = context.with(|ctx| {
         install_host(&ctx, state, deadline.clone())?;
         install_runtime_libraries(&ctx)?;
-        eval_source_lib(&ctx, state)?;
+        eval_source_lib(&ctx, state.map(|state| state.as_ref()))?;
         snapshot_baseline(&ctx)
     })?;
     Ok(JsSession {
@@ -745,11 +799,12 @@ fn build_session(
 }
 
 fn with_js_context<R>(
-    state: Option<&RuntimeState>,
+    state: Option<&Arc<RuntimeState>>,
     f: impl FnOnce(&Ctx<'_>) -> Result<R>,
 ) -> Result<R> {
     crate::cancel::check()?;
-    let config = js_config(state);
+    let state_ref = state.map(|state| state.as_ref());
+    let config = js_config(state_ref);
     let timeout = config.timeout;
     let deadline = JsDeadline::new(timeout);
     let _deadline_guard = install_active_deadline(deadline.clone());
@@ -763,11 +818,11 @@ fn with_js_context<R>(
         context.with(|ctx| {
             install_host(&ctx, state, deadline.clone())?;
             install_runtime_libraries(&ctx)?;
-            eval_source_lib(&ctx, state)?;
+            eval_source_lib(&ctx, state_ref)?;
             f(&ctx)
         })
     } else {
-        let key = session_key(state);
+        let key = session_key(state_ref);
         JS_SESSION.with(|slot| {
             let mut slot = slot.borrow_mut();
             let rebuild = slot
@@ -814,10 +869,48 @@ fn secure_random_int() -> f64 {
     i32::from_ne_bytes(bytes) as f64
 }
 
-fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadline) -> Result<()> {
+fn install_host(ctx: &Ctx<'_>, state: Option<&Arc<RuntimeState>>, _deadline: JsDeadline) -> Result<()> {
     let globals = ctx.globals();
-    // The JS shim caches `globalThis.__native`; mutate the existing object in
-    // place so reused sessions refresh the native callbacks for each eval.
+    let host_ready: bool = globals.get("__engineHostReady").unwrap_or(false);
+    if !host_ready {
+        install_host_functions(ctx, &globals)?;
+        globals.set("__engineHostReady", true).map_err(js_err)?;
+    }
+    if let Some(state) = state {
+        let source_info = source_info_value(&state.source);
+        let source_value: JsValue = ctx
+            .json_parse(source_info.to_string())
+            .map_err(|error| Error::Js(error.to_string()))?;
+        globals.set("__sourceInfo", source_value).map_err(js_err)?;
+        let book_json = book_info_value(&state.source, state.book.as_deref());
+        let book_value: JsValue = ctx
+            .json_parse(book_json.to_string())
+            .map_err(|error| Error::Js(error.to_string()))?;
+        globals.set("__bookInfo", book_value).map_err(js_err)?;
+        let chapter_json = chapter_info_value(state.book.as_deref(), state.chapter.as_deref());
+        let chapter_value: JsValue = ctx
+            .json_parse(chapter_json.to_string())
+            .map_err(|error| Error::Js(error.to_string()))?;
+        globals
+            .set("__chapterInfo", chapter_value)
+            .map_err(js_err)?;
+        let rss_json = rss_info_value(state.rss_article.as_deref());
+        let rss_value: JsValue = ctx
+            .json_parse(rss_json.to_string())
+            .map_err(|error| Error::Js(error.to_string()))?;
+        globals.set("__rssArticleInfo", rss_value).map_err(js_err)?;
+        globals
+            .set("__key", state.key.clone().unwrap_or_default())
+            .map_err(js_err)?;
+        globals.set("__page", state.page).map_err(js_err)?;
+    }
+    Ok(())
+}
+
+fn install_host_functions<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
+    // The JS shim caches `globalThis.__native`; callbacks read the active
+    // runtime/deadline from thread-local state so the table is installed once
+    // per JS context instead of rebuilt on every evaluation.
     let native: Object = match globals.get("__native") {
         Ok(native) => native,
         Err(_) => Object::new(ctx.clone()).map_err(js_err)?,
@@ -844,16 +937,14 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
         )
         .map_err(js_err)?;
 
-    let runtime_state = state.cloned();
-    let http_deadline = deadline.clone();
     native
         .set(
             "http",
             Function::new(
                 ctx.clone(),
                 move |method: String, url: String, body: String, headers_json: String| -> String {
-                    let _deadline_refresh = http_deadline.guard();
-                    let Some(state) = runtime_state.as_ref() else {
+                    let _deadline_refresh = active_deadline().map(|deadline| deadline.guard());
+                    let Some(state) = active_runtime() else {
                         return json!({"ok": false, "error": "no active http session"}).to_string();
                     };
                     let spec = crate::request::UrlSpec::parse(url.trim());
@@ -870,8 +961,8 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
                         &state.variables,
                         state.key.as_deref(),
                         state.page,
-                        state.book.as_ref(),
-                        state.chapter.as_ref(),
+                        state.book.as_deref(),
+                        state.chapter.as_deref(),
                     );
                     match fetch_url_with_context(
                         &state.http,
@@ -905,16 +996,14 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
         )
         .map_err(js_err)?;
 
-    let browser_state = state.cloned();
-    let render_deadline = deadline.clone();
     native
         .set(
             "browserRender",
             Function::new(
                 ctx.clone(),
                 move |url: String, html: String, script: String| -> String {
-                    let _deadline_refresh = render_deadline.guard();
-                    let Some(state) = browser_state.as_ref() else {
+                    let _deadline_refresh = active_deadline().map(|deadline| deadline.guard());
+                    let Some(state) = active_runtime() else {
                         return json!({"ok": false, "error": "browser capability is not configured"})
                             .to_string();
                     };
@@ -978,16 +1067,14 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let browser_state = state.cloned();
-    let open_deadline = deadline.clone();
     native
         .set(
             "browserOpen",
             Function::new(
                 ctx.clone(),
                 move |url: String, title: String, html: String| -> String {
-                    let _deadline_refresh = open_deadline.guard();
-                    let Some(state) = browser_state.as_ref() else {
+                    let _deadline_refresh = active_deadline().map(|deadline| deadline.guard());
+                    let Some(state) = active_runtime() else {
                         return json!({"ok": false, "error": "browser capability is not configured"})
                             .to_string();
                     };
@@ -1051,14 +1138,12 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let browser_state = state.cloned();
-    let verify_deadline = deadline.clone();
     native
         .set(
             "browserVerificationCode",
             Function::new(ctx.clone(), move |image_url: String| -> String {
-                let _deadline_refresh = verify_deadline.guard();
-                let Some(state) = browser_state.as_ref() else {
+                let _deadline_refresh = active_deadline().map(|deadline| deadline.guard());
+                let Some(state) = active_runtime() else {
                     return json!({"ok": false, "error": "browser capability is not configured"})
                         .to_string();
                 };
@@ -1416,11 +1501,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
         )
         .map_err(js_err)?;
 
-    let state_clone = state.cloned();
     native
         .set(
             "sourceVarGet",
             Function::new(ctx.clone(), move || -> String {
+                let state_clone = active_runtime();
                 state_clone
                     .as_ref()
                     .and_then(|state| {
@@ -1434,12 +1519,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "sourceVarSet",
             Function::new(ctx.clone(), move |value: String| -> bool {
-                let Some(state) = state_clone.as_ref() else {
+                let Some(state) = active_runtime() else {
                     return false;
                 };
                 state.variables.set(
@@ -1452,11 +1536,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "cacheGet",
             Function::new(ctx.clone(), move |key: String| -> Option<String> {
+                let state_clone = active_runtime();
                 state_clone.as_ref().and_then(|state| {
                     state.cache.get(
                         &crate::store::source_namespace(&state.source.book_source_url),
@@ -1467,12 +1551,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "cacheSet",
             Function::new(ctx.clone(), move |key: String, value: String| -> bool {
-                let Some(state) = state_clone.as_ref() else {
+                let Some(state) = active_runtime() else {
                     return false;
                 };
                 state.cache.set(
@@ -1486,11 +1569,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "sourceGet",
             Function::new(ctx.clone(), move |key: String| -> String {
+                let state_clone = active_runtime();
                 state_clone
                     .as_ref()
                     .and_then(|state| {
@@ -1504,12 +1587,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "sourcePut",
             Function::new(ctx.clone(), move |key: String, value: String| -> String {
-                if let Some(state) = state_clone.as_ref() {
+                if let Some(state) = active_runtime() {
                     state.variables.set(
                         &crate::store::source_namespace(&state.source.book_source_url),
                         &format!("__source_kv:{key}"),
@@ -1521,15 +1603,15 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "bookVarGet",
             Function::new(ctx.clone(), move |key: String| -> String {
+                let state_clone = active_runtime();
                 state_clone
                     .as_ref()
                     .and_then(|state| {
-                        let book = state.book.as_ref()?;
+                        let book = state.book.as_deref()?;
                         state.variables.get(
                             &crate::store::book_namespace(
                                 &state.source.book_source_url,
@@ -1543,15 +1625,14 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "bookVarSet",
             Function::new(ctx.clone(), move |key: String, value: String| -> bool {
-                let Some(state) = state_clone.as_ref() else {
+                let Some(state) = active_runtime() else {
                     return false;
                 };
-                let Some(book) = state.book.as_ref() else {
+                let Some(book) = state.book.as_deref() else {
                     return false;
                 };
                 state.variables.set(
@@ -1564,15 +1645,15 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "chapterVarGet",
             Function::new(ctx.clone(), move |key: String| -> String {
+                let state_clone = active_runtime();
                 state_clone
                     .as_ref()
                     .and_then(|state| {
-                        let chapter = state.chapter.as_ref()?;
+                        let chapter = state.chapter.as_deref()?;
                         state.variables.get(
                             &crate::store::chapter_namespace(
                                 &state.source.book_source_url,
@@ -1586,15 +1667,14 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "chapterVarSet",
             Function::new(ctx.clone(), move |key: String, value: String| -> bool {
-                let Some(state) = state_clone.as_ref() else {
+                let Some(state) = active_runtime() else {
                     return false;
                 };
-                let Some(chapter) = state.chapter.as_ref() else {
+                let Some(chapter) = state.chapter.as_deref() else {
                     return false;
                 };
                 state.variables.set(
@@ -1607,11 +1687,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "cacheDelete",
             Function::new(ctx.clone(), move |key: String| -> bool {
+                let state_clone = active_runtime();
                 state_clone
                     .as_ref()
                     .map(|state| {
@@ -1625,11 +1705,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "cookieGet",
             Function::new(ctx.clone(), move |url: String| -> String {
+                let state_clone = active_runtime();
                 state_clone
                     .as_ref()
                     .map(|state| state.http.cookie_get(&url))
@@ -1638,11 +1718,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let state_clone = state.cloned();
     native
         .set(
             "cookieSet",
             Function::new(ctx.clone(), move |url: String, cookie: String| -> bool {
+                let state_clone = active_runtime();
                 state_clone
                     .as_ref()
                     .map(|state| state.http.cookie_set(&url, &cookie))
@@ -1652,12 +1732,11 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
         )
         .map_err(js_err)?;
 
-    let log_state = state.cloned();
     native
         .set(
             "log",
             Function::new(ctx.clone(), move |message: String| {
-                if let Some(state) = log_state.as_ref() {
+                if let Some(state) = active_runtime() {
                     let sink = state.host.event_sink();
                     crate::event::emit(
                         sink.as_ref(),
@@ -1671,7 +1750,6 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
-    let sleep_deadline = deadline.clone();
     native
         .set(
             "sleep",
@@ -1679,7 +1757,10 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
                 if ms.is_finite() && ms > 0.0 {
                     let total = Duration::from_millis(ms.min(10_000.0) as u64);
                     let until = Instant::now() + total;
-                    while !crate::cancel::is_cancelled() && !sleep_deadline.expired() {
+                    let Some(deadline) = active_deadline() else {
+                        return;
+                    };
+                    while !crate::cancel::is_cancelled() && !deadline.expired() {
                         let now = Instant::now();
                         if now >= until {
                             break;
@@ -1893,38 +1974,6 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
         .map_err(js_err)?;
 
     globals.set("__native", native).map_err(js_err)?;
-    if let Some(state) = state {
-        let source_info = source_info_value(&state.source);
-        let source_json = source_info.to_string();
-        let source_value: JsValue = ctx
-            .json_parse(source_json)
-            .map_err(|error| Error::Js(error.to_string()))?;
-        globals.set("__sourceInfo", source_value).map_err(js_err)?;
-        let book_json =
-            book_info_value(&state.source, &state.book.clone().unwrap_or_default());
-        let book_value: JsValue = ctx
-            .json_parse(book_json.to_string())
-            .map_err(|error| Error::Js(error.to_string()))?;
-        globals.set("__bookInfo", book_value).map_err(js_err)?;
-        let chapter_json =
-            chapter_info_value(state.book.as_ref(), &state.chapter.clone().unwrap_or_default());
-        let chapter_value: JsValue = ctx
-            .json_parse(chapter_json.to_string())
-            .map_err(|error| Error::Js(error.to_string()))?;
-        globals
-            .set("__chapterInfo", chapter_value)
-            .map_err(js_err)?;
-        let rss_json = serde_json::to_value(state.rss_article.clone().unwrap_or_default())
-            .unwrap_or_else(|_| json!({}));
-        let rss_value: JsValue = ctx
-            .json_parse(rss_json.to_string())
-            .map_err(|error| Error::Js(error.to_string()))?;
-        globals.set("__rssArticleInfo", rss_value).map_err(js_err)?;
-        globals
-            .set("__key", state.key.clone().unwrap_or_default())
-            .map_err(js_err)?;
-        globals.set("__page", state.page).map_err(js_err)?;
-    }
     Ok(())
 }
 
@@ -2139,7 +2188,7 @@ fn get_string_from_html_in(rule: &str, html: &str, content: &ContentScope) -> Op
     let body = CachedBody::parse(html);
     let item = body.item(html);
     with_compiled_rule(rule, |plan| {
-        let _scope = content_scope(html, &content.base_url, &content.vars);
+        let _scope = content_scope(html, content.base_url.as_ref(), content.vars.as_ref());
         plan.eval_string(&item, &content.base_url, &content.vars)
             .ok()
             .flatten()

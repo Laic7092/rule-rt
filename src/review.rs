@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use serde_json::Value;
 use url::Url;
@@ -568,8 +569,8 @@ impl CompiledSource {
             cache: self.cache.clone(),
             key: None,
             page: parse_i32(&locals.page).unwrap_or(1),
-            book: Some(book.clone()),
-            chapter: Some(chapter.clone()),
+            book: Some(Arc::new(book.clone())),
+            chapter: Some(Arc::new(chapter.clone())),
             rss_article: None,
             cancel: self.cancel.clone(),
             js: self.js.clone(),

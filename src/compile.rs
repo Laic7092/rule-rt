@@ -50,19 +50,31 @@ pub struct CompileReport {
     pub issues: Vec<Issue>,
 }
 
-pub struct CompiledRssSource {
-    pub(crate) source: RssSource,
-    pub(crate) source_projection: std::sync::Arc<BookSource>,
+pub struct SourceRuntime {
     pub(crate) source_base: url::Url,
-    pub(crate) report: CompileReport,
     pub(crate) http: HttpSession,
     pub(crate) host: HostBridge,
     pub(crate) variables: SharedVariableStore,
     pub(crate) cache: SharedCacheStore,
     pub(crate) cancel: CancelToken,
-    pub(crate) max_content_pages: usize,
     pub(crate) js: crate::js::JsConfig,
+}
+
+pub struct CompiledRssSource {
+    pub(crate) source: RssSource,
+    pub(crate) source_projection: std::sync::Arc<BookSource>,
+    pub(crate) runtime: SourceRuntime,
+    pub(crate) report: CompileReport,
+    pub(crate) max_content_pages: usize,
     pub(crate) plan: RssPlan,
+}
+
+impl std::ops::Deref for CompiledRssSource {
+    type Target = SourceRuntime;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
 }
 
 #[derive(Clone)]
@@ -81,13 +93,8 @@ pub(crate) struct RssPlan {
 
 pub struct CompiledSource {
     pub(crate) source: std::sync::Arc<BookSource>,
-    pub(crate) source_base: url::Url,
+    pub(crate) runtime: SourceRuntime,
     pub(crate) report: CompileReport,
-    pub(crate) http: HttpSession,
-    pub(crate) host: HostBridge,
-    pub(crate) variables: SharedVariableStore,
-    pub(crate) cache: SharedCacheStore,
-    pub(crate) cancel: CancelToken,
     pub(crate) search: Option<SearchPlan>,
     pub(crate) explore: Option<SearchPlan>,
     pub(crate) info: Option<InfoPlan>,
@@ -97,7 +104,14 @@ pub struct CompiledSource {
     pub(crate) max_toc_pages: usize,
     pub(crate) max_content_pages: usize,
     pub(crate) thread_count: usize,
-    pub(crate) js: crate::js::JsConfig,
+}
+
+impl std::ops::Deref for CompiledSource {
+    type Target = SourceRuntime;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
 }
 
 #[derive(Clone)]
@@ -613,13 +627,16 @@ pub(crate) fn compile_source(
     let source_base = resolve_source_base(source.base_url(), "bookSourceUrl", &mut report.issues);
     Ok(CompiledSource {
         source: std::sync::Arc::new(source),
-        source_base,
+        runtime: SourceRuntime {
+            source_base,
+            http,
+            host,
+            variables,
+            cache,
+            cancel: CancelToken::new(),
+            js,
+        },
         report,
-        http,
-        host,
-        variables,
-        cache,
-        cancel: CancelToken::new(),
         search,
         explore,
         info,
@@ -629,7 +646,6 @@ pub(crate) fn compile_source(
         max_toc_pages,
         max_content_pages,
         thread_count,
-        js,
     })
 }
 
@@ -908,15 +924,17 @@ pub(crate) fn compile_rss_source(
     Ok(CompiledRssSource {
         source,
         source_projection,
-        source_base,
+        runtime: SourceRuntime {
+            source_base,
+            http,
+            host,
+            variables,
+            cache,
+            cancel: CancelToken::new(),
+            js,
+        },
         report,
-        http,
-        host,
-        variables,
-        cache,
-        cancel: CancelToken::new(),
         max_content_pages,
-        js,
         plan,
     })
 }

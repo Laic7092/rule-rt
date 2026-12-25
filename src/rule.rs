@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use scraper::{ElementRef, Html};
@@ -35,6 +35,118 @@ pub enum RuleIssueKind {
 pub struct RuleIssue {
     pub kind: RuleIssueKind,
     pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TemplatePlan {
+    parts: Vec<TemplatePart>,
+}
+
+#[derive(Debug, Clone)]
+enum TemplatePart {
+    Text(String),
+    Get(String),
+    Expr {
+        raw: String,
+        rule: Option<Box<RulePlan>>,
+    },
+}
+
+impl TemplatePlan {
+    fn compile(template: &str) -> Self {
+        let mut parts = Vec::new();
+        let mut rest = template;
+        loop {
+            let mustache = rest.find("{{");
+            let get_tok = find_ascii_ci(rest, "@get:").filter(|idx| {
+                rest.get(*idx + 5..)
+                    .is_some_and(|tail| tail.starts_with('{'))
+            });
+            let next = match (mustache, get_tok) {
+                (None, None) => break,
+                (Some(a), None) => Some((a, 't')),
+                (None, Some(b)) => Some((b, 'g')),
+                (Some(a), Some(b)) => Some(if a <= b { (a, 't') } else { (b, 'g') }),
+            };
+            let Some((idx, kind)) = next else { break };
+            if idx > 0 {
+                parts.push(TemplatePart::Text(rest[..idx].to_string()));
+            }
+            if kind == 'g' {
+                let after = &rest[idx + "@get:{".len()..];
+                let Some(end) = after.find('}') else {
+                    parts.push(TemplatePart::Text(rest[idx..].to_string()));
+                    return Self { parts };
+                };
+                parts.push(TemplatePart::Get(after[..end].trim().to_string()));
+                rest = &after[end + 1..];
+            } else {
+                let after = &rest[idx + 2..];
+                let Some(end) = after.find("}}") else {
+                    parts.push(TemplatePart::Text(rest[idx..].to_string()));
+                    return Self { parts };
+                };
+                let expr = after[..end].trim();
+                let rule = is_rule_expression(expr).then(|| Box::new(RulePlan::compile(expr)));
+                parts.push(TemplatePart::Expr {
+                    raw: expr.to_string(),
+                    rule,
+                });
+                rest = &after[end + 2..];
+            }
+        }
+        if !rest.is_empty() {
+            parts.push(TemplatePart::Text(rest.to_string()));
+        }
+        Self { parts }
+    }
+
+    fn render(
+        &self,
+        item: &Item<'_>,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<String> {
+        let mut out = String::new();
+        for part in &self.parts {
+            match part {
+                TemplatePart::Text(text) => out.push_str(text),
+                TemplatePart::Get(key) => {
+                    if let Some(value) = vars.get(key) {
+                        out.push_str(value);
+                    }
+                }
+                TemplatePart::Expr { raw, rule } => {
+                    let value = if let Some(value) = vars.get(raw) {
+                        value.clone()
+                    } else if let Some(rule) = rule {
+                        rule.eval_string(item, base_url, vars)?.unwrap_or_default()
+                    } else {
+                        let input = item_to_js_input(item);
+                        js::eval_js_scalar(raw, &input, base_url, vars)?
+                    };
+                    out.push_str(&value);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn template_for_js_script(script: &str) -> Option<TemplatePlan> {
+    if script.contains("{{") || script.contains("@get:") {
+        Some(TemplatePlan::compile(script))
+    } else {
+        None
+    }
+}
+
+fn template_for_dynamic(raw: &str) -> Option<TemplatePlan> {
+    if raw.contains("{{") || contains_put_get(raw) {
+        Some(TemplatePlan::compile(raw))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +195,7 @@ pub enum Expr {
     Js {
         prefix: Option<Box<RulePlan>>,
         script: String,
+        template: Option<TemplatePlan>,
     },
     Captures(String),
     Sequence(Vec<RulePlan>),
@@ -100,6 +213,67 @@ pub enum ChainOp {
 }
 
 #[derive(Debug, Clone)]
+pub struct RegexPattern {
+    pub regex: Arc<Regex>,
+}
+
+impl RegexPattern {
+    fn compile(pattern: &str) -> std::result::Result<Self, regex::Error> {
+        let regex = Regex::new(&normalize_regex_pattern(pattern))?;
+        Ok(Self {
+            regex: Arc::new(regex),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct JsonPath {
+    raw: String,
+    compiled: Option<jsonpath_lib::Compiled>,
+}
+
+impl std::fmt::Display for JsonPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+impl JsonPath {
+    fn compile(raw: &str) -> Self {
+        let is_inner_template = raw.contains("{$") && !raw.contains("{{");
+        let normalized = if is_inner_template {
+            raw.to_string()
+        } else {
+            normalize_json_path(raw)
+        };
+        let compiled = if is_inner_template {
+            None
+        } else {
+            jsonpath_lib::Compiled::compile(&normalized).ok()
+        };
+        Self {
+            raw: normalized,
+            compiled,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    fn is_inner_template(&self) -> bool {
+        self.raw.contains("{$")
+    }
+
+    fn select<'a>(&self, value: &'a Value) -> Vec<&'a Value> {
+        self.compiled
+            .as_ref()
+            .and_then(|compiled| compiled.select(value).ok())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Leaf {
     Css(CssRule),
     XPath {
@@ -107,18 +281,18 @@ pub enum Leaf {
         extractor: Option<String>,
     },
     Json {
-        path: String,
+        path: JsonPath,
     },
     DirectKey(String),
     Flexible {
         css: std::result::Result<CssRule, String>,
-        json: String,
+        json: JsonPath,
     },
-    Template(String),
+    Template(TemplatePlan),
     Regex {
-        pattern: String,
+        pattern: RegexPattern,
     },
-    RegexStages(Vec<String>),
+    RegexStages(Vec<RegexPattern>),
     Identity,
     Error {
         rule: String,
@@ -140,6 +314,8 @@ pub struct RegexReplace {
     pub first_only: bool,
     pub compiled: Option<Regex>,
     pub negative_lookahead: Option<Regex>,
+    pattern_template: Option<TemplatePlan>,
+    replacement_template: Option<TemplatePlan>,
 }
 
 const MAX_COMPILED_RULE_CACHE_ENTRIES: usize = 128;
@@ -233,11 +409,13 @@ impl RulePlan {
             let (script_core, transform, regex_issues, regex_capabilities) = split_regex(&script);
             issues.extend(regex_issues);
             capabilities.extend(regex_capabilities);
+            let template = template_for_js_script(script_core);
             return Self {
                 raw: raw.to_string(),
                 expr: Expr::Js {
                     prefix: prefix_plan,
                     script: script_core.to_string(),
+                    template,
                 },
                 transform,
                 issues,
@@ -250,13 +428,17 @@ impl RulePlan {
         if let Some(patterns) = regex_rule_patterns(core) {
             capabilities.insert(Capability::Regex);
             let mut valid = true;
+            let mut compiled_patterns = Vec::with_capacity(patterns.len());
             for pattern in &patterns {
-                if let Err(error) = Regex::new(&normalize_regex_pattern(pattern)) {
-                    issues.push(RuleIssue {
-                        kind: RuleIssueKind::InvalidRule,
-                        message: format!("invalid regex `{pattern}`: {error}"),
-                    });
-                    valid = false;
+                match RegexPattern::compile(pattern) {
+                    Ok(compiled) => compiled_patterns.push(compiled),
+                    Err(error) => {
+                        issues.push(RuleIssue {
+                            kind: RuleIssueKind::InvalidRule,
+                            message: format!("invalid regex `{pattern}`: {error}"),
+                        });
+                        valid = false;
+                    }
                 }
             }
             let leaf = if !valid {
@@ -264,12 +446,12 @@ impl RulePlan {
                     rule: raw.to_string(),
                     reason: "invalid regex".to_string(),
                 }
-            } else if patterns.len() == 1 {
+            } else if compiled_patterns.len() == 1 {
                 Leaf::Regex {
-                    pattern: patterns.into_iter().next().unwrap_or_default(),
+                    pattern: compiled_patterns.into_iter().next().expect("one regex"),
                 }
             } else {
-                Leaf::RegexStages(patterns)
+                Leaf::RegexStages(compiled_patterns)
             };
             return Self {
                 raw: raw.to_string(),
@@ -332,22 +514,60 @@ impl RulePlan {
         }
     }
 
+    fn eval_raw_string(
+        &self,
+        item: &Item<'_>,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+        js_list: bool,
+    ) -> Result<Option<String>> {
+        match &self.expr {
+            Expr::Empty => Ok(None),
+            Expr::Leaf(leaf) => eval_leaf_string(leaf, item, base_url, vars),
+            Expr::Js {
+                prefix,
+                script,
+                template,
+            } => {
+                if js_list {
+                    eval_js_leaf_list(
+                        prefix.as_deref(),
+                        script,
+                        template.as_ref(),
+                        item,
+                        base_url,
+                        vars,
+                    )
+                } else {
+                    eval_js_leaf(
+                        prefix.as_deref(),
+                        script,
+                        template.as_ref(),
+                        item,
+                        base_url,
+                        vars,
+                    )
+                }
+            }
+            Expr::Captures(raw) => Ok(eval_capture_template(raw, item)),
+            Expr::Sequence(parts) => {
+                if js_list {
+                    eval_sequence_list(parts, item, base_url, vars)
+                } else {
+                    eval_sequence_string(parts, item, base_url, vars)
+                }
+            }
+            Expr::Chain { op, parts } => eval_chain_string(*op, parts, item, base_url, vars),
+        }
+    }
+
     pub fn eval_string(
         &self,
         item: &Item<'_>,
         base_url: &str,
         vars: &HashMap<String, String>,
     ) -> Result<Option<String>> {
-        let mut value = match &self.expr {
-            Expr::Empty => None,
-            Expr::Leaf(leaf) => eval_leaf_string(leaf, item, base_url, vars)?,
-            Expr::Js { prefix, script } => {
-                eval_js_leaf(prefix.as_deref(), script, item, base_url, vars)?
-            }
-            Expr::Captures(raw) => eval_capture_template(raw, item),
-            Expr::Sequence(parts) => eval_sequence_string(parts, item, base_url, vars)?,
-            Expr::Chain { op, parts } => eval_chain_string(*op, parts, item, base_url, vars)?,
-        };
+        let mut value = self.eval_raw_string(item, base_url, vars, false)?;
         if let Some(transform) = &self.transform {
             if let Some(text) = value.take() {
                 value = Some(transform.apply_in(&text, item, base_url, vars)?);
@@ -365,7 +585,7 @@ impl RulePlan {
         base_url: &str,
         vars: &HashMap<String, String>,
     ) -> Result<Option<Vec<String>>> {
-        let patterns: &[String] = match &self.expr {
+        let patterns: &[RegexPattern] = match &self.expr {
             Expr::Leaf(Leaf::Regex { pattern }) => std::slice::from_ref(pattern),
             Expr::Leaf(Leaf::RegexStages(patterns)) => patterns.as_slice(),
             _ => return Ok(None),
@@ -395,16 +615,7 @@ impl RulePlan {
         base_url: &str,
         vars: &HashMap<String, String>,
     ) -> Result<Vec<String>> {
-        let Some(raw) = (match &self.expr {
-            Expr::Empty => None,
-            Expr::Leaf(leaf) => eval_leaf_string(leaf, item, base_url, vars)?,
-            Expr::Js { prefix, script } => {
-                eval_js_leaf_list(prefix.as_deref(), script, item, base_url, vars)?
-            }
-            Expr::Captures(raw) => eval_capture_template(raw, item),
-            Expr::Sequence(parts) => eval_sequence_list(parts, item, base_url, vars)?,
-            Expr::Chain { op, parts } => eval_chain_string(*op, parts, item, base_url, vars)?,
-        }) else {
+        let Some(raw) = self.eval_raw_string(item, base_url, vars, true)? else {
             return Ok(Vec::new());
         };
         let mut values: Vec<String> = if matches!(self.expr, Expr::Js { .. }) {
@@ -509,9 +720,18 @@ impl RulePlan {
         match &self.expr {
             Expr::Empty => Ok(Vec::new()),
             Expr::Leaf(leaf) => select_leaf_list(leaf, body, base_url, vars),
-            Expr::Js { prefix, script } => {
-                eval_js_list(prefix.as_deref(), script, body, base_url, vars)
-            }
+            Expr::Js {
+                prefix,
+                script,
+                template,
+            } => eval_js_list(
+                prefix.as_deref(),
+                script,
+                template.as_ref(),
+                body,
+                base_url,
+                vars,
+            ),
             Expr::Captures(raw) => {
                 let item = body.item();
                 Ok(eval_capture_template(raw, &item)
@@ -571,21 +791,16 @@ impl RegexReplace {
         base_url: &str,
         vars: &HashMap<String, String>,
     ) -> Result<String> {
-        let dynamic_pattern = self.pattern.contains("{{") || contains_put_get(&self.pattern);
-        let dynamic_replacement =
-            self.replacement.contains("{{") || contains_put_get(&self.replacement);
-        if !dynamic_pattern && !dynamic_replacement {
+        if self.pattern_template.is_none() && self.replacement_template.is_none() {
             return self.apply_with(text, None, None);
         }
-        let pattern = if dynamic_pattern {
-            eval_template(&self.pattern, item, base_url, vars)?
-        } else {
-            self.pattern.clone()
+        let pattern = match &self.pattern_template {
+            Some(template) => template.render(item, base_url, vars)?,
+            None => self.pattern.clone(),
         };
-        let replacement = if dynamic_replacement {
-            eval_template(&self.replacement, item, base_url, vars)?
-        } else {
-            self.replacement.clone()
+        let replacement = match &self.replacement_template {
+            Some(template) => template.render(item, base_url, vars)?,
+            None => self.replacement.clone(),
         };
         self.apply_with(text, Some(&pattern), Some(&replacement))
     }
@@ -741,7 +956,7 @@ fn eval_leaf_string(
             reason: reason.clone(),
         }),
         Leaf::Template(template) => {
-            let rendered = eval_template(template, item, base_url, vars)?;
+            let rendered = template.render(item, base_url, vars)?;
             Ok((!rendered.is_empty()).then_some(rendered))
         }
         Leaf::Regex { pattern } => Ok(eval_regex_string(pattern, item)),
@@ -975,7 +1190,7 @@ fn select_leaf_list<'a>(
                     Ok(elements.into_iter().map(Item::Element).collect())
                 }
                 Err(reason) => Err(Error::InvalidRule {
-                    rule: json.to_string(),
+                    rule: json.as_str().to_string(),
                     reason: reason.clone(),
                 }),
             },
@@ -1026,13 +1241,13 @@ fn select_leaf_list<'a>(
     }
 }
 
-fn json_rule_list<'a>(value: &'a Value, rule: &str) -> Result<Vec<Item<'a>>> {
-    if rule.contains("{$") {
-        return Ok(json_value_string(value, rule)
+fn json_rule_list<'a>(value: &'a Value, path: &JsonPath) -> Result<Vec<Item<'a>>> {
+    if path.is_inner_template() {
+        return Ok(json_value_string(value, path)
             .map(|text| vec![Item::Text(Cow::Owned(text))])
             .unwrap_or_default());
     }
-    Ok(json_select_list(value, rule)
+    Ok(json_select_list(value, path)
         .into_iter()
         .map(Item::Json)
         .collect())
@@ -1045,15 +1260,23 @@ fn direct_json_key(value: &Value, key: &str) -> Option<String> {
     }
 }
 
-fn json_value_string(value: &Value, path: &str) -> Option<String> {
-    if path.contains("{$") {
-        return eval_json_inner_string(value, path);
+fn json_value_string(value: &Value, path: &JsonPath) -> Option<String> {
+    if path.is_inner_template() {
+        return eval_json_inner_string(value, path.as_str());
     }
-    let normalized = normalize_json_path(path);
-    match jsonpath_lib::select(value, &normalized) {
-        Ok(items) => join_values(items.into_iter().filter_map(dom::value_to_string)),
-        Err(_) => None,
+    join_values(
+        path.select(value)
+            .into_iter()
+            .filter_map(dom::value_to_string),
+    )
+}
+
+fn json_value_string_raw(value: &Value, rule: &str) -> Option<String> {
+    if rule.contains("{$") {
+        return eval_json_inner_string(value, rule);
     }
+    let path = JsonPath::compile(rule);
+    json_value_string(value, &path)
 }
 
 /// Evaluate embedded JSONPath templates like `prefix-{$.id}-{$.name}`.
@@ -1070,7 +1293,7 @@ fn eval_json_inner_string(value: &Value, rule: &str) -> Option<String> {
             break;
         };
         let inner = &candidate[1..end];
-        let replacement = json_value_string(value, inner).unwrap_or_default();
+        let replacement = json_value_string_raw(value, inner).unwrap_or_default();
         if replacement.is_empty() {
             out.push_str(&candidate[..=end]);
         } else {
@@ -1171,12 +1394,11 @@ fn regex_source_for_item(item: &Item<'_>) -> String {
     }
 }
 
-fn regex_apply_stages(source: &str, patterns: &[String]) -> Option<String> {
+fn regex_apply_stages(source: &str, patterns: &[RegexPattern]) -> Option<String> {
     let mut current = source.to_string();
     for pattern in patterns {
-        let regex = Regex::new(&normalize_regex_pattern(pattern)).ok()?;
         let mut next = String::new();
-        for found in regex.find_iter(&current) {
+        for found in pattern.regex.find_iter(&current) {
             next.push_str(found.as_str());
         }
         if next.is_empty() {
@@ -1187,15 +1409,14 @@ fn regex_apply_stages(source: &str, patterns: &[String]) -> Option<String> {
     Some(current)
 }
 
-fn regex_first_captures(source: &str, patterns: &[String]) -> Option<Vec<String>> {
+fn regex_first_captures(source: &str, patterns: &[RegexPattern]) -> Option<Vec<String>> {
     let (last, prefix) = patterns.split_last()?;
     let current = if prefix.is_empty() {
         source.to_string()
     } else {
         regex_apply_stages(source, prefix)?
     };
-    let regex = Regex::new(&normalize_regex_pattern(last)).ok()?;
-    let captures = regex.captures(&current)?;
+    let captures = last.regex.captures(&current)?;
     Some(
         captures
             .iter()
@@ -1204,7 +1425,7 @@ fn regex_first_captures(source: &str, patterns: &[String]) -> Option<Vec<String>
     )
 }
 
-fn regex_get_elements(source: &str, patterns: &[String]) -> Vec<Vec<String>> {
+fn regex_get_elements(source: &str, patterns: &[RegexPattern]) -> Vec<Vec<String>> {
     let Some((last, prefix)) = patterns.split_last() else {
         return Vec::new();
     };
@@ -1216,10 +1437,7 @@ fn regex_get_elements(source: &str, patterns: &[String]) -> Vec<Vec<String>> {
         };
         current
     };
-    let Ok(regex) = Regex::new(&normalize_regex_pattern(last)) else {
-        return Vec::new();
-    };
-    regex
+    last.regex
         .captures_iter(&current)
         .map(|captures| {
             captures
@@ -1230,10 +1448,9 @@ fn regex_get_elements(source: &str, patterns: &[String]) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn eval_regex_string(pattern: &str, item: &Item<'_>) -> Option<String> {
+fn eval_regex_string(pattern: &RegexPattern, item: &Item<'_>) -> Option<String> {
     let source = regex_source_for_item(item);
-    let regex = Regex::new(&normalize_regex_pattern(pattern)).ok()?;
-    let captures = regex.captures(&source)?;
+    let captures = pattern.regex.captures(&source)?;
     captures
         .get(1)
         .or_else(|| captures.get(0))
@@ -1241,7 +1458,7 @@ fn eval_regex_string(pattern: &str, item: &Item<'_>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn eval_regex_stages_string(patterns: &[String], item: &Item<'_>) -> Option<String> {
+fn eval_regex_stages_string(patterns: &[RegexPattern], item: &Item<'_>) -> Option<String> {
     let source = regex_source_for_item(item);
     let groups = regex_first_captures(&source, patterns)?;
     groups
@@ -1281,26 +1498,29 @@ fn script_uses_dom(script: &str) -> bool {
 fn eval_js_leaf(
     prefix: Option<&RulePlan>,
     script: &str,
+    template: Option<&TemplatePlan>,
     item: &Item<'_>,
     base_url: &str,
     vars: &HashMap<String, String>,
 ) -> Result<Option<String>> {
-    eval_js_leaf_mode(prefix, script, item, base_url, vars, true)
+    eval_js_leaf_mode(prefix, script, template, item, base_url, vars, true)
 }
 
 fn eval_js_leaf_list(
     prefix: Option<&RulePlan>,
     script: &str,
+    template: Option<&TemplatePlan>,
     item: &Item<'_>,
     base_url: &str,
     vars: &HashMap<String, String>,
 ) -> Result<Option<String>> {
-    eval_js_leaf_mode(prefix, script, item, base_url, vars, false)
+    eval_js_leaf_mode(prefix, script, template, item, base_url, vars, false)
 }
 
 fn eval_js_leaf_mode(
     prefix: Option<&RulePlan>,
     script: &str,
+    template: Option<&TemplatePlan>,
     item: &Item<'_>,
     base_url: &str,
     vars: &HashMap<String, String>,
@@ -1333,10 +1553,9 @@ fn eval_js_leaf_mode(
             Item::OwnedJson(value) => JsInput::Json(value.clone()),
         }
     };
-    let rendered_script = if script.contains("{{") || script.contains("@get:") {
-        eval_template(script, item, base_url, vars)?
-    } else {
-        script.to_string()
+    let rendered_script = match template {
+        Some(template) => template.render(item, base_url, vars)?,
+        None => script.to_string(),
     };
     let output = if scalar {
         js::eval_js_scalar(&rendered_script, &input, base_url, vars)?
@@ -1358,6 +1577,7 @@ fn plan_is_dom_selector(plan: &RulePlan) -> bool {
 fn eval_js_list<'a>(
     prefix: Option<&RulePlan>,
     script: &str,
+    template: Option<&TemplatePlan>,
     body: BodyRef<'a>,
     base_url: &str,
     vars: &HashMap<String, String>,
@@ -1394,11 +1614,12 @@ fn eval_js_list<'a>(
             BodyRef::Text(text) => JsInput::Text(text.to_string()),
         }
     };
-    let rendered_script = if script.contains("{{") || script.contains("@get:") {
-        let template_item = body.item();
-        eval_template(script, &template_item, base_url, vars)?
-    } else {
-        script.to_string()
+    let rendered_script = match template {
+        Some(template) => {
+            let template_item = body.item();
+            template.render(&template_item, base_url, vars)?
+        }
+        None => script.to_string(),
     };
     let output = js::eval_js(&rendered_script, &input, base_url, vars)?;
     Ok(parse_js_list_items(&output))
@@ -1547,11 +1768,13 @@ fn compile_js_sequence(raw: &str) -> Option<RulePlan> {
                     split_regex(&script);
                 let mut plan_capabilities = regex_capabilities;
                 plan_capabilities.insert(Capability::Js);
+                let template = template_for_js_script(script_core);
                 RulePlan {
                     raw: script.trim().to_string(),
                     expr: Expr::Js {
                         prefix: None,
                         script: script_core.to_string(),
+                        template,
                     },
                     transform,
                     issues: Vec::new(),
@@ -1673,6 +1896,7 @@ fn eval_plan_on_text(
     if let Expr::Js {
         prefix: None,
         script,
+        ..
     } = &plan.expr
     {
         let mut out = if script.trim().is_empty() {
@@ -1733,6 +1957,7 @@ fn eval_sequence_list(
         if let Expr::Js {
             prefix: None,
             script,
+            ..
         } = &last.expr
         {
             if let Some(input) = eval_sequence_string(prefix, item, base_url, vars)? {
@@ -1866,21 +2091,15 @@ pub(crate) fn extract_js_script(raw: &str) -> Option<String> {
     })
 }
 
-fn json_select_list<'a>(value: &'a Value, path: &str) -> Vec<&'a Value> {
-    let normalized = normalize_json_path(path);
-    match jsonpath_lib::select(value, &normalized) {
-        Ok(items) => {
-            let mut out = Vec::new();
-            for item in items {
-                match item {
-                    Value::Array(entries) => out.extend(entries.iter()),
-                    other => out.push(other),
-                }
-            }
-            out
+fn json_select_list<'a>(value: &'a Value, path: &JsonPath) -> Vec<&'a Value> {
+    let mut out = Vec::new();
+    for item in path.select(value) {
+        match item {
+            Value::Array(entries) => out.extend(entries.iter()),
+            other => out.push(other),
         }
-        Err(_) => Vec::new(),
     }
+    out
 }
 
 pub fn normalize_json_path(rule: &str) -> String {
@@ -1909,33 +2128,37 @@ fn parse_leaf(
 
     if let Some(rest) = strip_prefix_ci(raw, "@regex:") {
         capabilities.insert(Capability::Regex);
-        let pattern = rest.trim().to_string();
-        if let Err(error) = Regex::new(&normalize_regex_pattern(&pattern)) {
-            issues.push(RuleIssue {
-                kind: RuleIssueKind::InvalidRule,
-                message: format!("invalid regex `{pattern}`: {error}"),
-            });
-            return Leaf::Error {
-                rule: raw.to_string(),
-                reason: error.to_string(),
-            };
-        }
-        return Leaf::Regex { pattern };
+        let pattern = rest.trim();
+        return match RegexPattern::compile(pattern) {
+            Ok(pattern) => Leaf::Regex { pattern },
+            Err(error) => {
+                issues.push(RuleIssue {
+                    kind: RuleIssueKind::InvalidRule,
+                    message: format!("invalid regex `{pattern}`: {error}"),
+                });
+                Leaf::Error {
+                    rule: raw.to_string(),
+                    reason: error.to_string(),
+                }
+            }
+        };
     }
     if raw.starts_with(':') {
         capabilities.insert(Capability::Regex);
-        let pattern = raw.trim_start_matches(':').trim().to_string();
-        if let Err(error) = Regex::new(&normalize_regex_pattern(&pattern)) {
-            issues.push(RuleIssue {
-                kind: RuleIssueKind::InvalidRule,
-                message: format!("invalid regex `{pattern}`: {error}"),
-            });
-            return Leaf::Error {
-                rule: raw.to_string(),
-                reason: error.to_string(),
-            };
-        }
-        return Leaf::Regex { pattern };
+        let pattern = raw.trim_start_matches(':').trim();
+        return match RegexPattern::compile(pattern) {
+            Ok(pattern) => Leaf::Regex { pattern },
+            Err(error) => {
+                issues.push(RuleIssue {
+                    kind: RuleIssueKind::InvalidRule,
+                    message: format!("invalid regex `{pattern}`: {error}"),
+                });
+                Leaf::Error {
+                    rule: raw.to_string(),
+                    reason: error.to_string(),
+                }
+            }
+        };
     }
 
     if let Some(rest) = raw.strip_prefix("@@") {
@@ -1967,7 +2190,7 @@ fn parse_leaf(
     if let Some(rest) = strip_prefix_ci(raw, "@json:") {
         capabilities.insert(Capability::JsonPath);
         return Leaf::Json {
-            path: normalize_json_path(rest.trim()),
+            path: JsonPath::compile(rest.trim()),
         };
     }
 
@@ -1978,13 +2201,13 @@ fn parse_leaf(
         if template_contains_js(raw) {
             capabilities.insert(Capability::Js);
         }
-        return Leaf::Template(raw.to_string());
+        return Leaf::Template(TemplatePlan::compile(raw));
     }
 
     if raw.contains("{$") && !raw.contains("{{") {
         capabilities.insert(Capability::JsonPath);
         return Leaf::Json {
-            path: raw.to_string(),
+            path: JsonPath::compile(raw),
         };
     }
 
@@ -1995,7 +2218,7 @@ fn parse_leaf(
     if raw.starts_with('$') {
         capabilities.insert(Capability::JsonPath);
         return Leaf::Json {
-            path: normalize_json_path(raw),
+            path: JsonPath::compile(raw),
         };
     }
 
@@ -2012,7 +2235,7 @@ fn parse_leaf(
             }
             reason
         }),
-        json: normalize_json_path(raw),
+        json: JsonPath::compile(raw),
     }
 }
 
@@ -2261,6 +2484,8 @@ fn split_regex(
             first_only,
             compiled,
             negative_lookahead,
+            pattern_template: template_for_dynamic(pattern),
+            replacement_template: template_for_dynamic(replacement),
         }),
         issues,
         capabilities,
@@ -2467,66 +2692,6 @@ fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
         .get(..prefix.len())
         .filter(|head| head.eq_ignore_ascii_case(prefix))
         .map(|_| &input[prefix.len()..])
-}
-
-fn eval_template(
-    template: &str,
-    item: &Item<'_>,
-    base_url: &str,
-    vars: &HashMap<String, String>,
-) -> Result<String> {
-    let mut out = String::new();
-    let mut rest = template;
-    loop {
-        let mustache = rest.find("{{");
-        let get_tok = find_ascii_ci(rest, "@get:").filter(|idx| {
-            rest.get(*idx + 5..)
-                .is_some_and(|tail| tail.starts_with('{'))
-        });
-        let next = match (mustache, get_tok) {
-            (None, None) => break,
-            (Some(a), None) => Some((a, 't')),
-            (None, Some(b)) => Some((b, 'g')),
-            (Some(a), Some(b)) => Some(if a <= b { (a, 't') } else { (b, 'g') }),
-        };
-        let Some((idx, kind)) = next else { break };
-        out.push_str(&rest[..idx]);
-        if kind == 'g' {
-            let after = &rest[idx + "@get:{".len()..];
-            let Some(end) = after.find('}') else {
-                out.push_str(&rest[idx..]);
-                rest = "";
-                break;
-            };
-            let key = after[..end].trim();
-            if let Some(value) = vars.get(key) {
-                out.push_str(value);
-            }
-            rest = &after[end + 1..];
-        } else {
-            let after = &rest[idx + 2..];
-            let Some(end) = after.find("}}") else {
-                out.push_str(&rest[idx..]);
-                rest = "";
-                break;
-            };
-            let expr = after[..end].trim();
-            let value = if let Some(value) = vars.get(expr) {
-                value.clone()
-            } else if is_rule_expression(expr) {
-                RulePlan::compile(expr)
-                    .eval_string(item, base_url, vars)?
-                    .unwrap_or_default()
-            } else {
-                let input = item_to_js_input(item);
-                js::eval_js_scalar(expr, &input, base_url, vars)?
-            };
-            out.push_str(&value);
-            rest = &after[end + 2..];
-        }
-    }
-    out.push_str(rest);
-    Ok(out)
 }
 
 fn item_to_js_input(item: &Item<'_>) -> JsInput {
