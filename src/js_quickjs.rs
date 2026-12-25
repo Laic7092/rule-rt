@@ -266,7 +266,7 @@ thread_local! {
 
 struct RegisteredDoc {
     html: String,
-    doc: Rc<scraper::Html>,
+    doc: scraper::Html,
     #[allow(dead_code)]
     version: u64,
 }
@@ -276,7 +276,7 @@ thread_local! {
 }
 
 fn register_document(html: &str) -> u32 {
-    let doc = dom::cached_document(html);
+    let doc = dom::parse_document(html);
     DOC_REGISTRY.with(|cell| {
         let mut registry = cell.borrow_mut();
         registry.push(RegisteredDoc {
@@ -980,28 +980,21 @@ fn doc_op(
                 .and_then(|context| serde_json::to_string(&context).ok())
                 .unwrap_or_else(|| "null".to_string()),
             "select" => {
-                let contexts = if path.is_empty() {
-                    dom::select_contexts_in_document(
-                        &entry.html,
+                let contexts = if arg2 == "document" {
+                    dom::select_contexts_in_element(
                         &entry.doc,
-                        arg2 == "document",
+                        entry.doc.root_element(),
                         arg1,
                     )
+                } else if path.is_empty() {
+                    dom::select_contexts_in_document(&entry.html, &entry.doc, false, arg1)
                 } else {
-                    let html = match dom::outer_html_at_path_in_doc(
-                        &entry.html,
-                        &entry.doc,
-                        document_mode,
-                        &path,
-                    ) {
-                        Some(html) => html,
-                        None => return "[]".to_string(),
+                    let Some(root) =
+                        dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                    else {
+                        return "[]".to_string();
                     };
-                    if arg2 == "document" {
-                        dom::select_document_outer_html_contexts(&html, arg1)
-                    } else {
-                        dom::select_outer_html_contexts(&html, arg1)
-                    }
+                    dom::select_contexts_in_element(&entry.doc, root, arg1)
                 };
                 serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
             }
@@ -1027,15 +1020,15 @@ fn doc_select_by(
         else {
             return "[]".to_string();
         };
-        let html = if path.is_empty() {
-            entry.html.clone()
-        } else {
-            match dom::outer_html_at_path_in_doc(&entry.html, &entry.doc, document_mode, &path) {
-                Some(html) => html,
-                None => return "[]".to_string(),
-            }
-        };
-        let contexts = dom::html_node_select_contexts(&html, op, key, value);
+        let contexts = dom::select_by_in_document(
+            &entry.doc,
+            &entry.html,
+            document_mode,
+            &path,
+            op,
+            key,
+            value,
+        );
         serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
     })
 }
@@ -1059,6 +1052,32 @@ fn mutate_document(
         else {
             return "{\"found\":false}".to_string();
         };
+        let structural_root = path.is_empty()
+            && matches!(
+                op,
+                "remove" | "before" | "after" | "replaceWith" | "replace_with" | "wrap" | "unwrap"
+            );
+        if !structural_root {
+            let Some(mutation) = dom::mutate_document_tree(
+                &mut entry.doc,
+                &entry.html,
+                document_mode,
+                &path,
+                op,
+                name,
+                value,
+            ) else {
+                return "{\"found\":false}".to_string();
+            };
+            entry.html = mutation.root.clone();
+            entry.version += 1;
+            return serde_json::json!({
+                "found": true,
+                "root": mutation.root,
+                "target": mutation.target,
+            })
+            .to_string();
+        }
         let Some((root, target)) = dom::mutate_element_html_with_target(
             &entry.html,
             document_mode,
@@ -1069,9 +1088,8 @@ fn mutate_document(
         ) else {
             return "{\"found\":false}".to_string();
         };
-        let doc = dom::cached_document(&root);
+        entry.doc = dom::parse_document(&root);
         entry.html = root.clone();
-        entry.doc = doc;
         entry.version += 1;
         serde_json::json!({
             "found": true,

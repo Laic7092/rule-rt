@@ -3,7 +3,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use ego_tree::{NodeId, NodeRef};
+use html5ever::{namespace_url, ns, LocalName, QualName};
 use regex::Regex;
+use scraper::node::Element as ScraperElement;
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::Serialize;
 use serde_json::Value;
@@ -1238,20 +1241,6 @@ fn selected_elements<'a>(doc: &'a Html, css: &CssSelector) -> Vec<ElementRef<'a>
     }
 }
 
-pub fn select_outer_html_contexts(html: &str, selector: &str) -> Vec<SelectedContext> {
-    let Ok(css) = CssSelector::parse(selector) else {
-        return Vec::new();
-    };
-    with_document(html, |doc| {
-        let root = wrapper_element(html, doc);
-        selected_elements(doc, &css)
-            .into_iter()
-            .filter(|el| is_descendant_or_self(*el, root))
-            .map(|el| light_context_for_element(el, root))
-            .collect()
-    })
-}
-
 #[cfg(test)]
 pub fn select_outer_htmls(html: &str, selector: &str) -> Vec<String> {
     select_document_outer_html_contexts(html, selector)
@@ -1292,6 +1281,22 @@ pub(crate) fn select_contexts_in_document(
         .collect()
 }
 
+pub(crate) fn select_contexts_in_element(
+    doc: &Html,
+    root: ElementRef<'_>,
+    selector: &str,
+) -> Vec<SelectedContext> {
+    let Ok(css) = CssSelector::parse(selector) else {
+        return Vec::new();
+    };
+    selected_elements(doc, &css)
+        .into_iter()
+        .filter(|element| is_descendant_or_self(*element, root))
+        .map(|element| light_context_for_element(element, root))
+        .collect()
+}
+
+#[cfg(test)]
 pub fn select_document_outer_html_contexts(html: &str, selector: &str) -> Vec<SelectedContext> {
     let Ok(css) = CssSelector::parse(selector) else {
         return Vec::new();
@@ -1441,14 +1446,12 @@ pub fn html_node_wrapper_depth(html: &str) -> usize {
 
 /// Select descendant-or-self elements using Jsoup's `getElementsBy*` family.
 /// Returns full selection contexts so JS mutation and traversal keep working.
-pub fn html_node_select_contexts(
-    html: &str,
+fn collect_matching_elements<'a>(
+    root: ElementRef<'a>,
     op: &str,
     key: &str,
     value: &str,
-) -> Vec<SelectedContext> {
-    let doc = cached_document(html);
-    let root = wrapper_element(html, &doc);
+) -> Vec<ElementRef<'a>> {
     let mut matches = Vec::new();
     match op {
         "tag" => collect_elements_where(
@@ -1539,9 +1542,26 @@ pub fn html_node_select_contexts(
         }
         _ => {}
     }
-    matching_contexts(root, &matches)
+    matches
 }
 
+/// Select descendant-or-self elements using Jsoup's `getElementsBy*` family
+/// directly on an already parsed document subtree.
+pub(crate) fn select_by_in_document(
+    doc: &Html,
+    html: &str,
+    document_mode: bool,
+    path: &[usize],
+    op: &str,
+    key: &str,
+    value: &str,
+) -> Vec<SelectedContext> {
+    let Some(root) = element_at_path(html, doc, document_mode, path) else {
+        return Vec::new();
+    };
+    let matches = collect_matching_elements(root, op, key, value);
+    matching_contexts(root, &matches)
+}
 fn content_root(doc: &Html) -> ElementRef<'_> {
     let selector = Selector::parse("body").expect("valid body selector");
     doc.select(&selector)
@@ -1709,6 +1729,7 @@ fn write_children(el: ElementRef<'_>, out: &mut String, skip_script_style: bool)
     }
 }
 
+#[derive(Clone, Copy)]
 enum AttrEdit<'a> {
     None,
     Set(&'a str, &'a str),
@@ -1723,6 +1744,12 @@ fn edited_attrs(el: ElementRef<'_>, edit: AttrEdit<'_>) -> Vec<(String, String)>
         .attrs()
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
+    apply_attr_edit(&mut attrs, edit);
+    attrs.sort_by(|left, right| left.0.cmp(&right.0));
+    attrs
+}
+
+fn apply_attr_edit(attrs: &mut Vec<(String, String)>, edit: AttrEdit<'_>) {
     match edit {
         AttrEdit::None => {}
         AttrEdit::Set(name, value) => {
@@ -1785,8 +1812,6 @@ fn edited_attrs(el: ElementRef<'_>, edit: AttrEdit<'_>) -> Vec<(String, String)>
             }
         }
     }
-    attrs.sort_by(|left, right| left.0.cmp(&right.0));
-    attrs
 }
 
 fn write_open_tag(el: ElementRef<'_>, edit: AttrEdit<'_>, out: &mut String) {
@@ -2107,6 +2132,307 @@ pub fn mutate_element_html_with_target(
     let found =
         write_element_with_mutation(root, path, op, name, value, &mut out, Some(&mut target));
     found.then_some((out, target))
+}
+
+pub(crate) struct DocumentMutation {
+    pub root: String,
+    pub target: Option<String>,
+}
+
+fn node_id_at_path(doc: &Html, root_id: NodeId, path: &[usize]) -> Option<NodeId> {
+    let mut current = ElementRef::wrap(doc.tree.get(root_id)?)?;
+    for index in path {
+        current = current
+            .children()
+            .filter_map(ElementRef::wrap)
+            .nth(*index)?;
+    }
+    Some(current.id())
+}
+
+fn clone_subtree(source: NodeRef<'_, Node>, doc: &mut Html) -> Option<NodeId> {
+    let value = source.value().clone();
+    let id = doc.tree.orphan(value).id();
+    for child in source.children() {
+        let child_id = clone_subtree(child, doc)?;
+        doc.tree.get_mut(id)?.append_id(child_id);
+    }
+    Some(id)
+}
+
+fn clone_fragment_children(doc: &mut Html, html: &str) -> Vec<NodeId> {
+    let fragment = parse_fragment(html);
+    let root = fragment.root_element();
+    root.children()
+        .filter_map(|child| clone_subtree(child, doc))
+        .collect()
+}
+
+fn text_node(value: &str) -> Node {
+    Node::Text(scraper::node::Text {
+        text: scraper::StrTendril::from(value),
+    })
+}
+
+fn orphan_text(doc: &mut Html, value: &str) -> NodeId {
+    doc.tree.orphan(text_node(value)).id()
+}
+
+fn edit_node_attrs(doc: &mut Html, node_id: NodeId, edit: AttrEdit<'_>) {
+    let Some(mut node) = doc.tree.get_mut(node_id) else {
+        return;
+    };
+    let Some(element) = node.value().as_element() else {
+        return;
+    };
+    let element_name = element.name.clone();
+    let mut attrs: Vec<(String, String)> = element
+        .attrs()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    apply_attr_edit(&mut attrs, edit);
+    attrs.sort_by(|left, right| left.0.cmp(&right.0));
+    let attributes: Vec<html5ever::Attribute> = attrs
+        .into_iter()
+        .map(|(key, value)| html5ever::Attribute {
+            name: QualName::new(None, ns!(), LocalName::from(key)),
+            value: scraper::StrTendril::from(value),
+        })
+        .collect();
+    *node.value() = Node::Element(ScraperElement::new(element_name, attributes));
+}
+
+fn clear_node_children(doc: &mut Html, node_id: NodeId) {
+    let Some(mut node) = doc.tree.get_mut(node_id) else {
+        return;
+    };
+    while let Some(mut child) = node.first_child() {
+        child.detach();
+    }
+}
+
+fn append_nodes(doc: &mut Html, node_id: NodeId, nodes: Vec<NodeId>) {
+    for child in nodes {
+        if let Some(mut node) = doc.tree.get_mut(node_id) {
+            node.append_id(child);
+        }
+    }
+}
+
+fn prepend_nodes(doc: &mut Html, node_id: NodeId, nodes: Vec<NodeId>) {
+    for child in nodes.into_iter().rev() {
+        if let Some(mut node) = doc.tree.get_mut(node_id) {
+            node.prepend_id(child);
+        }
+    }
+}
+
+fn insert_nodes_before(doc: &mut Html, node_id: NodeId, nodes: Vec<NodeId>) {
+    for child in nodes {
+        if let Some(mut node) = doc.tree.get_mut(node_id) {
+            node.insert_id_before(child);
+        }
+    }
+}
+
+fn insert_after_all(doc: &mut Html, node_id: NodeId, nodes: Vec<NodeId>) {
+    let mut anchor = node_id;
+    for child in nodes {
+        if let Some(mut node) = doc.tree.get_mut(anchor) {
+            node.insert_id_after(child);
+            anchor = child;
+        } else {
+            return;
+        }
+    }
+}
+
+fn detach_node(doc: &mut Html, node_id: NodeId) {
+    if let Some(mut node) = doc.tree.get_mut(node_id) {
+        node.detach();
+    }
+}
+
+fn replace_node_children(doc: &mut Html, node_id: NodeId, nodes: Vec<NodeId>) {
+    clear_node_children(doc, node_id);
+    append_nodes(doc, node_id, nodes);
+}
+
+fn set_node_text(doc: &mut Html, node_id: NodeId, value: &str) {
+    clear_node_children(doc, node_id);
+    if !value.is_empty() {
+        let text = orphan_text(doc, value);
+        append_nodes(doc, node_id, vec![text]);
+    }
+}
+
+fn wrap_node(doc: &mut Html, node_id: NodeId, wrapper_id: NodeId) {
+    if let Some(mut target) = doc.tree.get_mut(node_id) {
+        target.insert_id_before(wrapper_id);
+    }
+    detach_node(doc, node_id);
+    let mut holder = wrapper_id;
+    loop {
+        let next = doc.tree.get(holder).and_then(|node| {
+            node.children()
+                .filter_map(ElementRef::wrap)
+                .next()
+                .map(|element| element.id())
+        });
+        match next {
+            Some(child) => holder = child,
+            None => break,
+        }
+    }
+    if let Some(mut target) = doc.tree.get_mut(holder) {
+        target.append_id(node_id);
+    }
+}
+
+fn unwrap_node(doc: &mut Html, node_id: NodeId) {
+    let child_ids: Vec<NodeId> = match doc.tree.get(node_id) {
+        Some(node) => node.children().map(|child| child.id()).collect(),
+        None => return,
+    };
+    for child_id in child_ids {
+        detach_node(doc, child_id);
+        if let Some(mut target) = doc.tree.get_mut(node_id) {
+            target.insert_id_before(child_id);
+        }
+    }
+    detach_node(doc, node_id);
+}
+
+/// Apply a JS DOM mutation directly to the registered document tree.
+pub(crate) fn mutate_document_tree(
+    doc: &mut Html,
+    html: &str,
+    document_mode: bool,
+    path: &[usize],
+    op: &str,
+    name: &str,
+    value: &str,
+) -> Option<DocumentMutation> {
+    let root_id = if document_mode {
+        doc.root_element().id()
+    } else {
+        wrapper_element(html, doc).id()
+    };
+    let target_id = node_id_at_path(doc, root_id, path)?;
+    let tag = doc
+        .tree
+        .get(target_id)?
+        .value()
+        .as_element()?
+        .name()
+        .to_string();
+    let void = is_void_element(&tag);
+    let capture_target = matches!(
+        op,
+        "attr"
+            | "removeAttr"
+            | "remove_attr"
+            | "addClass"
+            | "removeClass"
+            | "text"
+            | "html"
+            | "empty"
+            | "append"
+            | "appendChild"
+            | "appendText"
+            | "prepend"
+            | "prependText"
+    );
+    match op {
+        "remove" => detach_node(doc, target_id),
+        "before" => {
+            let nodes = clone_fragment_children(doc, value);
+            insert_nodes_before(doc, target_id, nodes);
+        }
+        "after" => {
+            let nodes = clone_fragment_children(doc, value);
+            insert_after_all(doc, target_id, nodes);
+        }
+        "replaceWith" | "replace_with" => {
+            let nodes = clone_fragment_children(doc, value);
+            insert_nodes_before(doc, target_id, nodes);
+            detach_node(doc, target_id);
+        }
+        "attr" => edit_node_attrs(doc, target_id, AttrEdit::Set(name, value)),
+        "removeAttr" | "remove_attr" => edit_node_attrs(doc, target_id, AttrEdit::Remove(name)),
+        "addClass" => edit_node_attrs(doc, target_id, AttrEdit::AddClass(value)),
+        "removeClass" => edit_node_attrs(doc, target_id, AttrEdit::RemoveClass(value)),
+        "text" => {
+            if !void {
+                set_node_text(doc, target_id, value);
+            }
+        }
+        "html" => {
+            if !void {
+                let nodes = clone_fragment_children(doc, value);
+                replace_node_children(doc, target_id, nodes);
+            }
+        }
+        "empty" => {
+            if !void {
+                clear_node_children(doc, target_id);
+            }
+        }
+        "append" | "appendChild" => {
+            if !void {
+                let nodes = clone_fragment_children(doc, value);
+                append_nodes(doc, target_id, nodes);
+            }
+        }
+        "appendText" => {
+            if !void && !value.is_empty() {
+                let text = orphan_text(doc, value);
+                append_nodes(doc, target_id, vec![text]);
+            }
+        }
+        "prepend" => {
+            if !void {
+                let nodes = clone_fragment_children(doc, value);
+                prepend_nodes(doc, target_id, nodes);
+            }
+        }
+        "prependText" => {
+            if !void && !value.is_empty() {
+                let text = orphan_text(doc, value);
+                prepend_nodes(doc, target_id, vec![text]);
+            }
+        }
+        "unwrap" => unwrap_node(doc, target_id),
+        "wrap" => {
+            let wrapper_id = {
+                let fragment = parse_fragment(value);
+                fragment
+                    .root_element()
+                    .children()
+                    .filter_map(ElementRef::wrap)
+                    .next()
+                    .and_then(|element| clone_subtree(*element, doc))
+            };
+            if let Some(wrapper_id) = wrapper_id {
+                wrap_node(doc, target_id, wrapper_id);
+            }
+        }
+        _ => {}
+    }
+    let root = doc
+        .tree
+        .get(root_id)
+        .and_then(ElementRef::wrap)
+        .map(|element| outer_html(&element))?;
+    let target = if capture_target {
+        doc.tree
+            .get(target_id)
+            .and_then(ElementRef::wrap)
+            .map(|element| outer_html(&element))
+    } else {
+        None
+    };
+    Some(DocumentMutation { root, target })
 }
 
 /// Return the current outer HTML at an element path, if it still exists.
