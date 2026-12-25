@@ -1120,12 +1120,9 @@ fn eval_xpath_string(
         None => path.to_string(),
     };
     match item {
-        Item::Element(element) => {
-            let html = dom::outer_html(element);
-            Ok(join_values(
-                dom::select_xpath_strings(&html, &full).into_iter(),
-            ))
-        }
+        Item::Element(element) => Ok(join_values(
+            dom::select_xpath_strings_element(*element, &full).into_iter(),
+        )),
         Item::Markup(markup) | Item::Text(markup) => Ok(join_values(
             dom::select_xpath_strings(markup, &full).into_iter(),
         )),
@@ -1237,13 +1234,12 @@ fn select_leaf_list<'a>(
         },
         Leaf::XPath { path, extractor } => match body {
             BodyRef::Html(doc) => {
-                let html = dom::serialize_document(doc);
                 let full = match extractor {
                     Some(ext) if ext.starts_with('@') => format!("{path}{ext}"),
                     Some(ext) => format!("{path}::{ext}"),
                     None => path.clone(),
                 };
-                let markup = dom::select_xpath_markup(&html, &full);
+                let markup = dom::select_xpath_markup_in_document(doc, &full);
                 Ok(markup
                     .into_iter()
                     .map(|value| Item::Markup(Cow::Owned(value)))

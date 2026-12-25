@@ -100,6 +100,7 @@ fn with_document<R>(input: &str, f: impl FnOnce(&Html) -> R) -> R {
 pub(crate) fn clear_query_cache() {
     DOCUMENT_CACHE.with(|cell| cell.borrow_mut().clear());
     SELECTOR_CACHE.with(|cell| cell.borrow_mut().clear());
+    XPATH_CACHE.with(|cell| cell.borrow_mut().clear());
 }
 
 fn cached_selector(input: &str) -> Result<Arc<Selector>, String> {
@@ -2688,119 +2689,126 @@ pub const MAX_XPATH_XML_BYTES: usize = 64 * 1024 * 1024;
 
 struct XmlWriteBudget {
     nodes: usize,
+    bytes: usize,
 }
 
-pub fn html_to_xml(html: &str) -> String {
-    const VOID: &[&str] = &[
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-        "source", "track", "wbr",
-    ];
-    fn escape_text(text: &str) -> String {
-        text.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
+thread_local! {
+    static XPATH_CACHE: RefCell<Vec<(String, Rc<sxd_xpath::XPath>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+const MAX_XPATH_CACHE_ENTRIES: usize = 64;
+
+fn cached_xpath(path: &str) -> Option<Rc<sxd_xpath::XPath>> {
+    let cached = XPATH_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let index = cache.iter().position(|(key, _)| key == path)?;
+        let item = cache.remove(index);
+        let result = Rc::clone(&item.1);
+        cache.insert(0, item);
+        Some(result)
+    });
+    if let Some(result) = cached {
+        return Some(result);
     }
-    fn escape_attr(value: &str) -> String {
-        value
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
+    let built = match sxd_xpath::Factory::new().build(path) {
+        Ok(Some(evaluator)) => Rc::new(evaluator),
+        _ => return None,
+    };
+    XPATH_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= MAX_XPATH_CACHE_ENTRIES {
+            cache.pop();
+        }
+        cache.insert(0, (path.to_string(), Rc::clone(&built)));
+    });
+    Some(built)
+}
+
+fn build_xpath_element<'d>(
+    xdoc: sxd_document::dom::Document<'d>,
+    el: ElementRef<'_>,
+    budget: &mut XmlWriteBudget,
+    depth: usize,
+) -> Option<sxd_document::dom::Element<'d>> {
+    if depth > MAX_XPATH_XML_DEPTH || budget.nodes >= MAX_XPATH_XML_NODES {
+        return None;
     }
-    fn valid_name(name: &str) -> bool {
+    budget.nodes += 1;
+    let name = el.value().name();
+    budget.bytes = budget.bytes.saturating_add(name.len() + 5);
+    if budget.bytes > MAX_XPATH_XML_BYTES {
+        return None;
+    }
+    let valid_name = |name: &str| {
         let mut chars = name.chars();
         match chars.next() {
             Some(ch) if ch.is_ascii_alphabetic() || ch == '_' => {}
             _ => return false,
         }
         chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+    };
+    let element = xdoc.create_element(name);
+    let mut seen = std::collections::HashSet::new();
+    for (key, value) in el.value().attrs() {
+        if !valid_name(key) || !seen.insert(key) {
+            continue;
+        }
+        budget.bytes = budget.bytes.saturating_add(key.len() + value.len() + 4);
+        if budget.bytes > MAX_XPATH_XML_BYTES {
+            return None;
+        }
+        element.set_attribute_value(key, value);
     }
-    fn write_element(
-        el: ElementRef<'_>,
-        out: &mut String,
-        budget: &mut XmlWriteBudget,
-        depth: usize,
-    ) -> bool {
-        if depth > MAX_XPATH_XML_DEPTH || budget.nodes >= MAX_XPATH_XML_NODES {
-            return false;
-        }
-        budget.nodes += 1;
-        if out.len() > MAX_XPATH_XML_BYTES {
-            return false;
-        }
-        let name = el.value().name();
-        out.push('<');
-        out.push_str(name);
-        let mut seen = std::collections::HashSet::new();
-        for (key, value) in el.value().attrs() {
-            if !valid_name(key) || !seen.insert(key) {
-                continue;
+    for child in el.children() {
+        match ElementRef::wrap(child) {
+            Some(child_el) => {
+                let built = build_xpath_element(xdoc, child_el, budget, depth + 1)?;
+                element.append_child(built);
             }
-            out.push(' ');
-            out.push_str(key);
-            out.push_str("=\"");
-            out.push_str(&escape_attr(value));
-            out.push('"');
-        }
-        if VOID.contains(&name) {
-            out.push_str(" />");
-            return out.len() <= MAX_XPATH_XML_BYTES;
-        }
-        out.push('>');
-        for child in el.children() {
-            match ElementRef::wrap(child) {
-                Some(child_el) => {
-                    if !write_element(child_el, out, budget, depth + 1) {
-                        return false;
+            None => {
+                if let Some(text) = child.value().as_text() {
+                    budget.bytes = budget.bytes.saturating_add(text.text.len());
+                    if budget.bytes > MAX_XPATH_XML_BYTES {
+                        return None;
                     }
-                }
-                None => {
-                    if let Some(text) = child.value().as_text() {
-                        out.push_str(&escape_text(&text.text));
-                    }
+                    element.append_child(xdoc.create_text(&text.text));
                 }
             }
-            if out.len() > MAX_XPATH_XML_BYTES {
-                return false;
-            }
         }
-        out.push_str("</");
-        out.push_str(name);
-        out.push('>');
-        out.len() <= MAX_XPATH_XML_BYTES
     }
-
-    let document = parse_document(html);
-    let mut out = String::with_capacity(html.len().min(4 * 1024 * 1024).saturating_add(256));
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-    let mut budget = XmlWriteBudget { nodes: 0 };
-    if !write_element(document.root_element(), &mut out, &mut budget, 0) {
-        return String::new();
-    }
-    out
+    Some(element)
 }
 
-pub fn select_xpath_strings(html: &str, rule: &str) -> Vec<String> {
-    let (path, extractor) = split_xpath_axis(rule);
-    let xml = html_to_xml(html);
-    if xml.is_empty() {
+fn build_xpath_package_from_element(root: ElementRef<'_>) -> Option<sxd_document::Package> {
+    let package = sxd_document::Package::new();
+    let xdoc = package.as_document();
+    let mut budget = XmlWriteBudget { nodes: 0, bytes: 0 };
+    let built = build_xpath_element(xdoc, root, &mut budget, 0)?;
+    xdoc.root().append_child(built);
+    Some(package)
+}
+
+fn build_xpath_package(html: &str) -> Option<sxd_document::Package> {
+    let document = parse_document(html);
+    build_xpath_package_from_element(document.root_element())
+}
+
+fn evaluate_xpath_strings(
+    package: &sxd_document::Package,
+    path: &str,
+    extractor: Option<&str>,
+) -> Vec<String> {
+    let Some(evaluator) = cached_xpath(path) else {
         return Vec::new();
-    }
-    let package = match sxd_document::parser::parse(&xml) {
-        Ok(package) => package,
-        Err(_) => return Vec::new(),
     };
     let document = package.as_document();
     let context = sxd_xpath::Context::new();
-    let evaluator = match sxd_xpath::Factory::new().build(&path) {
-        Ok(Some(evaluator)) => evaluator,
-        _ => return Vec::new(),
-    };
     match evaluator.evaluate(&context, document.root()) {
         Ok(sxd_xpath::Value::Nodeset(nodes)) => {
             let mut out = Vec::new();
             for node in nodes.document_order() {
-                let value = if let Some(extractor) = extractor.as_deref() {
+                let value = if let Some(extractor) = extractor {
                     xpath_node_extract(&node, extractor)
                 } else {
                     Some(node.string_value())
@@ -2818,22 +2826,12 @@ pub fn select_xpath_strings(html: &str, rule: &str) -> Vec<String> {
     }
 }
 
-pub fn select_xpath_markup(html: &str, rule: &str) -> Vec<String> {
-    let (path, _) = split_xpath_axis(rule);
-    let xml = html_to_xml(html);
-    if xml.is_empty() {
+fn evaluate_xpath_markup(package: &sxd_document::Package, path: &str) -> Vec<String> {
+    let Some(evaluator) = cached_xpath(path) else {
         return Vec::new();
-    }
-    let package = match sxd_document::parser::parse(&xml) {
-        Ok(package) => package,
-        Err(_) => return Vec::new(),
     };
     let document = package.as_document();
     let context = sxd_xpath::Context::new();
-    let evaluator = match sxd_xpath::Factory::new().build(&path) {
-        Ok(Some(evaluator)) => evaluator,
-        _ => return Vec::new(),
-    };
     match evaluator.evaluate(&context, document.root()) {
         Ok(sxd_xpath::Value::Nodeset(nodes)) => nodes
             .document_order()
@@ -2847,6 +2845,38 @@ pub fn select_xpath_markup(html: &str, rule: &str) -> Vec<String> {
     }
 }
 
+pub fn select_xpath_strings(html: &str, rule: &str) -> Vec<String> {
+    let (path, extractor) = split_xpath_axis(rule);
+    let Some(package) = build_xpath_package(html) else {
+        return Vec::new();
+    };
+    evaluate_xpath_strings(&package, &path, extractor.as_deref())
+}
+
+pub fn select_xpath_strings_element(element: ElementRef<'_>, rule: &str) -> Vec<String> {
+    let (path, extractor) = split_xpath_axis(rule);
+    let Some(package) = build_xpath_package_from_element(element) else {
+        return Vec::new();
+    };
+    evaluate_xpath_strings(&package, &path, extractor.as_deref())
+}
+
+#[cfg(test)]
+pub fn select_xpath_markup(html: &str, rule: &str) -> Vec<String> {
+    let (path, _) = split_xpath_axis(rule);
+    let Some(package) = build_xpath_package(html) else {
+        return Vec::new();
+    };
+    evaluate_xpath_markup(&package, &path)
+}
+
+pub fn select_xpath_markup_in_document(doc: &Html, rule: &str) -> Vec<String> {
+    let (path, _) = split_xpath_axis(rule);
+    let Some(package) = build_xpath_package_from_element(doc.root_element()) else {
+        return Vec::new();
+    };
+    evaluate_xpath_markup(&package, &path)
+}
 fn xpath_node_extract(node: &sxd_xpath::nodeset::Node<'_>, extractor: &str) -> Option<String> {
     use sxd_xpath::nodeset::Node;
     match extractor.to_ascii_lowercase().as_str() {
@@ -3006,8 +3036,6 @@ mod tests {
 
     #[test]
     fn xpath_xml_conversion_aborts_on_excessive_depth_and_keeps_normal_documents() {
-        let normal = html_to_xml("<html><body><p>ok</p></body></html>");
-        assert!(normal.contains("<p>ok</p>"));
         assert_eq!(
             select_xpath_strings("<html><body><p>ok</p></body></html>", "//p/text()"),
             vec!["ok"]
@@ -3018,7 +3046,6 @@ mod tests {
             "<div>".repeat(MAX_XPATH_XML_DEPTH + 20),
             "</div>".repeat(MAX_XPATH_XML_DEPTH + 20)
         );
-        assert!(html_to_xml(&deep).is_empty());
         assert!(select_xpath_strings(&deep, "//div").is_empty());
         assert!(select_xpath_markup(&deep, "//div").is_empty());
     }
