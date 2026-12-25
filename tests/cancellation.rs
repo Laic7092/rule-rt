@@ -349,3 +349,72 @@ fn cancellation_propagates_from_toc_format_and_review_scripts() {
     assert!(matches!(error, Error::Cancelled), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn cancel_task_clears_only_that_tasks_pending_requests() {
+    use rule_rt::{TaskBroker, TaskHandle, TaskRequest, TaskResponse};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    let broker = Arc::new(TaskBroker::new());
+    let raw = json!({
+        "bookSourceName": "cancel-isolation",
+        "bookSourceUrl": "http://cancel-isolation.example",
+        "searchUrl": "/s?q={{key}}",
+        "ruleSearch": { "bookList": "div.book", "name": "a@text", "bookUrl": "a@href" }
+    })
+    .to_string();
+    let mut tasks = Vec::new();
+    for key in ["keep", "cancel"] {
+        let broker_for_task = broker.clone();
+        let raw = raw.clone();
+        let key = key.to_string();
+        tasks.push(
+            TaskHandle::spawn(broker.clone(), move || {
+                let engine =
+                    Engine::new(Config::default().with_host(broker_for_task.host_bridge()))?;
+                let source = engine.compile_json(&raw)?;
+                source.search(&key, 1)
+            })
+            .unwrap(),
+        );
+    }
+    let mut remaining = tasks.into_iter();
+    let keep_task = remaining.next().expect("keep task");
+    let cancel_task = remaining.next().expect("cancel task");
+    let keep_id = keep_task.task_id().to_string();
+    let cancel_id = cancel_task.task_id().to_string();
+    let mut keep_request = None;
+    let mut cancel_request = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (keep_request.is_none() || cancel_request.is_none()) && Instant::now() < deadline {
+        let Some(request) = broker.next_request_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        let TaskRequest::Http { task_id, .. } = &request else {
+            panic!("expected http task request");
+        };
+        if task_id == &keep_id {
+            keep_request = Some(request);
+        } else if task_id == &cancel_id {
+            cancel_request = Some(request);
+        }
+    }
+    assert!(cancel_request.is_some());
+    cancel_task.cancel();
+    assert!(cancel_task.wait().is_err());
+    assert!(broker
+        .next_request_timeout(Duration::from_millis(100))
+        .is_none());
+    let keep_request = keep_request.expect("keep task request");
+    let response = HttpResponse {
+        status: 200,
+        final_url: "http://cancel-isolation.example/s?q=keep".to_string(),
+        headers: HashMap::new(),
+        body: br#"<html><body><div class="book"><a href="/b">Kept</a></div></body></html>"#
+            .to_vec(),
+    };
+    assert!(keep_task.complete(keep_request.request_id(), TaskResponse::Http { response }));
+    let books = keep_task.wait().unwrap();
+    assert_eq!(books[0].name, "Kept");
+}

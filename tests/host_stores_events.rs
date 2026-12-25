@@ -400,3 +400,55 @@ fn source_header_proxy_is_internal_and_conflicting_proxy_options_fail() {
         "{error}"
     );
 }
+
+#[test]
+fn cookie_store_enforces_domain_path_and_secure_scope() {
+    let store = MemoryCookieStore::new();
+    store.set_cookie("https://example.com/app/page", "sid=1; Path=/; Secure");
+    store.set_cookie("https://example.com/app/page", "theme=dark; Path=/app");
+    store.set_cookie(
+        "https://sub.example.com/",
+        "shared=yes; Domain=.example.com; Path=/",
+    );
+    // A cookie whose domain does not cover the request URL is rejected.
+    store.set_cookie("https://evil.com/", "forged=1; Domain=.example.com; Path=/");
+
+    assert_eq!(
+        store.cookie_header("https://example.com/app/page"),
+        "theme=dark; shared=yes; sid=1"
+    );
+    assert_eq!(
+        store.cookie_header("https://sub.example.com/app/other"),
+        "shared=yes"
+    );
+    assert_eq!(
+        store.cookie_header("https://example.com/other"),
+        "shared=yes; sid=1"
+    );
+    assert_eq!(
+        store.cookie_header("http://example.com/app/page"),
+        "theme=dark; shared=yes"
+    );
+    assert_eq!(
+        store.cookie_header("https://other.example.com/"),
+        "shared=yes"
+    );
+    assert!(!store.cookie_header("https://evil.com/").contains("forged="));
+
+    // Replacing the same name/domain/path updates the value.
+    store.set_cookie("https://example.com/app/page", "theme=light; Path=/app");
+    assert!(store
+        .cookie_header("https://example.com/app/page")
+        .starts_with("theme=light;"));
+    // Max-Age=0 removes it.
+    store.set_cookie(
+        "https://example.com/app/page",
+        "theme=; Max-Age=0; Path=/app",
+    );
+    assert!(!store
+        .cookie_header("https://example.com/app/page")
+        .contains("theme="));
+    // Clearing removes cookies matching the URL host.
+    store.clear_cookies("https://example.com/");
+    assert_eq!(store.cookie_header("https://example.com/app/page"), "");
+}

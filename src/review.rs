@@ -6,6 +6,7 @@ use url::Url;
 use crate::compile::{CompiledSource, ReviewPlan};
 use crate::dom::{Item, ParsedBody};
 use crate::error::{Error, Result};
+use crate::pipeline::{body_root_item, item_to_body};
 use crate::rule::{render_url_rule, RulePlan};
 use crate::spec::{
     Book, Chapter, ReviewDetailPage, ReviewItem, ReviewPageLocals, ReviewRule, ReviewSummary,
@@ -597,23 +598,6 @@ impl CompiledSource {
         let target = self.resolve_url_string(&base, &rendered);
         let fetched = self.fetch_url(&target, &base, &vars)?;
         Ok((target, fetched))
-    }
-}
-
-fn body_root_item(body: &ParsedBody) -> Item<'_> {
-    match body {
-        ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-        ParsedBody::Json(value) => Item::Json(value),
-        ParsedBody::Text(text) => Item::Text(std::borrow::Cow::Borrowed(text.as_str())),
-    }
-}
-
-fn item_to_body(item: &Item<'_>) -> ParsedBody {
-    match item {
-        Item::Element(element) => ParsedBody::parse(&crate::dom::outer_html(element)),
-        Item::Json(value) => ParsedBody::Json((*value).clone()),
-        Item::OwnedJson(value) => ParsedBody::Json(value.clone()),
-        Item::Markup(markup) | Item::Text(markup) => ParsedBody::parse(markup),
     }
 }
 

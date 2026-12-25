@@ -4,13 +4,14 @@ use std::time::Duration;
 
 use url::Url;
 
-use crate::compile::{compile_source, CompiledSource};
+use crate::compile::{compile_source, CompiledSource, ContentPlan};
 use crate::dom::{Item, ParsedBody};
 use crate::error::{Error, Result};
 use crate::host::BrowserRequest;
 use crate::host::HostBridge;
 use crate::http::{Fetched, FetchedBytes, RequestOptions};
 use crate::js::{JsConfig, JsInput};
+use crate::pipeline::{body_root_item, extract_media_resources};
 use crate::request::{base_origin_string, encode_form_body_for_charset, encode_url_query, UrlSpec};
 use crate::rule::{render_url_rule, RulePlan};
 use crate::spec::{
@@ -20,6 +21,7 @@ use crate::spec::{
 const DEFAULT_MAX_TOC_PAGES: usize = 40;
 const DEFAULT_MAX_CONTENT_PAGES: usize = 10;
 const DEFAULT_THREAD_COUNT: usize = 32;
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 struct ParsedTocPage {
     chapters: Vec<Chapter>,
@@ -39,6 +41,8 @@ pub struct Config {
     pub max_content_pages: usize,
     /// Worker count for bounded concurrent operations such as multi-URL TOC pages.
     pub thread_count: usize,
+    /// Maximum decoded response body size; `None` disables the limit.
+    pub max_response_bytes: Option<usize>,
     /// Resource limits for the embedded JavaScript runtime.
     pub js: JsConfig,
 }
@@ -52,6 +56,7 @@ impl Default for Config {
             max_toc_pages: DEFAULT_MAX_TOC_PAGES,
             max_content_pages: DEFAULT_MAX_CONTENT_PAGES,
             thread_count: DEFAULT_THREAD_COUNT,
+            max_response_bytes: Some(DEFAULT_MAX_RESPONSE_BYTES),
             js: JsConfig::default(),
         }
     }
@@ -71,6 +76,18 @@ impl Config {
 
     pub fn with_thread_count(mut self, thread_count: usize) -> Self {
         self.thread_count = thread_count.max(1);
+        self
+    }
+
+    /// Override the maximum accepted decoded HTTP response body size.
+    pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = Some(max_response_bytes);
+        self
+    }
+
+    /// Disable the HTTP response body size limit.
+    pub fn without_max_response_bytes(mut self) -> Self {
+        self.max_response_bytes = None;
         self
     }
 
@@ -174,6 +191,7 @@ impl Engine {
             self.config.max_toc_pages,
             self.config.max_content_pages,
             self.config.thread_count,
+            self.config.max_response_bytes,
             self.config.js.clone(),
         )
     }
@@ -193,6 +211,7 @@ impl Engine {
             self.config.proxy.as_deref(),
             self.config.host.clone(),
             self.config.max_content_pages,
+            self.config.max_response_bytes,
             self.config.js.clone(),
         )
     }
@@ -349,6 +368,7 @@ impl CompiledSource {
                     ..Default::default()
                 },
                 false,
+                self.http.max_response_bytes(),
             )?;
             crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
@@ -1053,44 +1073,22 @@ impl CompiledSource {
                 first_page_body = Some(fetched.body.clone());
                 first_page_base = Some(fetched.final_url.clone());
             }
-            let field_base = self.field_base(&fetched.final_url);
-            // Upstream only uses `contentRule.sourceRegex` to sniff/short-circuit a
-            // WebView response; normal HTTP content parsing uses the response body
-            // as-is. Extracting just the regex match here would truncate the HTML
-            // to the opening tag (for example `<div id="txt"`).
-            let body = &self.parse_content_body(&fetched.body, &field_base, &mut vars)?;
-            let mut text = self
-                .eval_on_body(&content_rule, body, &field_base, &mut vars)?
-                .unwrap_or_default();
-            text = self.apply_image_rules(plan, &text, field_base.as_str(), &vars)?;
-            if !text.is_empty() && self.source.source_type() != 0 {
-                let kind = MediaKind::from_source_type(self.source.source_type());
-                let referer = field_base.to_string();
-                let resources = extract_media_resources(
-                    &text,
-                    kind,
-                    &field_base,
-                    &self.http,
-                    &referer,
-                    Some(chapter.title.clone()),
-                );
-                for resource in resources {
-                    if !media
-                        .iter()
-                        .any(|existing: &MediaResource| existing.url == resource.url)
-                    {
-                        media.push(resource);
-                    }
-                }
-            }
-            if title.is_none() {
-                title = self.eval_on_body(&plan.title, body, &field_base, &mut vars)?;
-            }
+            let (body, field_base, text) = self.evaluate_content_page(
+                plan,
+                &content_rule,
+                chapter,
+                &fetched,
+                &mut vars,
+                &mut media,
+            )?;
             if !text.is_empty() {
                 texts.push(text);
             }
+            if title.is_none() {
+                title = self.eval_on_body(&plan.title, &body, &field_base, &mut vars)?;
+            }
             let raw_next =
-                self.eval_on_body_list(&plan.next_content_url, body, &field_base, &mut vars)?;
+                self.eval_on_body_list(&plan.next_content_url, &body, &field_base, &mut vars)?;
             let mut next_urls: Vec<String> = Vec::new();
             for raw in raw_next {
                 for line in raw.lines() {
@@ -1158,32 +1156,14 @@ impl CompiledSource {
                     &self.source.book_source_url,
                     Some(page as i32 + 2 + extra_index as i32),
                 );
-                let extra_base = self.field_base(&fetched.final_url);
-                let extra_body = &self.parse_content_body(&fetched.body, &extra_base, &mut vars)?;
-                let mut extra = self
-                    .eval_on_body(&content_rule, extra_body, &extra_base, &mut vars)?
-                    .unwrap_or_default();
-                extra = self.apply_image_rules(plan, &extra, extra_base.as_str(), &vars)?;
-                if !extra.is_empty() && self.source.source_type() != 0 {
-                    let kind = MediaKind::from_source_type(self.source.source_type());
-                    let referer = extra_base.to_string();
-                    let resources = extract_media_resources(
-                        &extra,
-                        kind,
-                        &extra_base,
-                        &self.http,
-                        &referer,
-                        Some(chapter.title.clone()),
-                    );
-                    for resource in resources {
-                        if !media
-                            .iter()
-                            .any(|existing: &MediaResource| existing.url == resource.url)
-                        {
-                            media.push(resource);
-                        }
-                    }
-                }
+                let (_, _, extra) = self.evaluate_content_page(
+                    plan,
+                    &content_rule,
+                    chapter,
+                    &fetched,
+                    &mut vars,
+                    &mut media,
+                )?;
                 if !extra.is_empty() {
                     texts.push(extra);
                 }
@@ -1387,7 +1367,10 @@ impl CompiledSource {
         let spec = UrlSpec::parse(url.trim());
         let mut resolved = self.resolve_url_string(&self.source_base, &spec.url);
         if let Some(rest) = resolved.strip_prefix("data:") {
-            return decode_data_uri(&resolved, rest);
+            let fetched = decode_data_uri(&resolved, rest)?;
+            self.http
+                .enforce_body_limit(&fetched.final_url, fetched.body.len())?;
+            return Ok(fetched);
         }
         resolved = encode_url_query(&resolved, spec.charset.as_deref());
         let method = spec.method.clone().unwrap_or_else(|| "GET".to_string());
@@ -1425,6 +1408,7 @@ impl CompiledSource {
                     ..Default::default()
                 },
                 false,
+                self.http.max_response_bytes(),
             )?;
             crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
@@ -1435,9 +1419,11 @@ impl CompiledSource {
             for cookie in &response.cookies {
                 self.http.cookie_set(&final_url, cookie);
             }
+            let body = response.html.into_bytes();
+            self.http.enforce_body_limit(&final_url, body.len())?;
             return Ok(FetchedBytes {
                 final_url,
-                body: response.html.into_bytes(),
+                body,
                 status: if response.status == 0 {
                     200
                 } else {
@@ -1576,6 +1562,44 @@ impl CompiledSource {
             .eval_string(item, base_url, vars)?
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()))
+    }
+
+    fn evaluate_content_page(
+        &self,
+        plan: &ContentPlan,
+        content_rule: &Option<RulePlan>,
+        chapter: &Chapter,
+        fetched: &Fetched,
+        vars: &mut HashMap<String, String>,
+        media: &mut Vec<MediaResource>,
+    ) -> Result<(ParsedBody, Url, String)> {
+        let field_base = self.field_base(&fetched.final_url);
+        let body = self.parse_content_body(&fetched.body, &field_base, vars)?;
+        let mut text = self
+            .eval_on_body(content_rule, &body, &field_base, vars)?
+            .unwrap_or_default();
+        text = self.apply_image_rules(plan, &text, field_base.as_str(), vars)?;
+        if !text.is_empty() && self.source.source_type() != 0 {
+            let kind = MediaKind::from_source_type(self.source.source_type());
+            let referer = field_base.to_string();
+            let resources = extract_media_resources(
+                &text,
+                kind,
+                &field_base,
+                &self.http,
+                &referer,
+                Some(chapter.title.clone()),
+            );
+            for resource in resources {
+                if !media
+                    .iter()
+                    .any(|existing: &MediaResource| existing.url == resource.url)
+                {
+                    media.push(resource);
+                }
+            }
+        }
+        Ok((body, field_base, text))
     }
 
     fn parse_content_body(
@@ -1733,14 +1757,6 @@ fn ensure_book_source_type(source: &crate::spec::BookSource, _text_only: bool) -
     Ok(())
 }
 
-fn body_root_item(body: &ParsedBody) -> Item<'_> {
-    match body {
-        ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-        ParsedBody::Json(value) => Item::Json(value),
-        ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
-    }
-}
-
 fn truthy(value: &str) -> bool {
     let value = value.trim();
     !value.is_empty()
@@ -1782,105 +1798,6 @@ fn decode_data_uri(full: &str, rest: &str) -> Result<FetchedBytes> {
     })
 }
 
-fn extract_media_resources(
-    text: &str,
-    kind: MediaKind,
-    base: &Url,
-    http: &crate::http::HttpSession,
-    referer: &str,
-    title: Option<String>,
-) -> Vec<MediaResource> {
-    let mut urls = Vec::new();
-    let doc = crate::dom::parse_fragment(text);
-    let attr_names: &[&str] = match kind {
-        MediaKind::Image => &[
-            "src",
-            "data-src",
-            "data-original",
-            "data-url",
-            "data-lazy-src",
-        ],
-        MediaKind::Audio | MediaKind::Video => &["src", "href", "data-src", "data-url"],
-        _ => &[],
-    };
-    if !attr_names.is_empty() {
-        for selector in ["img", "audio", "video", "source", "a"] {
-            let Ok(selector) = scraper::Selector::parse(selector) else {
-                continue;
-            };
-            for element in doc.select(&selector) {
-                for attr in attr_names {
-                    if let Some(value) = element.value().attr(attr) {
-                        if looks_like_media_url(value, kind) {
-                            push_media_url(&mut urls, base, value);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if urls.is_empty() {
-        // URL extraction from plain text/JSON and fallback for direct URL rules.
-        let mut idx = 0usize;
-        while let Some(rel) = text[idx..].find("http") {
-            let start = idx + rel;
-            if text[start..].starts_with("http://") || text[start..].starts_with("https://") {
-                let end = text[start..]
-                    .find(|ch: char| {
-                        ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ')' | ']')
-                    })
-                    .map(|offset| start + offset)
-                    .unwrap_or(text.len());
-                push_media_url(&mut urls, base, &text[start..end]);
-                idx = end.max(start + 4);
-            } else {
-                idx = start + 4;
-            }
-        }
-        for line in text.lines() {
-            let line = line
-                .trim()
-                .trim_matches(|ch| matches!(ch, '"' | '\'' | ',' | ']' | '['));
-            if looks_like_media_url(line, kind) && !line.chars().any(char::is_whitespace) {
-                push_media_url(&mut urls, base, line);
-            }
-        }
-    }
-    urls.into_iter()
-        .map(|url| MediaResource {
-            headers: http.request_headers_for(&url),
-            referer: (!referer.trim().is_empty()).then(|| referer.to_string()),
-            url,
-            kind,
-            title: title.clone(),
-            mime_type: None,
-        })
-        .collect()
-}
-
-fn push_media_url(urls: &mut Vec<String>, base: &Url, raw: &str) {
-    if let Some(resolved) = normalize_media_url(base, raw) {
-        if !urls.contains(&resolved) {
-            urls.push(resolved);
-        }
-    }
-}
-
-fn normalize_media_url(base: &Url, raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.starts_with("javascript:") {
-        return None;
-    }
-    if Url::parse(raw).is_ok() || raw.starts_with("data:") {
-        return Some(raw.to_string());
-    }
-    Some(
-        base.join(raw)
-            .map(|url| url.to_string())
-            .unwrap_or_else(|_| raw.to_string()),
-    )
-}
-
 fn img_tag_re() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| regex::Regex::new(r"(?is)<img\b[^>]*>").expect("valid img regex"))
@@ -1901,30 +1818,4 @@ fn img_style_re() -> &'static regex::Regex {
     RE.get_or_init(|| {
         regex::Regex::new(r#"(?is)\bstyle\s*=\s*("[^"]*"|'[^']*')"#).expect("valid img style regex")
     })
-}
-
-fn looks_like_media_url(value: &str, kind: MediaKind) -> bool {
-    let value = value.trim();
-    if value.is_empty() || value.starts_with('#') || value.starts_with("javascript:") {
-        return false;
-    }
-    if value.starts_with("data:") {
-        return match kind {
-            MediaKind::Image => value.starts_with("data:image/"),
-            MediaKind::Audio => value.starts_with("data:audio/"),
-            MediaKind::Video => value.starts_with("data:video/"),
-            _ => false,
-        };
-    }
-    if value.contains(char::is_whitespace) {
-        return false;
-    }
-    if Url::parse(value).is_ok() {
-        return true;
-    }
-    if value.starts_with('/') || value.starts_with("//") || value.starts_with("./") {
-        return true;
-    }
-    matches!(kind, MediaKind::Image | MediaKind::Audio | MediaKind::Video)
-        && (value.contains('/') || value.contains('.'))
 }

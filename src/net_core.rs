@@ -11,6 +11,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 
 pub(crate) const MAX_RETRIES: u32 = 10;
+pub(crate) const MAX_REDIRECTS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompressionAction {
@@ -49,8 +50,25 @@ pub(crate) fn explicit_timeout_ms(ms: Option<u64>) -> Option<Duration> {
         .map(|value| Duration::from_millis(value.min(i32::MAX as u64)))
 }
 
+/// Returns the configured limit when a body of `len` bytes exceeds it.
+pub(crate) fn exceeds_body_limit(len: usize, limit: Option<usize>) -> Option<usize> {
+    limit.filter(|limit| len > *limit)
+}
+
+pub(crate) fn body_too_large_message(limit: usize) -> String {
+    format!("response body exceeds limit of {limit} bytes")
+}
+
 pub(crate) fn effective_timeout(default: Duration, ms: Option<u64>) -> Duration {
     explicit_timeout_ms(ms).unwrap_or(default)
+}
+
+/// Remaining time in a request-wide timeout budget. `None` means the budget
+/// is exhausted; retry waits and attempts share this single budget.
+pub(crate) fn remaining_timeout_budget(timeout: Duration, elapsed: Duration) -> Option<Duration> {
+    timeout
+        .checked_sub(elapsed)
+        .filter(|remaining| !remaining.is_zero())
 }
 
 pub(crate) fn has_header(headers: &HashMap<String, String>, needle: &str) -> bool {
@@ -126,6 +144,55 @@ pub(crate) fn insert_cookie_if_absent(headers: &mut HashMap<String, String>, coo
         return;
     }
     headers.insert("Cookie".to_string(), cookie.to_string());
+}
+
+/// Domain matching for cookies. Host-only cookies require an exact host;
+/// domain cookies also match subdomains on a label boundary.
+pub(crate) fn cookie_domain_matches(request_host: &str, domain: &str, host_only: bool) -> bool {
+    let request_host = request_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let domain = domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if request_host.is_empty() || domain.is_empty() {
+        return false;
+    }
+    if request_host == domain {
+        return true;
+    }
+    !host_only
+        && request_host.len() > domain.len()
+        && request_host.ends_with(&domain)
+        && request_host.as_bytes()[request_host.len() - domain.len() - 1] == b'.'
+}
+
+/// RFC 6265-style path matching with a segment boundary.
+pub(crate) fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
+    if cookie_path.is_empty() {
+        return false;
+    }
+    if request_path == cookie_path {
+        return true;
+    }
+    if !request_path.starts_with(cookie_path) {
+        return false;
+    }
+    cookie_path.ends_with('/') || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+}
+
+/// RFC 6265 default-path algorithm for a request URL path.
+pub(crate) fn default_cookie_path(request_path: &str) -> String {
+    if !request_path.starts_with('/') {
+        return "/".to_string();
+    }
+    match request_path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(index) => request_path[..index].to_string(),
+    }
 }
 
 /// Combines duplicate `Set-Cookie` headers with newlines and keeps the last
@@ -231,19 +298,52 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<String> {
     (!charset.is_empty()).then_some(charset)
 }
 
-pub(crate) fn decode_deflate_body(bytes: &[u8]) -> Result<Vec<u8>> {
-    use flate2::read::{DeflateDecoder, ZlibDecoder};
+enum DeflateAttempt {
+    Decoded(Vec<u8>),
+    Invalid(String),
+    TooLarge(usize),
+}
+
+fn read_deflate_attempt(reader: impl std::io::Read, limit: Option<usize>) -> DeflateAttempt {
     use std::io::Read;
 
+    let probe = limit.map(|limit| u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1));
     let mut out = Vec::new();
-    if ZlibDecoder::new(bytes).read_to_end(&mut out).is_ok() {
-        return Ok(out);
+    let result = match probe {
+        Some(probe) => reader.take(probe).read_to_end(&mut out),
+        None => {
+            let mut reader = reader;
+            reader.read_to_end(&mut out)
+        }
+    };
+    match result {
+        Ok(_) => {
+            if let Some(limit) = exceeds_body_limit(out.len(), limit) {
+                DeflateAttempt::TooLarge(limit)
+            } else {
+                DeflateAttempt::Decoded(out)
+            }
+        }
+        Err(error) => DeflateAttempt::Invalid(error.to_string()),
     }
-    out.clear();
-    DeflateDecoder::new(bytes)
-        .read_to_end(&mut out)
-        .map_err(|error| Error::Http(format!("read deflate body: {error}")))?;
-    Ok(out)
+}
+
+pub(crate) fn decode_deflate_body_with_limit(
+    bytes: &[u8],
+    limit: Option<usize>,
+) -> Result<Vec<u8>> {
+    use flate2::read::{DeflateDecoder, ZlibDecoder};
+
+    match read_deflate_attempt(ZlibDecoder::new(bytes), limit) {
+        DeflateAttempt::Decoded(out) => return Ok(out),
+        DeflateAttempt::TooLarge(limit) => return Err(Error::Http(body_too_large_message(limit))),
+        DeflateAttempt::Invalid(_) => {}
+    }
+    match read_deflate_attempt(DeflateDecoder::new(bytes), limit) {
+        DeflateAttempt::Decoded(out) => Ok(out),
+        DeflateAttempt::TooLarge(limit) => Err(Error::Http(body_too_large_message(limit))),
+        DeflateAttempt::Invalid(error) => Err(Error::Http(format!("read deflate body: {error}"))),
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +365,7 @@ mod tests {
         assert_eq!(resolve_retry_count("POST", None), 0);
         assert_eq!(resolve_retry_count("GET", Some(0)), 0);
         assert_eq!(resolve_retry_count("GET", Some(50)), MAX_RETRIES as usize);
+        assert_eq!(MAX_REDIRECTS, 10);
 
         assert!(is_retryable_status(408));
         assert!(is_retryable_status(425));
@@ -291,6 +392,18 @@ mod tests {
         );
         assert_eq!(explicit_timeout_ms(Some(0)), None);
         assert_eq!(explicit_timeout_ms(Some(1)), Some(Duration::from_millis(1)));
+        assert_eq!(
+            remaining_timeout_budget(Duration::from_millis(500), Duration::from_millis(100)),
+            Some(Duration::from_millis(400))
+        );
+        assert_eq!(
+            remaining_timeout_budget(Duration::from_millis(500), Duration::from_millis(500)),
+            None
+        );
+        assert_eq!(
+            remaining_timeout_budget(Duration::from_millis(500), Duration::from_millis(900)),
+            None
+        );
     }
 
     #[test]
@@ -423,6 +536,14 @@ mod tests {
     }
 
     #[test]
+    fn body_size_limit_is_optional_and_inclusive() {
+        assert_eq!(exceeds_body_limit(10, None), None);
+        assert_eq!(exceeds_body_limit(10, Some(10)), None);
+        assert_eq!(exceeds_body_limit(11, Some(10)), Some(10));
+        assert!(body_too_large_message(10).contains("10"));
+    }
+
+    #[test]
     fn deflate_decoder_handles_zlib_and_raw_streams_and_errors() {
         use flate2::write::{DeflateEncoder, ZlibEncoder};
         use flate2::Compression;
@@ -432,13 +553,164 @@ mod tests {
         let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
         zlib.write_all(payload).unwrap();
         let zlib = zlib.finish().unwrap();
-        assert_eq!(decode_deflate_body(&zlib).unwrap(), payload);
+        assert_eq!(
+            decode_deflate_body_with_limit(&zlib, None).unwrap(),
+            payload
+        );
 
         let mut raw = DeflateEncoder::new(Vec::new(), Compression::default());
         raw.write_all(payload).unwrap();
         let raw = raw.finish().unwrap();
-        assert_eq!(decode_deflate_body(&raw).unwrap(), payload);
+        assert_eq!(decode_deflate_body_with_limit(&raw, None).unwrap(), payload);
 
-        assert!(decode_deflate_body(b"not deflate").is_err());
+        assert!(decode_deflate_body_with_limit(b"not deflate", None).is_err());
+
+        let limited = decode_deflate_body_with_limit(&zlib, Some(payload.len() - 1)).unwrap_err();
+        assert!(limited.to_string().contains("exceeds limit"), "{limited}");
+        assert_eq!(
+            decode_deflate_body_with_limit(&zlib, Some(payload.len())).unwrap(),
+            payload
+        );
+    }
+
+    fn next_rand(state: &mut u64) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state >> 16) as u32
+    }
+
+    #[test]
+    fn property_decoders_never_panic_on_arbitrary_input() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for _ in 0..1000 {
+            let len = (next_rand(&mut seed) % 96) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| next_rand(&mut seed) as u8).collect();
+            let content_type = match next_rand(&mut seed) % 4 {
+                0 => None,
+                1 => Some("text/html; charset=gbk"),
+                2 => Some("application/xml; charset=utf-16"),
+                _ => Some("text/plain"),
+            };
+            let forced = match next_rand(&mut seed) % 3 {
+                0 => None,
+                1 => Some("gb18030"),
+                _ => Some("utf-8"),
+            };
+            let first = decode_body(&bytes, content_type, forced);
+            let second = decode_body(&bytes, content_type, forced);
+            assert_eq!(first, second);
+            let _ = decode_deflate_body_with_limit(&bytes, Some(64));
+            let _ = decode_deflate_body_with_limit(&bytes, None);
+        }
+    }
+
+    #[test]
+    fn property_compression_decision_is_deterministic() {
+        let cases = [
+            (false, Some("gzip")),
+            (false, None),
+            (true, None),
+            (true, Some("identity")),
+            (true, Some("gzip")),
+            (true, Some("BR, gzip")),
+            (true, Some("deflate")),
+            (true, Some("gzip, deflate")),
+            (true, Some("unknown, br")),
+        ];
+        for (transparent, encoding) in cases {
+            let action = compression_action(transparent, encoding);
+            assert_eq!(action, compression_action(transparent, encoding));
+            if !transparent {
+                assert_eq!(action, CompressionAction::Raw);
+            }
+            let lower = encoding.unwrap_or("").to_ascii_lowercase();
+            if !transparent && !lower.is_empty() {
+                assert_eq!(action, CompressionAction::Raw);
+            }
+            if transparent && lower.split(',').any(|part| part.trim() == "deflate") {
+                assert_eq!(action, CompressionAction::Deflate);
+            }
+        }
+    }
+
+    #[test]
+    fn property_header_layers_always_respect_override_order() {
+        let mut seed = 0xF00D_BEEF_1234_5678u64;
+        let names = ["A", "B", "Cookie", "Range"];
+        for _ in 0..300 {
+            let mut make = || {
+                let mut map = HashMap::new();
+                for name in names {
+                    if next_rand(&mut seed).is_multiple_of(2) {
+                        map.insert(name.to_string(), format!("v{}", next_rand(&mut seed) % 10));
+                    }
+                }
+                map
+            };
+            let base = make();
+            let dynamic = make();
+            let login = make();
+            let request = make();
+            let merged = merge_header_layers(&base, &dynamic, &login, &request);
+            for (name, value) in &base {
+                assert!(merged.contains_key(name));
+                if !dynamic.contains_key(name)
+                    && !login.contains_key(name)
+                    && !request.contains_key(name)
+                {
+                    assert_eq!(merged.get(name), Some(value));
+                }
+            }
+            for (name, value) in &request {
+                assert_eq!(merged.get(name), Some(value));
+            }
+            for (name, value) in &login {
+                if !request.contains_key(name) {
+                    assert_eq!(merged.get(name), Some(value));
+                }
+            }
+            if let Some(cookie) = request.get("Cookie") {
+                let mut copy = merged.clone();
+                insert_cookie_if_absent(&mut copy, "store=1");
+                assert_eq!(copy.get("Cookie"), Some(cookie));
+            }
+        }
+    }
+
+    #[test]
+    fn cookie_domain_path_and_default_path_follow_boundaries() {
+        assert!(cookie_domain_matches("example.com", "example.com", true));
+        assert!(!cookie_domain_matches(
+            "sub.example.com",
+            "example.com",
+            true
+        ));
+        assert!(cookie_domain_matches(
+            "sub.example.com",
+            ".example.com",
+            false
+        ));
+        assert!(!cookie_domain_matches(
+            "badexample.com",
+            "example.com",
+            false
+        ));
+        assert!(!cookie_domain_matches(
+            "example.com.evil",
+            "example.com",
+            false
+        ));
+        assert!(!cookie_domain_matches("", "example.com", false));
+        assert!(cookie_path_matches("/a/b", "/a"));
+        assert!(cookie_path_matches("/a", "/a"));
+        assert!(cookie_path_matches("/a/b", "/"));
+        assert!(cookie_path_matches("/a/b", "/a/"));
+        assert!(!cookie_path_matches("/ab", "/a"));
+        assert!(!cookie_path_matches("/", "/a"));
+        assert_eq!(default_cookie_path("/a/b/c"), "/a/b");
+        assert_eq!(default_cookie_path("/a"), "/");
+        assert_eq!(default_cookie_path("/"), "/");
+        assert_eq!(default_cookie_path("relative"), "/");
     }
 }

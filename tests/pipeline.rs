@@ -807,3 +807,208 @@ fn js_timeout_interrupts_scripts_that_sleep_in_a_loop() {
     assert!(result.is_err(), "{result:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
+
+fn large_response_source(port: u16) -> String {
+    format!(
+        r##"{{
+        "bookSourceName": "large-response",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/large",
+        "ruleSearch": {{
+            "bookList": "div.book",
+            "name": "a.name@text",
+            "bookUrl": "a.name@href"
+        }}
+    }}"##
+    )
+}
+
+#[test]
+fn oversized_content_length_response_is_rejected() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = format!(
+        r#"<html><body><div class="book"><a class="name" href="/b">Big</a></div><!--{} --></body></html>"#,
+        "x".repeat(2048)
+    );
+    let server_body = body.clone();
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                server_body.len(),
+                server_body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let raw = large_response_source(port);
+    let source = Engine::new(Config::default().with_max_response_bytes(256))
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let error = source.search("x", 1).unwrap_err();
+    assert!(matches!(error, rule_rt::Error::Http(_)), "{error:?}");
+    assert!(error.to_string().contains("exceeds limit"), "{error}");
+    drop(handle);
+}
+
+#[test]
+fn oversized_streaming_response_is_rejected_even_without_content_length() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = format!(
+        r#"<html><body><div class="book"><a class="name" href="/b">Big</a></div><!--{} --></body></html>"#,
+        "x".repeat(4096)
+    );
+    let server_body = body.clone();
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n{}",
+                server_body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let raw = large_response_source(port);
+    let source = Engine::new(Config::default().with_max_response_bytes(256))
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let error = source.search("x", 1).unwrap_err();
+    assert!(matches!(error, rule_rt::Error::Http(_)), "{error:?}");
+    assert!(error.to_string().contains("exceeds limit"), "{error}");
+    drop(handle);
+
+    // Raising the limit allows the same page to parse normally.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_body = body.clone();
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n{}",
+                server_body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let raw = large_response_source(port);
+    let source = Engine::new(Config::default().with_max_response_bytes(8192))
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let books = source.search("x", 1).unwrap();
+    assert_eq!(books[0].name, "Big");
+    drop(handle);
+}
+
+#[test]
+fn streaming_read_checks_cancellation_between_chunks() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _server = thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            if stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n",
+                )
+                .is_err()
+            {
+                continue;
+            }
+            for _ in 0..100 {
+                if stream.write_all(b"<div></div>").is_err() || stream.flush().is_err() {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    });
+    let raw = format!(
+        r##"{{
+        "bookSourceName": "stream-cancel",
+        "bookSourceUrl": "http://127.0.0.1:{port}",
+        "searchUrl": "/stream",
+        "ruleSearch": {{
+            "bookList": "div",
+            "name": "text"
+        }}
+    }}"##
+    );
+    let source = Engine::new(Config::default())
+        .unwrap()
+        .compile_json(&raw)
+        .unwrap();
+    let cancellation = source.cancellation();
+    let trigger = std::thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(120));
+        cancellation.cancel();
+    });
+    let started = std::time::Instant::now();
+    let error = source.search("x", 1).unwrap_err();
+    assert!(matches!(error, rule_rt::Error::Cancelled), "{error:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1200),
+        "cancellation took {:?}",
+        started.elapsed()
+    );
+    trigger.join().unwrap();
+}
+
+#[test]
+fn timeout_is_a_total_budget_shared_by_attempts_and_retry_waits() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct AlwaysBusy {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl rule_rt::HttpTransport for AlwaysBusy {
+        fn send(&self, request: rule_rt::HttpRequest) -> rule_rt::Result<rule_rt::HttpResponse> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(rule_rt::HttpResponse {
+                status: 503,
+                final_url: request.url,
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+        }
+    }
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let transport = Arc::new(AlwaysBusy {
+        attempts: attempts.clone(),
+    });
+    let mut config =
+        Config::default().with_host(rule_rt::HostBridge::new().with_transport(transport));
+    config.timeout = std::time::Duration::from_millis(250);
+    let raw = r##"{
+        "bookSourceName": "timeout-budget",
+        "bookSourceUrl": "http://budget.test",
+        "searchUrl": "/search",
+        "ruleSearch": { "bookList": "div.book", "name": "a@text" }
+    }"##;
+    let source = Engine::new(config).unwrap().compile_json(raw).unwrap();
+    let started = std::time::Instant::now();
+    let error = source.search("x", 1).unwrap_err();
+    assert!(matches!(error, rule_rt::Error::Timeout { .. }), "{error:?}");
+    assert_eq!(error.code(), "timeout");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() < std::time::Duration::from_millis(450));
+}

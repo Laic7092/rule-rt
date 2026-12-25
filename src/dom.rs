@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
@@ -6,136 +8,17 @@ use scraper::{ElementRef, Html, Node, Selector};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::parse_core::{
+    append_normalised_whitespace, escape_html_attr, escape_html_text, is_jsoup_block,
+    is_void_element, last_char_is_whitespace, normalise_jsoup_whitespace,
+    preprocess_legacy_self_closing, should_collapse_attribute,
+};
+
 #[derive(Debug)]
 pub enum ParsedBody {
     Html(Html),
     Json(Value),
     Text(String),
-}
-
-fn find_tag_end(input: &str, start: usize) -> Option<usize> {
-    let bytes = input.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = start;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if let Some(active) = quote {
-            if byte == active {
-                quote = None;
-            }
-        } else if byte == b'"' || byte == b'\'' {
-            quote = Some(byte);
-        } else if byte == b'>' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_ascii_case_insensitive(haystack: &str, start: usize, needle: &str) -> Option<usize> {
-    let haystack_bytes = haystack.as_bytes();
-    let needle_bytes = needle.as_bytes();
-    if needle_bytes.is_empty() || start >= haystack_bytes.len() {
-        return None;
-    }
-    let mut i = start;
-    while i + needle_bytes.len() <= haystack_bytes.len() {
-        if haystack_bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Jsoup accepts XML-style self-closing syntax on ordinary HTML elements.
-/// html5ever ignores the slash on non-void tags, so expand those tags before
-/// parsing to preserve Jsoup's direct-text and sibling semantics.
-fn preprocess_legacy_self_closing(input: &str) -> Cow<'_, str> {
-    const VOID: &[&str] = &[
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-        "source", "track", "wbr",
-    ];
-    if !input.contains("/>") {
-        return Cow::Borrowed(input);
-    }
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len() + 64);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"<!--") {
-            let end = input[i + 4..]
-                .find("-->")
-                .map(|offset| i + 4 + offset + 3)
-                .unwrap_or(bytes.len());
-            out.push_str(&input[i..end]);
-            i = end;
-            continue;
-        }
-        if bytes[i] != b'<' {
-            let ch = input[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        let next = bytes.get(i + 1).copied();
-        if matches!(next, Some(b'!') | Some(b'?') | Some(b'/')) {
-            let Some(end) = find_tag_end(input, i + 1) else {
-                out.push_str(&input[i..]);
-                break;
-            };
-            out.push_str(&input[i..=end]);
-            i = end + 1;
-            continue;
-        }
-        let Some(first) = next else {
-            out.push('<');
-            i += 1;
-            continue;
-        };
-        if !(first.is_ascii_alphabetic() || first == b'_' || first == b':') {
-            out.push('<');
-            i += 1;
-            continue;
-        }
-        let Some(tag_end) = find_tag_end(input, i + 1) else {
-            out.push_str(&input[i..]);
-            break;
-        };
-        let name_end = input[i + 1..=tag_end]
-            .bytes()
-            .position(|b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
-            .map(|offset| i + 1 + offset)
-            .unwrap_or(tag_end);
-        let tag_name = &input[i + 1..name_end];
-        let lower_name = tag_name.to_ascii_lowercase();
-        let before_end = &input[i..tag_end];
-        let self_closing = before_end.trim_end().ends_with('/');
-        if self_closing && !VOID.contains(&lower_name.as_str()) {
-            let slash = input[i..tag_end]
-                .rfind('/')
-                .map(|offset| i + offset)
-                .unwrap_or(tag_end);
-            out.push_str(input[i..slash].trim_end());
-            out.push('>');
-            out.push_str("</");
-            out.push_str(tag_name);
-            out.push('>');
-            i = tag_end + 1;
-            continue;
-        }
-        out.push_str(&input[i..=tag_end]);
-        i = tag_end + 1;
-        if lower_name == "script" || lower_name == "style" {
-            let closing = format!("</{lower_name}");
-            if let Some(pos) = find_ascii_case_insensitive(input, i, &closing) {
-                out.push_str(&input[i..pos]);
-                i = pos;
-            }
-        }
-    }
-    Cow::Owned(out)
 }
 
 pub(crate) fn parse_document(input: &str) -> Html {
@@ -148,15 +31,65 @@ pub(crate) fn parse_fragment(input: &str) -> Html {
     Html::parse_fragment(&normalized)
 }
 
+const MAX_CACHE_ENTRIES: usize = 8;
+const MAX_CACHE_KEY_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static DOCUMENT_CACHE: RefCell<Vec<(String, Rc<Html>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run a reader against a parsed document cached for the current evaluation
+/// thread. The cache is keyed by the full HTML text and bounded by entry count
+/// and key bytes. Mutation/serialization paths still parse their own document
+/// copies, but repeated selector and element reads on the same `__html` value
+/// avoid reparsing it with html5ever.
+fn cached_document(input: &str) -> Rc<Html> {
+    let cached = DOCUMENT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let index = cache.iter().position(|(key, _)| key == input)?;
+        let item = cache.remove(index);
+        let document = Rc::clone(&item.1);
+        cache.insert(0, item);
+        Some(document)
+    });
+    if let Some(document) = cached {
+        return document;
+    }
+    let document = Rc::new(parse_document(input));
+    if input.len() <= MAX_CACHE_KEY_BYTES {
+        DOCUMENT_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let mut total_keys: usize = cache.iter().map(|(key, _)| key.len()).sum();
+            while !cache.is_empty()
+                && (cache.len() >= MAX_CACHE_ENTRIES
+                    || total_keys.saturating_add(input.len()) > MAX_CACHE_KEY_BYTES)
+            {
+                if let Some((key, _)) = cache.pop() {
+                    total_keys = total_keys.saturating_sub(key.len());
+                }
+            }
+            cache.insert(0, (input.to_string(), Rc::clone(&document)));
+        });
+    }
+    document
+}
+
+fn with_document<R>(input: &str, f: impl FnOnce(&Html) -> R) -> R {
+    let document = cached_document(input);
+    f(&document)
+}
+
+pub(crate) fn clear_query_cache() {
+    DOCUMENT_CACHE.with(|cell| cell.borrow_mut().clear());
+}
+
 impl ParsedBody {
     pub fn parse(body: &str) -> Self {
         let trimmed = body.trim_start_matches('\u{feff}').trim();
-        if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && serde_json::from_str::<Value>(trimmed).is_ok()
-        {
-            return Self::Json(serde_json::from_str(trimmed).unwrap_or(Value::Null));
-        }
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                return Self::Json(value);
+            }
             return Self::Text(body.to_string());
         }
         Self::Html(parse_document(body))
@@ -1146,16 +1079,17 @@ pub fn select_outer_htmls(html: &str, selector: &str) -> Vec<String> {
     let Ok(css) = CssSelector::parse(selector) else {
         return Vec::new();
     };
-    let doc = parse_document(html);
-    let elements = if css.is_current() {
-        doc.root_element()
-            .children()
-            .filter_map(ElementRef::wrap)
-            .collect()
-    } else {
-        css.select_document(&doc)
-    };
-    elements.into_iter().map(|el| outer_html(&el)).collect()
+    with_document(html, |doc| {
+        let elements = if css.is_current() {
+            doc.root_element()
+                .children()
+                .filter_map(ElementRef::wrap)
+                .collect()
+        } else {
+            css.select_document(doc)
+        };
+        elements.into_iter().map(|el| outer_html(&el)).collect()
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1255,56 +1189,60 @@ pub fn select_outer_html_contexts(html: &str, selector: &str) -> Vec<SelectedCon
     let Ok(css) = CssSelector::parse(selector) else {
         return Vec::new();
     };
-    let doc = parse_document(html);
-    let root = wrapper_element(html, &doc);
-    selected_elements(&doc, &css)
-        .into_iter()
-        .filter(|el| is_descendant_or_self(*el, root))
-        .map(|el| context_for_element(el, root))
-        .collect()
+    with_document(html, |doc| {
+        let root = wrapper_element(html, doc);
+        selected_elements(doc, &css)
+            .into_iter()
+            .filter(|el| is_descendant_or_self(*el, root))
+            .map(|el| context_for_element(el, root))
+            .collect()
+    })
 }
 
 pub fn select_document_outer_html_contexts(html: &str, selector: &str) -> Vec<SelectedContext> {
     let Ok(css) = CssSelector::parse(selector) else {
         return Vec::new();
     };
-    let doc = parse_document(html);
-    let root = doc.root_element();
-    selected_elements(&doc, &css)
-        .into_iter()
-        .map(|el| context_for_element(el, root))
-        .collect()
+    with_document(html, |doc| {
+        let root = doc.root_element();
+        selected_elements(doc, &css)
+            .into_iter()
+            .map(|el| context_for_element(el, root))
+            .collect()
+    })
 }
 
 pub fn document_outer_html(html: &str) -> String {
-    let doc = parse_document(html);
-    serialize_document(&doc)
+    with_document(html, serialize_document)
 }
 
 pub fn html_node_body(html: &str) -> String {
-    let doc = parse_document(html);
-    doc.root_element()
-        .children()
-        .filter_map(ElementRef::wrap)
-        .find(|el| el.value().name() == "body")
-        .map(|el| outer_html(&el))
-        .unwrap_or_default()
+    with_document(html, |doc| {
+        doc.root_element()
+            .children()
+            .filter_map(ElementRef::wrap)
+            .find(|el| el.value().name() == "body")
+            .map(|el| outer_html(&el))
+            .unwrap_or_default()
+    })
 }
 
 pub fn html_node_head(html: &str) -> String {
-    let doc = parse_document(html);
-    doc.root_element()
-        .children()
-        .filter_map(ElementRef::wrap)
-        .find(|el| el.value().name() == "head")
-        .map(|el| outer_html(&el))
-        .unwrap_or_default()
+    with_document(html, |doc| {
+        doc.root_element()
+            .children()
+            .filter_map(ElementRef::wrap)
+            .find(|el| el.value().name() == "head")
+            .map(|el| outer_html(&el))
+            .unwrap_or_default()
+    })
 }
 
 pub fn html_node_has_class(html: &str, class_name: &str) -> bool {
-    let doc = parse_document(html);
-    let first = wrapper_element(html, &doc);
-    jsoup_has_class(first, class_name)
+    with_document(html, |doc| {
+        let first = wrapper_element(html, doc);
+        jsoup_has_class(first, class_name)
+    })
 }
 
 pub fn split_top_level_elements(html: &str) -> Vec<String> {
@@ -1348,9 +1286,10 @@ pub fn decode_html_entity(entity: &str) -> Option<String> {
 }
 
 pub fn html_node_text(html: &str) -> String {
-    let doc = parse_document(html);
-    let root = content_root(&doc);
-    element_text(&root)
+    with_document(html, |doc| {
+        let root = content_root(doc);
+        element_text(&root)
+    })
 }
 
 fn wrapper_element<'a>(html: &str, doc: &'a Html) -> ElementRef<'a> {
@@ -1379,15 +1318,17 @@ fn wrapper_element<'a>(html: &str, doc: &'a Html) -> ElementRef<'a> {
 }
 
 pub fn html_node_own_text(html: &str) -> String {
-    let doc = parse_document(html);
-    let first = wrapper_element(html, &doc);
-    own_text(&first)
+    with_document(html, |doc| {
+        let first = wrapper_element(html, doc);
+        own_text(&first)
+    })
 }
 
 pub fn html_node_inner(html: &str) -> String {
-    let doc = parse_document(html);
-    let first = wrapper_element(html, &doc);
-    inner_html(&first)
+    with_document(html, |doc| {
+        let first = wrapper_element(html, doc);
+        inner_html(&first)
+    })
 }
 
 fn element_attr<'a>(el: &ElementRef<'a>, name: &str) -> Option<&'a str> {
@@ -1398,37 +1339,41 @@ fn element_attr<'a>(el: &ElementRef<'a>, name: &str) -> Option<&'a str> {
 }
 
 pub fn html_node_attr(html: &str, name: &str) -> String {
-    let doc = parse_document(html);
-    let first = wrapper_element(html, &doc);
-    if let Some(abs_attr) = name.strip_prefix("abs:") {
-        return resolve_abs_attribute(&first, abs_attr).unwrap_or_default();
-    }
-    element_attr(&first, name).unwrap_or_default().to_string()
+    with_document(html, |doc| {
+        let first = wrapper_element(html, doc);
+        if let Some(abs_attr) = name.strip_prefix("abs:") {
+            return resolve_abs_attribute(&first, abs_attr).unwrap_or_default();
+        }
+        element_attr(&first, name).unwrap_or_default().to_string()
+    })
 }
 
 pub fn html_node_has_attr(html: &str, name: &str) -> bool {
-    let doc = parse_document(html);
-    let first = wrapper_element(html, &doc);
-    element_attr(&first, name).is_some()
+    with_document(html, |doc| {
+        let first = wrapper_element(html, doc);
+        element_attr(&first, name).is_some()
+    })
 }
 
 pub fn html_node_children(html: &str) -> Vec<String> {
-    let doc = parse_document(html);
-    let first = wrapper_element(html, &doc);
-    first
-        .children()
-        .filter_map(ElementRef::wrap)
-        .map(|child| outer_html(&child))
-        .collect()
+    with_document(html, |doc| {
+        let first = wrapper_element(html, doc);
+        first
+            .children()
+            .filter_map(ElementRef::wrap)
+            .map(|child| outer_html(&child))
+            .collect()
+    })
 }
 
 pub fn html_node_children_contexts(html: &str) -> Vec<SelectedContext> {
-    let doc = parse_document(html);
-    let root = wrapper_element(html, &doc);
-    root.children()
-        .filter_map(ElementRef::wrap)
-        .map(|child| context_for_element(child, root))
-        .collect()
+    with_document(html, |doc| {
+        let root = wrapper_element(html, doc);
+        root.children()
+            .filter_map(ElementRef::wrap)
+            .map(|child| context_for_element(child, root))
+            .collect()
+    })
 }
 
 fn matching_contexts<'a>(root: ElementRef<'a>, matches: &[ElementRef<'a>]) -> Vec<SelectedContext> {
@@ -1475,11 +1420,12 @@ pub fn html_node_get_elements_by_class_contexts(
     html: &str,
     class_name: &str,
 ) -> Vec<SelectedContext> {
-    let doc = parse_document(html);
-    let root = wrapper_element(html, &doc);
-    let mut matches = Vec::new();
-    collect_by_jsoup_class(root, class_name, &mut matches);
-    matching_contexts(root, &matches)
+    with_document(html, |doc| {
+        let root = wrapper_element(html, doc);
+        let mut matches = Vec::new();
+        collect_by_jsoup_class(root, class_name, &mut matches);
+        matching_contexts(root, &matches)
+    })
 }
 
 fn attribute_value<'a>(el: ElementRef<'a>, key: &str) -> Option<&'a str> {
@@ -1497,7 +1443,7 @@ pub fn html_node_select_contexts(
     key: &str,
     value: &str,
 ) -> Vec<SelectedContext> {
-    let doc = parse_document(html);
+    let doc = cached_document(html);
     let root = wrapper_element(html, &doc);
     let mut matches = Vec::new();
     match op {
@@ -1600,7 +1546,7 @@ pub fn html_node_get_elements_by_class(html: &str, class_name: &str) -> Vec<Stri
 }
 
 pub fn html_node_tag(html: &str) -> String {
-    let doc = parse_document(html);
+    let doc = cached_document(html);
     let first = wrapper_element(html, &doc);
     first.value().name().to_string()
 }
@@ -1636,100 +1582,23 @@ fn collect_element_data(el: ElementRef<'_>, out: &mut String) {
 }
 
 pub fn html_node_data(html: &str) -> String {
-    let doc = parse_document(html);
-    let first = wrapper_element(html, &doc);
-    let mut out = String::new();
-    collect_element_data(first, &mut out);
-    out
+    with_document(html, |doc| {
+        let first = wrapper_element(html, doc);
+        let mut out = String::new();
+        collect_element_data(first, &mut out);
+        out
+    })
 }
 
 pub fn html_node_title(html: &str) -> String {
-    let doc = parse_document(html);
-    doc.select(&Selector::parse("title").expect("valid title selector"))
-        .next()
-        .map(|el| el.text().collect::<String>())
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-fn is_jsoup_block(name: &str) -> bool {
-    matches!(
-        name,
-        "html"
-            | "head"
-            | "body"
-            | "frameset"
-            | "script"
-            | "noscript"
-            | "style"
-            | "meta"
-            | "link"
-            | "title"
-            | "frame"
-            | "noframes"
-            | "section"
-            | "nav"
-            | "aside"
-            | "hgroup"
-            | "header"
-            | "footer"
-            | "p"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "ul"
-            | "ol"
-            | "pre"
-            | "div"
-            | "blockquote"
-            | "hr"
-            | "address"
-            | "figure"
-            | "figcaption"
-            | "form"
-            | "fieldset"
-            | "ins"
-            | "del"
-            | "dl"
-            | "dt"
-            | "dd"
-            | "li"
-            | "table"
-            | "caption"
-            | "th"
-            | "td"
-            | "article"
-            | "main"
-            | "details"
-            | "template"
-            | "canvas"
-            | "video"
-            | "audio"
-    )
-}
-
-fn is_jsoup_whitespace(ch: char) -> bool {
-    matches!(ch, ' ' | '\t' | '\n' | '\x0C' | '\r' | '\u{00A0}')
-}
-
-fn last_char_is_whitespace(text: &str) -> bool {
-    text.chars().last().is_some_and(is_jsoup_whitespace)
-}
-
-fn append_normalised_whitespace(out: &mut String, text: &str) {
-    for ch in text.chars() {
-        if is_jsoup_whitespace(ch) {
-            if !out.is_empty() && !last_char_is_whitespace(out) {
-                out.push(' ');
-            }
-        } else {
-            out.push(ch);
-        }
-    }
+    with_document(html, |doc| {
+        doc.select(&Selector::parse("title").expect("valid title selector"))
+            .next()
+            .map(|el| el.text().collect::<String>())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    })
 }
 
 fn append_element_text(el: ElementRef<'_>, out: &mut String) {
@@ -1774,23 +1643,6 @@ pub fn own_text(el: &ElementRef<'_>) -> String {
     text.trim().to_string()
 }
 
-fn normalise_jsoup_whitespace(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_whitespace = false;
-    for ch in text.chars() {
-        if is_jsoup_whitespace(ch) {
-            if !in_whitespace {
-                out.push(' ');
-                in_whitespace = true;
-            }
-        } else {
-            out.push(ch);
-            in_whitespace = false;
-        }
-    }
-    out
-}
-
 pub fn text_nodes(el: &ElementRef<'_>) -> String {
     // Jsoup's TextNode.text() normalises whitespace, then Legado trims ASCII
     // control/space characters (`it <= ' '`) from each direct text node.
@@ -1822,66 +1674,6 @@ pub fn outer_html(el: &ElementRef<'_>) -> String {
 // Legado CSS @html returns outer HTML with script/style elements removed.
 pub fn outer_html_without_scripts(el: &ElementRef<'_>) -> String {
     serialize_element(*el, true)
-}
-
-fn escape_html_text(text: &str, out: &mut String) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\u{00A0}' => out.push_str("&nbsp;"),
-            _ => out.push(ch),
-        }
-    }
-}
-
-fn escape_html_attr(value: &str, out: &mut String) {
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '\u{00A0}' => out.push_str("&nbsp;"),
-            _ => out.push(ch),
-        }
-    }
-}
-
-fn should_collapse_attribute(key: &str, value: &str) -> bool {
-    const BOOLEAN_ATTRIBUTES: &[&str] = &[
-        "allowfullscreen",
-        "async",
-        "autofocus",
-        "checked",
-        "compact",
-        "declare",
-        "default",
-        "defer",
-        "disabled",
-        "formnovalidate",
-        "hidden",
-        "inert",
-        "ismap",
-        "itemscope",
-        "multiple",
-        "muted",
-        "nohref",
-        "noresize",
-        "noshade",
-        "novalidate",
-        "nowrap",
-        "open",
-        "readonly",
-        "required",
-        "reversed",
-        "seamless",
-        "selected",
-        "sortable",
-        "truespeed",
-        "typemustmatch",
-    ];
-    BOOLEAN_ATTRIBUTES.contains(&key.to_ascii_lowercase().as_str())
-        && (value.is_empty() || value.eq_ignore_ascii_case(key))
 }
 
 fn serialize_element(el: ElementRef<'_>, skip_script_style: bool) -> String {
@@ -1944,26 +1736,6 @@ fn write_children(el: ElementRef<'_>, out: &mut String, skip_script_style: bool)
             _ => {}
         }
     }
-}
-
-fn is_void_element(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
 }
 
 enum AttrEdit<'a> {
@@ -2116,6 +1888,7 @@ fn write_element_with_mutation(
     name: &str,
     value: &str,
     out: &mut String,
+    mut target: Option<&mut Option<String>>,
 ) -> bool {
     if !path.is_empty() {
         let tag = el.value().name();
@@ -2165,6 +1938,7 @@ fn write_element_with_mutation(
                                 name,
                                 value,
                                 out,
+                                target.as_deref_mut(),
                             );
                         } else {
                             write_element(child_el, out, false);
@@ -2179,7 +1953,25 @@ fn write_element_with_mutation(
         return found;
     }
     let tag = el.value().name();
-    match op {
+    let capture_target = target.is_some()
+        && matches!(
+            op,
+            "attr"
+                | "removeAttr"
+                | "remove_attr"
+                | "addClass"
+                | "removeClass"
+                | "text"
+                | "html"
+                | "empty"
+                | "append"
+                | "appendChild"
+                | "appendText"
+                | "prepend"
+                | "prependText"
+        );
+    let target_start = out.len();
+    let found = match op {
         "remove" => true,
         "before" => {
             out.push_str(value);
@@ -2312,7 +2104,13 @@ fn write_element_with_mutation(
             write_element(el, out, false);
             true
         }
+    };
+    if found && capture_target {
+        if let Some(slot) = target {
+            *slot = Some(out[target_start..].to_string());
+        }
     }
+    found
 }
 
 pub fn mutate_element_html(
@@ -2323,33 +2121,52 @@ pub fn mutate_element_html(
     name: &str,
     value: &str,
 ) -> Option<String> {
-    let doc = parse_document(root_html);
+    mutate_element_html_with_target(root_html, document_mode, path, op, name, value)
+        .map(|(root, _)| root)
+}
+
+/// Mutate an element and return both the new root HTML and the serialized
+/// targeted element when the operation keeps it at the same path. Capturing
+/// it during the same serialization pass avoids reparsing the whole document
+/// in the JS DOM shim.
+pub fn mutate_element_html_with_target(
+    root_html: &str,
+    document_mode: bool,
+    path: &[usize],
+    op: &str,
+    name: &str,
+    value: &str,
+) -> Option<(String, Option<String>)> {
+    let doc = cached_document(root_html);
     let root = if document_mode {
         doc.root_element()
     } else {
         wrapper_element(root_html, &doc)
     };
     let mut out = String::new();
-    let found = write_element_with_mutation(root, path, op, name, value, &mut out);
-    found.then_some(out)
+    let mut target = None;
+    let found =
+        write_element_with_mutation(root, path, op, name, value, &mut out, Some(&mut target));
+    found.then_some((out, target))
 }
 
 /// Return the current outer HTML at an element path, if it still exists.
 pub fn outer_html_at_path(root_html: &str, document_mode: bool, path: &[usize]) -> Option<String> {
-    let doc = parse_document(root_html);
-    let root = if document_mode {
-        doc.root_element()
-    } else {
-        wrapper_element(root_html, &doc)
-    };
-    let mut current = root;
-    for index in path {
-        current = current
-            .children()
-            .filter_map(ElementRef::wrap)
-            .nth(*index)?;
-    }
-    Some(outer_html(&current))
+    with_document(root_html, |doc| {
+        let root = if document_mode {
+            doc.root_element()
+        } else {
+            wrapper_element(root_html, doc)
+        };
+        let mut current = root;
+        for index in path {
+            current = current
+                .children()
+                .filter_map(ElementRef::wrap)
+                .nth(*index)?;
+        }
+        Some(outer_html(&current))
+    })
 }
 
 pub fn extract_element(el: &ElementRef<'_>, extractor: &str) -> Option<String> {
@@ -2505,6 +2322,14 @@ fn trailing_xpath_attr_start(input: &str) -> Option<usize> {
     last_at_top
 }
 
+pub const MAX_XPATH_XML_NODES: usize = 200_000;
+pub const MAX_XPATH_XML_DEPTH: usize = 256;
+pub const MAX_XPATH_XML_BYTES: usize = 64 * 1024 * 1024;
+
+struct XmlWriteBudget {
+    nodes: usize,
+}
+
 pub fn html_to_xml(html: &str) -> String {
     const VOID: &[&str] = &[
         "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
@@ -2530,7 +2355,19 @@ pub fn html_to_xml(html: &str) -> String {
         }
         chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
     }
-    fn write_element(el: ElementRef<'_>, out: &mut String) {
+    fn write_element(
+        el: ElementRef<'_>,
+        out: &mut String,
+        budget: &mut XmlWriteBudget,
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_XPATH_XML_DEPTH || budget.nodes >= MAX_XPATH_XML_NODES {
+            return false;
+        }
+        budget.nodes += 1;
+        if out.len() > MAX_XPATH_XML_BYTES {
+            return false;
+        }
         let name = el.value().name();
         out.push('<');
         out.push_str(name);
@@ -2547,34 +2384,48 @@ pub fn html_to_xml(html: &str) -> String {
         }
         if VOID.contains(&name) {
             out.push_str(" />");
-            return;
+            return out.len() <= MAX_XPATH_XML_BYTES;
         }
         out.push('>');
         for child in el.children() {
             match ElementRef::wrap(child) {
-                Some(child_el) => write_element(child_el, out),
+                Some(child_el) => {
+                    if !write_element(child_el, out, budget, depth + 1) {
+                        return false;
+                    }
+                }
                 None => {
                     if let Some(text) = child.value().as_text() {
                         out.push_str(&escape_text(&text.text));
                     }
                 }
             }
+            if out.len() > MAX_XPATH_XML_BYTES {
+                return false;
+            }
         }
         out.push_str("</");
         out.push_str(name);
         out.push('>');
+        out.len() <= MAX_XPATH_XML_BYTES
     }
 
     let document = parse_document(html);
-    let mut out = String::with_capacity(html.len() + 256);
+    let mut out = String::with_capacity(html.len().min(4 * 1024 * 1024).saturating_add(256));
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-    write_element(document.root_element(), &mut out);
+    let mut budget = XmlWriteBudget { nodes: 0 };
+    if !write_element(document.root_element(), &mut out, &mut budget, 0) {
+        return String::new();
+    }
     out
 }
 
 pub fn select_xpath_strings(html: &str, rule: &str) -> Vec<String> {
     let (path, extractor) = split_xpath_axis(rule);
     let xml = html_to_xml(html);
+    if xml.is_empty() {
+        return Vec::new();
+    }
     let package = match sxd_document::parser::parse(&xml) {
         Ok(package) => package,
         Err(_) => return Vec::new(),
@@ -2610,6 +2461,9 @@ pub fn select_xpath_strings(html: &str, rule: &str) -> Vec<String> {
 pub fn select_xpath_markup(html: &str, rule: &str) -> Vec<String> {
     let (path, _) = split_xpath_axis(rule);
     let xml = html_to_xml(html);
+    if xml.is_empty() {
+        return Vec::new();
+    }
     let package = match sxd_document::parser::parse(&xml) {
         Ok(package) => package,
         Err(_) => return Vec::new(),
@@ -2740,5 +2594,48 @@ pub fn value_to_string(value: &Value) -> Option<String> {
                 .join("\n"),
         ),
         Value::Object(_) => Some(value.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_cache_reuses_parsed_documents_and_clears_after_evaluation() {
+        clear_query_cache();
+        let html = "<html><body><div id=\"a\"><span>one</span></div></body></html>";
+        let first = select_document_outer_html_contexts(html, "#a");
+        let second = select_document_outer_html_contexts(html, "#a");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].html, second[0].html);
+        DOCUMENT_CACHE.with(|cache| assert_eq!(cache.borrow().len(), 1));
+        let path = first[0].path.clone();
+        let (mutated, target) =
+            mutate_element_html_with_target(html, true, &path, "attr", "data-k", "v").unwrap();
+        assert!(target.unwrap().contains("data-k=\"v\""));
+        assert_eq!(select_outer_htmls(&mutated, "[data-k=\"v\"]").len(), 1);
+        assert_eq!(select_document_outer_html_contexts(html, "#a").len(), 1);
+        clear_query_cache();
+        DOCUMENT_CACHE.with(|cache| assert!(cache.borrow().is_empty()));
+    }
+
+    #[test]
+    fn xpath_xml_conversion_aborts_on_excessive_depth_and_keeps_normal_documents() {
+        let normal = html_to_xml("<html><body><p>ok</p></body></html>");
+        assert!(normal.contains("<p>ok</p>"));
+        assert_eq!(
+            select_xpath_strings("<html><body><p>ok</p></body></html>", "//p/text()"),
+            vec!["ok"]
+        );
+
+        let deep = format!(
+            "<html><body>{}{}</body></html>",
+            "<div>".repeat(MAX_XPATH_XML_DEPTH + 20),
+            "</div>".repeat(MAX_XPATH_XML_DEPTH + 20)
+        );
+        assert!(html_to_xml(&deep).is_empty());
+        assert!(select_xpath_strings(&deep, "//div").is_empty());
+        assert!(select_xpath_markup(&deep, "//div").is_empty());
     }
 }

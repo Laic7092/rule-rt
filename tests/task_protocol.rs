@@ -710,3 +710,79 @@ fn concurrent_toc_requests_keep_parent_task_identity() {
     let toc = task.wait().unwrap();
     assert_eq!(toc.chapters.len(), 3, "{toc:?}");
 }
+
+#[test]
+fn concurrent_task_handles_complete_on_shared_broker_without_context_leak() {
+    const TASKS: usize = 6;
+    let broker = Arc::new(TaskBroker::new());
+    let source_json = json!({
+        "bookSourceName": "task-stress",
+        "bookSourceUrl": "http://stress.example",
+        "searchUrl": "/s?q={{key}}",
+        "ruleSearch": {
+            "bookList": "div.book",
+            "name": "a.name@text",
+            "bookUrl": "a.name@href"
+        }
+    })
+    .to_string();
+    let mut tasks = Vec::new();
+    for index in 0..TASKS {
+        let broker_for_task = broker.clone();
+        let raw = source_json.clone();
+        let key = format!("q{index}");
+        let task = TaskHandle::spawn(broker.clone(), move || {
+            let engine = Engine::new(Config::default().with_host(broker_for_task.host_bridge()))?;
+            let source = engine.compile_json(&raw)?;
+            source.search(&key, 1)
+        })
+        .unwrap();
+        tasks.push((index, task));
+    }
+
+    let mut completed = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while completed < TASKS && std::time::Instant::now() < deadline {
+        let Some(request) = broker.next_request_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        let TaskRequest::Http {
+            request_id,
+            request,
+            ..
+        } = request
+        else {
+            panic!("unexpected task request: {request:?}");
+        };
+        let key = request
+            .url
+            .split("q=")
+            .nth(1)
+            .unwrap_or("missing")
+            .to_string();
+        let body = format!(
+            r#"<html><body><div class="book"><a class="name" href="/b/{key}">Book {key}</a></div></body></html>"#
+        );
+        let response = HttpResponse {
+            status: 200,
+            final_url: request.url,
+            headers: HashMap::from([(
+                "content-type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            )]),
+            body: body.into_bytes(),
+        };
+        assert!(broker.complete(&request_id, TaskResponse::Http { response }));
+        completed += 1;
+    }
+    assert_eq!(completed, TASKS, "all task requests should be answered");
+
+    for (index, task) in tasks {
+        let task_id = task.task_id().to_string();
+        let books = task.wait().unwrap();
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].name, format!("Book q{index}"));
+        assert!(task_id.starts_with("task-"));
+    }
+    assert!(broker.next_request().is_none());
+}

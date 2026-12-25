@@ -19,6 +19,8 @@ mod import;
 mod js;
 mod json_lenient;
 mod net_core;
+mod parse_core;
+mod pipeline;
 mod rate_limit;
 mod replace;
 #[cfg(feature = "js")]
@@ -39,7 +41,7 @@ pub use compile::{
     Capability, CompileReport, CompiledRssSource, CompiledSource, Issue, IssueKind, RunMode,
 };
 pub use dom::{Item, ParsedBody};
-pub use engine::{Config, Engine};
+pub use engine::{Config, Engine, DEFAULT_MAX_RESPONSE_BYTES};
 pub use error::{Error, ErrorInfo, Result};
 pub use event::{EngineEvent, EventSink};
 pub use host::{

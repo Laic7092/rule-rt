@@ -486,6 +486,7 @@
         <div id="contentMeta" class="chips"></div>
         <div id="contentMedia" class="media-grid hidden"></div>
         <div id="contentText" class="content-text hidden"></div>
+        <div id="contentSub" class="content-text hidden"></div>
         <div class="row">
           <span class="msg">附加：</span>
           <button id="reviewSummaryBtn" style="padding:3px 8px;font-size:12px">评论摘要</button>
@@ -665,11 +666,23 @@ function mediaKindLabel(kind) {
   return ({ image: '图片', audio: '音频', video: '视频', file: '文件', other: '资源' })[kind] || '资源';
 }
 
+function isSafeMediaUrl(url) {
+  const raw = String(url == null ? '' : url).trim();
+  return /^(https?:\/\/|\/(?!\/)|data:(image|audio|video)\/)/i.test(raw);
+}
+
+function safeExternalUrl(url) {
+  const raw = String(url == null ? '' : url).trim();
+  return /^https?:\/\//i.test(raw) ? raw : '';
+}
+
 function mediaProxyUrl(url, media, extra = {}) {
   if (!url) return '';
-  if (/^(data:|blob:)/i.test(url)) return url;
+  const raw = String(url).trim();
+  if (!isSafeMediaUrl(raw)) return '';
+  if (/^data:(image|audio|video)\//i.test(raw)) return raw;
   const params = new URLSearchParams();
-  params.set('url', url);
+  params.set('url', raw);
   if (media && media.referer) params.set('referer', media.referer);
   if (media && media.headers && Object.keys(media.headers).length) {
     try { params.set('headers', JSON.stringify(media.headers)); } catch {}
@@ -869,6 +882,8 @@ function resetPipelineView() {
   $('bookInfo').innerHTML = '';
   $('contentText').classList.add('hidden');
   $('contentText').textContent = '';
+  $('contentSub').classList.add('hidden');
+  $('contentSub').textContent = '';
   $('contentMedia').classList.add('hidden');
   $('contentMedia').innerHTML = '';
   $('contentMeta').innerHTML = '';
@@ -905,17 +920,20 @@ function renderBookInfo(book) {
   const box = $('bookInfo');
   box.innerHTML = '';
   if (book.coverUrl) {
-    const link = el('a');
-    link.href = mediaProxyUrl(book.coverUrl, { referer: book.bookUrl });
-    link.target = '_blank';
-    link.rel = 'noopener';
-    const img = document.createElement('img');
-    img.className = 'cover-img';
-    img.loading = 'lazy';
-    img.alt = book.name || '封面';
-    img.src = mediaProxyUrl(book.coverUrl, { referer: book.bookUrl });
-    link.append(img);
-    box.append(link);
+    const coverSrc = mediaProxyUrl(book.coverUrl, { referer: book.bookUrl });
+    if (coverSrc) {
+      const link = el('a');
+      link.href = coverSrc;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      const img = document.createElement('img');
+      img.className = 'cover-img';
+      img.loading = 'lazy';
+      img.alt = book.name || '封面';
+      img.src = coverSrc;
+      link.append(img);
+      box.append(link);
+    }
   }
   const dl = el('dl', 'kv');
   const add = (k, v) => { if (v) dl.append(el('dt', '', k), el('dd', '', v)); };
@@ -1036,7 +1054,7 @@ function renderContentMedia(resources) {
     head.append(el('span', 'media-title', title));
     head.title = media.url || title;
     card.append(head);
-    if (!media.url) {
+    if (!src) {
       card.append(el('div', 'media-empty', '缺少资源地址'));
     } else if (kind === 'image') {
       const img = document.createElement('img');
@@ -1063,23 +1081,26 @@ function renderContentMedia(resources) {
       card.append(video);
     }
     const links = el('div', 'media-links');
-    if (media.url) {
-      const open = el('a', '', kind === 'image' ? '查看原图' : '直链');
-      open.href = media.url;
-      open.target = '_blank';
-      open.rel = 'noopener';
-      open.title = media.url;
-      links.append(open);
+    const direct = safeExternalUrl(media.url);
+    if (media.url && isSafeMediaUrl(media.url)) {
+      if (direct) {
+        const open = el('a', '', kind === 'image' ? '查看原图' : '直链');
+        open.href = direct;
+        open.target = '_blank';
+        open.rel = 'noopener noreferrer';
+        open.title = direct;
+        links.append(open);
+      }
       const dl = el('a', '', '代理下载');
       dl.href = mediaProxyUrl(media.url, media, { filename: downloadFilename(media, title) });
       dl.download = '';
-      links.append(dl);
+      if (dl.href) links.append(dl);
       if (kind === 'file' || kind === 'other') {
         const proxy = el('a', '', '代理打开');
         proxy.href = src;
         proxy.target = '_blank';
-        proxy.rel = 'noopener';
-        links.append(proxy);
+        proxy.rel = 'noopener noreferrer';
+        if (src) links.append(proxy);
       }
     }
     if (links.children.length) card.append(links);
@@ -1111,11 +1132,16 @@ function renderContent(outcome) {
     chip.title = outcome.warnings.join('; ');
     meta.append(chip);
   }
+  if (outcome.subContent) meta.append(el('span', 'chip', 'subContent'));
   renderContentMedia(outcome.media || []);
   const text = outcome.text || '';
   const box = $('contentText');
   box.textContent = text;
   box.classList.toggle('hidden', !text);
+  const sub = outcome.subContent || '';
+  const subBox = $('contentSub');
+  subBox.textContent = sub;
+  subBox.classList.toggle('hidden', !sub);
 }
 
 async function doSearch(quiet = false) {
@@ -1373,7 +1399,6 @@ async function rssLoadArticles(quiet = false) {
     else body.sortName = '默认';
     const { data, elapsed } = await api('/api/rss/articles', body);
     rssArticles = data.articles || [];
-    setStep('rssStepEntries', 'complete', elapsed);
     setStep('rssStepArticles', 'complete', elapsed);
     const warnings = data.warnings && data.warnings.length ? ` · warnings: ${data.warnings.length}` : '';
     showMsg('msgRssArticles', `共 ${rssArticles.length} 篇` + (data.truncated ? '（截断）' : '') + warnings);

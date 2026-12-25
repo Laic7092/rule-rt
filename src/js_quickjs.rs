@@ -19,6 +19,7 @@ use crate::dom::{self, Item, ParsedBody};
 use crate::error::{Error, Result};
 use crate::host::{BrowserRequest, HostBridge};
 use crate::http::HttpSession;
+use crate::pipeline::{body_root_item as body_item, item_to_text};
 use crate::rule::RulePlan;
 use crate::spec::{Book, BookSource, Chapter, RssArticle};
 use crate::store::{SharedCacheStore, SharedVariableStore};
@@ -161,6 +162,7 @@ pub struct RuntimeGuard {
 
 impl Drop for RuntimeGuard {
     fn drop(&mut self) {
+        crate::dom::clear_query_cache();
         ACTIVE_RUNTIME.with(|cell| *cell.borrow_mut() = self.previous.take());
     }
 }
@@ -551,45 +553,45 @@ pub fn eval_url_script(
 
 fn install_runtime_libraries(ctx: &Ctx<'_>) -> Result<()> {
     eval_raw(ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
-    eval_raw(ctx, include_str!("assets/cryptojs.min.js")).map_err(Error::Js)?;
-    let globals = ctx.globals();
-    let next_int = Function::new(ctx.clone(), || -> f64 {
-        let mut bytes = [0u8; 4];
-        if getrandom::getrandom(&mut bytes).is_err() {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            std::time::Instant::now().hash(&mut hasher);
-            std::thread::current().id().hash(&mut hasher);
-            return (hasher.finish() as u32 as i32) as f64;
-        }
-        i32::from_ne_bytes(bytes) as f64
-    })
-    .map_err(js_err)?;
-    globals
-        .set("__legadoSecureRandomInt", next_int)
-        .map_err(js_err)?;
-    let patched = eval_raw(
-        ctx,
-        r#"(function (nextInt) {
-            CryptoJS.lib.WordArray.random = function (nBytes) {
-                var words = [];
-                for (var i = 0; i < nBytes; i += 4) {
-                    words.push(nextInt());
-                }
-                return CryptoJS.lib.WordArray.create(words, nBytes);
-            };
-        })(__legadoSecureRandomInt);"#,
-    )
-    .map_err(Error::Js);
-    let removed = globals.remove("__legadoSecureRandomInt").map_err(js_err);
-    patched?;
-    removed?;
     Ok(())
+}
+
+fn secure_random_int() -> f64 {
+    let mut bytes = [0u8; 4];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::time::Instant::now().hash(&mut hasher);
+        std::thread::current().id().hash(&mut hasher);
+        return (hasher.finish() as u32 as i32) as f64;
+    }
+    i32::from_ne_bytes(bytes) as f64
 }
 
 fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadline) -> Result<()> {
     let globals = ctx.globals();
     let native = Object::new(ctx.clone()).map_err(js_err)?;
+
+    native
+        .set(
+            "cryptoRandomInt",
+            Function::new(ctx.clone(), secure_random_int).map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "cryptoJsSource",
+            Function::new(ctx.clone(), || -> &'static str { include_str!("assets/cryptojs.min.js") })
+                .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "javaShimSource",
+            Function::new(ctx.clone(), || -> &'static str { include_str!("js_shim_java.js") })
+                .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
 
     let http = state.map(|state| state.http.clone());
     let runtime_state = state.cloned();
@@ -768,6 +770,7 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
                         Some(state.source.book_source_url.clone()),
                         request,
                         false,
+                        state.http.max_response_bytes(),
                     );
                     match rendered {
                         Ok(response) => {
@@ -840,6 +843,7 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
                         Some(state.source.book_source_url.clone()),
                         request,
                         true,
+                        state.http.max_response_bytes(),
                     );
                     match opened {
                         Ok(response) => {
@@ -914,6 +918,42 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
                 let contexts = dom::select_document_outer_html_contexts(&html, &selector);
                 serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
             })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "mutateWithTarget",
+            Function::new(
+                ctx.clone(),
+                |html: String,
+                 document_mode: bool,
+                 path: String,
+                 op: String,
+                 name: String,
+                 value: String|
+                 -> String {
+                    let Some(path) = serde_json::from_str::<Vec<usize>>(&path).ok() else {
+                        return "{\"found\":false}".to_string();
+                    };
+                    match dom::mutate_element_html_with_target(
+                        &html,
+                        document_mode,
+                        &path,
+                        &op,
+                        &name,
+                        &value,
+                    ) {
+                        Some((root, target)) => serde_json::json!({
+                            "found": true,
+                            "root": root,
+                            "target": target,
+                        })
+                        .to_string(),
+                        None => "{\"found\":false}".to_string(),
+                    }
+                },
+            )
             .map_err(js_err)?,
         )
         .map_err(js_err)?;
@@ -1921,24 +1961,6 @@ fn get_elements_from_html_in(
         })
         .filter(|value| !value.trim().is_empty())
         .collect())
-}
-
-fn body_item(body: &ParsedBody) -> Item<'_> {
-    match body {
-        ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-        ParsedBody::Json(value) => Item::Json(value),
-        ParsedBody::Text(text) => Item::Text(std::borrow::Cow::Borrowed(text.as_str())),
-    }
-}
-
-fn item_to_text(item: &Item<'_>) -> Option<String> {
-    match item {
-        Item::Element(element) => Some(dom::element_text(element)),
-        Item::Markup(markup) | Item::Text(markup) => Some(markup.to_string()),
-        Item::Json(value) => Some(value.to_string()),
-        Item::OwnedJson(value) => Some(value.to_string()),
-    }
-    .filter(|value| !value.trim().is_empty())
 }
 
 fn hmac_bytes(alg: &str, key: &[u8], message: &[u8]) -> Vec<u8> {

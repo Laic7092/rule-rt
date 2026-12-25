@@ -27,9 +27,16 @@ reflection. Unsupported behavior returns explicit errors or diagnostics.
 ## Build and test
 
 ```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
+cargo run --release --example bench_core
 ```
+
+The lightweight benchmark prints JSON lines for compile, HTML parse, search
+pipeline, host-transport, and JavaScript rule paths; pass an iteration count
+as the first argument for longer local baselines.
 
 本地手工测试 Web UI:
 
@@ -67,8 +74,12 @@ src/compile.rs   source compilation and reports
 src/rule.rs      rule parser / planner / evaluator
 src/dom.rs       HTML tree and extraction
 src/js.rs        QuickJS host and JS bridge
-src/js_shim.js   DOM / Java compatibility shim
+src/js_shim.js      core DOM / Java compatibility shim
+src/js_shim_java.js lazily loaded Java, Jsoup, OkHttp and source bindings
 src/http.rs      HTTP client
+src/net_core.rs  pure HTTP policy/decoding decisions
+src/pipeline.rs  shared body/item/media pipeline helpers
+src/parse_core.rs pure HTML preprocessing helpers
 src/engine.rs    search / info / toc / content pipeline
 src/bin/         CLI
 examples/        corpus tools

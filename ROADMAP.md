@@ -17,14 +17,14 @@ Kotlin Legado is the semantic north star, not a runtime to emulate.
 - **Durable docs.** Counts, timings, snapshots, and page numbers belong in
   command output or corpus metadata, not prose docs.
 
-## v0.1 — Foundation (current)
+## v0.1 — Foundation (complete)
 
 Compiled rule plans and diagnostics; unified CSS/XPath/JSONPath/Regex/template
 core; QuickJS sandbox; HTTP session with replaceable `HttpTransport`;
 `BrowserCapability`; `search` / `info` / `toc` / `content` / `explore`;
 media and file descriptors; corpus scan and upstream reference workflows.
 
-## v0.2 — Compatibility and pipeline depth
+## v0.2 — Compatibility and pipeline depth (complete baseline)
 
 Execution checklist: [`docs/compat-plan.md`](docs/compat-plan.md).
 
@@ -37,7 +37,7 @@ Execution checklist: [`docs/compat-plan.md`](docs/compat-plan.md).
 - Execution control: cancellation, retries, `concurrentRate`, progress events,
   and configurable page caps.
 
-## v0.3 — Host bridge and media hardening
+## v0.3 — Host bridge and media hardening (complete baseline)
 
 - Persistence traits for cookies, variables, cache, and source state.
 - Browser login/challenge/verification flows and structured host events.
@@ -45,6 +45,30 @@ Execution checklist: [`docs/compat-plan.md`](docs/compat-plan.md).
   resolution, optional host natives.
 - Complete media extraction and post-processing hooks for audio, comic/image,
   video, and file sources.
+
+## v0.4 — Core hardening (current)
+
+- Pure decision modules (`net_core`, `parse_core`, `pipeline`, `rate_limit`)
+  with deterministic unit/property tests.
+- Response limits across HTTP, browser, `data:`, compression; cancellable
+  chunked reads; total request timeout budgets; bounded rate-limiter registry;
+  cookie domain/path/secure matching.
+- JS DOM mutation target capture; per-evaluation DOM read cache; shared
+  content/media pipeline helpers.
+- Lazy-loaded `CryptoJS` and Java/Jsoup/OkHttp shim layers: simple rule scripts
+  no longer parse the full 60 KB crypto and Java compatibility bundles on every
+  evaluation; all globals remain transparently available on first access.
+- Task/browser cancellation stress coverage; Web tester loopback/Origin/CSRF
+  and media proxy validation; CI formatting, clippy, tests, and benchmark smoke.
+
+## v0.5 — Remaining performance and resource architecture
+
+- Resident JS DOM tree instead of HTML string round-trips; reduce QuickJS
+  context/shim setup cost for long rule pipelines.
+- Full HTML/DOM/JSON parse budgets beyond the current XPath and response limits.
+- Stronger explicit task-context propagation with stress/fuzz coverage.
+- Split remaining large orchestration modules where shared pipeline stages
+  duplicate fetch/parse/field/pagination flow.
 
 ## v1.0 — Stable library surface
 

@@ -5,9 +5,11 @@
 //! configured the engine uses in-memory defaults equivalent to the old
 //! per-source behavior.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::net_core::{cookie_domain_matches, cookie_path_matches, default_cookie_path};
 
 /// Key/value storage for source, book, and chapter variables.
 ///
@@ -243,10 +245,22 @@ pub trait CookieStore: Send + Sync {
     fn clear_cookies(&self, url: &str);
 }
 
-/// Simple host-agnostic in-memory cookie store keyed by URL host.
+/// Cookie matching uses explicit host/domain, path and Secure attributes.
+#[derive(Clone, Debug)]
+struct StoredCookie {
+    name: String,
+    value: String,
+    domain: String,
+    host_only: bool,
+    path: String,
+    secure: bool,
+}
+
+/// Simple host-agnostic in-memory cookie store following RFC 6265 domain and
+/// path matching basics (bounded by the caller's cookie source).
 #[derive(Default)]
 pub struct MemoryCookieStore {
-    hosts: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    cookies: Mutex<Vec<StoredCookie>>,
 }
 
 impl MemoryCookieStore {
@@ -255,11 +269,36 @@ impl MemoryCookieStore {
     }
 }
 
-fn cookie_host(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_else(|| url.trim().to_string())
+struct RequestLocation {
+    host: String,
+    path: String,
+    secure: bool,
+}
+
+fn request_location(url: &str) -> RequestLocation {
+    match url::Url::parse(url) {
+        Ok(parsed) => RequestLocation {
+            host: parsed.host_str().unwrap_or("").to_ascii_lowercase(),
+            path: if parsed.path().is_empty() {
+                "/".to_string()
+            } else {
+                parsed.path().to_string()
+            },
+            secure: parsed.scheme().eq_ignore_ascii_case("https"),
+        },
+        Err(_) => RequestLocation {
+            host: url.trim().to_ascii_lowercase(),
+            path: "/".to_string(),
+            secure: false,
+        },
+    }
+}
+
+fn cookie_attribute<'a>(parts: &'a [&'a str], name: &str) -> Option<&'a str> {
+    parts.iter().find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
 }
 
 fn is_cookie_attribute(name: &str) -> bool {
@@ -271,55 +310,108 @@ fn is_cookie_attribute(name: &str) -> bool {
 
 impl CookieStore for MemoryCookieStore {
     fn cookie_header(&self, url: &str) -> String {
-        let host = cookie_host(url);
-        let hosts = self
-            .hosts
+        let location = request_location(url);
+        let mut cookies = self
+            .cookies
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(cookies) = hosts.get(&host) else {
-            return String::new();
-        };
-        cookies
+        cookies.retain(|cookie| !cookie.name.is_empty());
+        let mut matched: Vec<&StoredCookie> = cookies
             .iter()
-            .map(|(key, value)| format!("{key}={value}"))
+            .filter(|cookie| {
+                (!cookie.secure || location.secure)
+                    && cookie_domain_matches(&location.host, &cookie.domain, cookie.host_only)
+                    && cookie_path_matches(&location.path, &cookie.path)
+            })
+            .collect();
+        matched.sort_by(|left, right| {
+            right
+                .path
+                .len()
+                .cmp(&left.path.len())
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.domain.cmp(&right.domain))
+        });
+        matched
+            .into_iter()
+            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
             .collect::<Vec<_>>()
             .join("; ")
     }
 
     fn set_cookie(&self, url: &str, cookie: &str) {
-        let host = cookie_host(url);
-        let mut hosts = self
-            .hosts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if cookie.trim().is_empty() {
-            hosts.remove(&host);
+        let location = request_location(url);
+        let trimmed = cookie.trim();
+        if trimmed.is_empty() {
+            self.clear_cookies(url);
             return;
         }
-        let cookies = hosts.entry(host).or_default();
-        for part in cookie.split(';') {
-            let Some((name, value)) = part.trim().split_once('=') else {
-                continue;
-            };
-            let name = name.trim();
-            if name.is_empty() || is_cookie_attribute(name) {
-                continue;
-            }
-            let value = value.trim();
-            if value.is_empty() {
-                cookies.remove(name);
-            } else {
-                cookies.insert(name.to_string(), value.to_string());
-            }
+        let mut parts = trimmed.split(';');
+        let Some(pair) = parts.next() else {
+            return;
+        };
+        let Some((name, value)) = pair.split_once('=') else {
+            return;
+        };
+        let name = name.trim();
+        if name.is_empty() || is_cookie_attribute(name) {
+            return;
         }
+        let rest: Vec<&str> = parts.collect();
+        let domain_attr = cookie_attribute(&rest, "domain").map(|domain| {
+            domain
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_string()
+        });
+        let (domain, host_only) = match domain_attr {
+            Some(domain) if !domain.is_empty() => {
+                if !cookie_domain_matches(&location.host, &domain, false) {
+                    return;
+                }
+                (domain.to_ascii_lowercase(), false)
+            }
+            _ => (location.host.clone(), true),
+        };
+        let path = cookie_attribute(&rest, "path")
+            .filter(|path| path.starts_with('/'))
+            .map(str::to_string)
+            .unwrap_or_else(|| default_cookie_path(&location.path));
+        let secure = cookie_attribute(&rest, "secure").is_some()
+            || rest
+                .iter()
+                .any(|part| part.trim().eq_ignore_ascii_case("secure"));
+        let expired = cookie_attribute(&rest, "max-age") == Some("0");
+        let value = value.trim();
+        let mut cookies = self
+            .cookies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cookies.retain(|cookie| {
+            !(cookie.name == name && cookie.domain == domain && cookie.path == path)
+        });
+        if value.is_empty() || expired {
+            return;
+        }
+        cookies.push(StoredCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain,
+            host_only,
+            path,
+            secure,
+        });
     }
 
     fn clear_cookies(&self, url: &str) {
-        let host = cookie_host(url);
-        self.hosts
+        let location = request_location(url);
+        let mut cookies = self
+            .cookies
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&host);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cookies.retain(|cookie| {
+            !cookie_domain_matches(&location.host, &cookie.domain, cookie.host_only)
+        });
     }
 }
 

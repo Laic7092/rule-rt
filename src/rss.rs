@@ -7,6 +7,7 @@ use crate::dom::{Item, ParsedBody};
 use crate::error::{Error, Result};
 use crate::host::BrowserRequest;
 use crate::js::{JsInput, RuntimeGuard, RuntimeState};
+use crate::pipeline::body_root_item;
 use crate::request::{base_origin_string, encode_url_query, UrlSpec};
 use crate::rule::{render_url_rule, RulePlan};
 use crate::spec::{ExploreEntry, RssArticle, RssFeed};
@@ -317,6 +318,7 @@ impl CompiledRssSource {
                     ..Default::default()
                 },
                 false,
+                self.http.max_response_bytes(),
             )?;
             crate::cancel::check()?;
             let final_url = if response.final_url.trim().is_empty() {
@@ -844,14 +846,6 @@ fn resolve_url(base: &Url, value: &str) -> String {
     base.join(value)
         .map(|url| url.to_string())
         .unwrap_or_else(|_| value.to_string())
-}
-
-fn body_root_item(body: &ParsedBody) -> Item<'_> {
-    match body {
-        ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-        ParsedBody::Json(value) => Item::Json(value),
-        ParsedBody::Text(text) => Item::Text(std::borrow::Cow::Borrowed(text.as_str())),
-    }
 }
 
 fn default_feed_article(sort_name: &str, source_url: &str) -> RssArticle {

@@ -34,6 +34,13 @@ implement `cookie_header` / `set_cookie` so JS `cookie.getCookie` / `setCookie`
 see the same session. With a `CookieStore`, the engine handles HTTP cookie
 injection and `Set-Cookie` persistence itself.
 
+The effective request timeout is one total budget shared by all retry attempts
+and retry waits for that request. When it expires the engine returns
+`Error::Timeout` (`code = "timeout"`). The default blocking transport checks
+cancellation before sending, after headers, and between response chunks; hosts
+can honor `HttpRequest.cancel` for in-flight aborts. `HttpRequest.timeout` is
+the remaining part of that budget at the moment the request is sent.
+
 The default path keeps using `reqwest` (rustls, cookie jar, gzip/brotli/deflate).
 No `reqwest` type appears in the host bridge API.
 
@@ -55,7 +62,8 @@ When omitted, the engine uses per-compiled-source in-memory defaults.
   supplied, it replaces transport-local cookie helpers for engine HTTP and
   browser responses, injects cookies into outgoing requests, records
   `Set-Cookie` response headers, and persists sessions across compiled source
-  instances. `MemoryCookieStore` is available for host use.
+  instances. `MemoryCookieStore` is available for host use and enforces basic
+  RFC 6265 `Domain`, `Path`, `Secure`, replacement, and deletion semantics.
 
 `CompiledSource` exposes the stable host-facing APIs for these stores:
 
@@ -103,7 +111,8 @@ calling thread and optional; an unconsumed event sink adds no queue.
 
 Requests include URL, optional inline HTML, method, headers, body, optional JS
 snippet, title, timeout, and `wait_for_user`. Responses provide rendered HTML,
-final URL, status, headers, and cookies to apply to the source session.
+final URL, status, headers, and cookies to apply to the source session. Browser
+responses go through the same `max_response_bytes` limit as HTTP bodies.
 
 Without a configured `BrowserCapability`, browser-dependent operations return a
 typed `UnsupportedRule` error instead of silently degrading.
@@ -217,8 +226,14 @@ let result = task.wait()?;
   cancelled operations return `Error::Cancelled` instead of continuing.
 - `HttpRequest.cancel` and `BrowserRequest.cancel` carry the active token to
   host capabilities. The default blocking transport is stopped between
-  attempts and checked before/after each request; hosts can use the token to
-  abort in-flight work promptly.
+  attempts, before/after headers, and between response chunks; a read that is
+  already blocked in the socket stack wakes at the next chunk or the request
+  deadline. Hosts that need immediate in-flight abort can honor
+  `HttpRequest.cancel` directly, or use `TaskBroker` whose deferred waits poll
+  cancellation every few milliseconds.
+- Built-in `reqwest` redirects are capped at
+  `net_core::MAX_REDIRECTS` (10). Host transports receive `follow_redirects`
+  and own redirect-loop handling for their own network stack.
 - `concurrentRate` follows upstream window semantics and is shared per source
   URL across compiled instances. `TaskScope::map` runs work with bounded
   parallelism, preserves input order, fails fast on the first error, and
@@ -265,6 +280,21 @@ downloads it:
 - `Config::with_js_config(JsConfig)` sets the per-evaluation wall-clock
   timeout, QuickJS memory limit, and native stack size. Cancellation remains
   an independent interrupt source.
+- `Config::with_max_response_bytes(n)` overrides the default 64 MiB decoded
+  HTTP/browser response body limit; `Config::without_max_response_bytes()`
+  disables it. Oversized responses return an `http` error before parsing.
+- XPath HTML-to-XML conversion has bounded node count, nesting depth, and
+  output size; inputs outside the budget yield no XPath matches instead of
+  unbounded recursion or allocation.
+- The JS DOM bridge caches parsed read-only documents per evaluation thread
+  (bounded by entry count and input bytes, cleared when the evaluation exits),
+  and captures the changed element during mutation serialization so repeated
+  selectors/attribute reads do not reparse the whole HTML string. Mutating
+  operations that change tree shape still fall back to path lookup.
+- QuickJS loads the bundled `CryptoJS` and the Java/Jsoup/OkHttp compatibility
+  layer lazily through global getters on first access. Globals such as `java`,
+  `org`, `source`, `book`, `cookie`, `cache` and `CryptoJS` have the same API,
+  but evaluations that do not touch them avoid parsing those bundles.
 - `ruleToc.formatJs` runs per chapter after TOC parsing with upstream
   bindings (`index` 1-based, `title`, `chapter`, `gInt`); returned strings
   replace chapter titles, while failures become `toc` warnings without

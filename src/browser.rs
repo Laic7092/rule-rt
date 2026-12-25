@@ -15,6 +15,7 @@ use crate::cancel::CancelToken;
 use crate::error::{Error, Result};
 use crate::event;
 use crate::host::{BrowserRequest, BrowserResponse, HostBridge};
+use crate::net_core::{body_too_large_message, exceeds_body_limit};
 
 /// Request envelope delivered to a [`BrowserBroker`].
 #[derive(Debug, Clone)]
@@ -181,10 +182,26 @@ pub(crate) fn browser_request(
     source_url: Option<String>,
     mut request: BrowserRequest,
     open: bool,
+    max_response_bytes: Option<usize>,
 ) -> Result<BrowserResponse> {
+    let request_url = request.url.clone();
     if request.cancel.is_none() {
         request.cancel = crate::cancel::current();
     }
+    let enforce_limit = move |response: BrowserResponse| -> Result<BrowserResponse> {
+        if let Some(limit) = exceeds_body_limit(response.html.len(), max_response_bytes) {
+            let url = if response.final_url.trim().is_empty() {
+                request_url.as_str()
+            } else {
+                response.final_url.as_str()
+            };
+            return Err(Error::Http(format!(
+                "browser response for {url}: {}",
+                body_too_large_message(limit)
+            )));
+        }
+        Ok(response)
+    };
     let wait_for_user = open || request.wait_for_user;
     let has_script = request
         .script
@@ -223,7 +240,7 @@ pub(crate) fn browser_request(
                     token.check()?;
                 }
                 if let Some(response) = broker.poll(&request_id)? {
-                    return Ok(response);
+                    return enforce_limit(response);
                 }
                 if let Some(limit) = timeout {
                     if started.elapsed() >= limit {
@@ -259,7 +276,8 @@ pub(crate) fn browser_request(
             browser.open(request)
         } else {
             browser.render(request)
-        };
+        }
+        .and_then(&enforce_limit);
         event::browser_finished(host, source_url, &event_url, &result, None);
         return result;
     }

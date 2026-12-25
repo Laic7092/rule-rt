@@ -62,11 +62,11 @@ stay aligned with upstream.
   - covered by `tests/ported_legado.rs` (plus existing header tests in
     `tests/upstream_compat.rs`)
 - `app/src/test/java/io/legado/app/model/CryptoJsCompatibilityTest.kt`
-  - global `CryptoJS` is installed in every JavaScript context before source
-    libs/scripts (MD5/SHA1/SHA256/HMAC, Base64, AES with explicit key/IV)
-  - `WordArray.random` and passphrase salts use an injected OS secure-random
-    binding instead of `Math.random`; the temporary binding is deleted after
-    patching CryptoJS
+  - global `CryptoJS` is exposed through a lazy global accessor before source
+    libs/scripts run and materializes on first access (MD5/SHA1/SHA256/HMAC,
+    Base64, AES with explicit key/IV)
+  - `WordArray.random` and passphrase salts use an OS secure-random native
+    binding instead of `Math.random`; no temporary random global is created
   - blank `jsLib` still exposes CryptoJS in header, URL/rule scripts
   - jsLib functions can access runtime bindings through explicit top-level
     `this`

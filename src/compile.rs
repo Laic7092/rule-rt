@@ -186,6 +186,7 @@ pub(crate) fn compile_source(
     max_toc_pages: usize,
     max_content_pages: usize,
     thread_count: usize,
+    max_response_bytes: Option<usize>,
     js: crate::js::JsConfig,
 ) -> Result<CompiledSource> {
     let source_url = source.book_source_url.trim().to_string();
@@ -383,7 +384,7 @@ pub(crate) fn compile_source(
     let cache = host
         .cache_store()
         .unwrap_or_else(|| std::sync::Arc::new(MemoryCacheStore::default()));
-    let mut http = HttpSession::new(&source, timeout, proxy, &host)?;
+    let mut http = HttpSession::new(&source, timeout, proxy, &host, max_response_bytes)?;
     http.attach_cache_store(cache.clone());
     let mut issues = report.issues;
     let source_base = match source.base_url() {
@@ -615,6 +616,7 @@ pub(crate) fn compile_rss_source(
     proxy: Option<&str>,
     host: HostBridge,
     max_content_pages: usize,
+    max_response_bytes: Option<usize>,
     js: crate::js::JsConfig,
 ) -> Result<CompiledRssSource> {
     let source_url = source.source_url.trim().to_string();
@@ -769,13 +771,16 @@ pub(crate) fn compile_rss_source(
         .cache_store()
         .unwrap_or_else(|| std::sync::Arc::new(MemoryCacheStore::default()));
     let mut http = HttpSession::new_from_parts(
-        source.header.as_deref(),
-        source.enabled_cookie_jar,
-        source.concurrent_rate.as_deref(),
-        &source.source_url,
-        timeout,
-        proxy,
         &host,
+        crate::http::HttpSessionOptions {
+            header: source.header.as_deref(),
+            enabled_cookie_jar: source.enabled_cookie_jar,
+            concurrent_rate: source.concurrent_rate.as_deref(),
+            source_url: &source.source_url,
+            timeout,
+            proxy,
+            max_response_bytes,
+        },
     )?;
     http.attach_cache_store(cache.clone());
     let source_projection = BookSource {

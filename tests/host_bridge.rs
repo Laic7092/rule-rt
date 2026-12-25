@@ -226,6 +226,43 @@ fn custom_http_transport_is_used_for_requests_and_js_cookies() {
 }
 
 #[test]
+fn custom_http_transport_respects_response_byte_limit() {
+    let mut transport = MockTransport::new();
+    transport.raw_bytes = vec![7; 64];
+    let raw = json!({
+        "bookSourceName": "limit-test",
+        "bookSourceUrl": "http://example.test",
+        "searchUrl": "/search",
+        "ruleSearch": { "bookList": "body" }
+    })
+    .to_string();
+
+    let limited_host = HostBridge::new().with_transport(Arc::new(transport.clone()));
+    let limited = Engine::new(
+        Config::default()
+            .with_host(limited_host)
+            .with_max_response_bytes(16),
+    )
+    .unwrap()
+    .compile_json(&raw)
+    .unwrap();
+    let error = limited.fetch_bytes("/bytes").unwrap_err();
+    assert!(matches!(error, Error::Http(_)), "{error:?}");
+    assert!(error.to_string().contains("exceeds limit"), "{error}");
+
+    let unlimited_host = HostBridge::new().with_transport(Arc::new(transport));
+    let unlimited = Engine::new(
+        Config::default()
+            .with_host(unlimited_host)
+            .without_max_response_bytes(),
+    )
+    .unwrap()
+    .compile_json(&raw)
+    .unwrap();
+    assert_eq!(unlimited.fetch_bytes("/bytes").unwrap().body.len(), 64);
+}
+
+#[test]
 fn browser_capability_powers_webview_urls_and_js_helpers() {
     let transport = MockTransport::new();
     let browser = MockBrowser::new();
@@ -584,4 +621,40 @@ fn login_header_put_during_rule_evaluation_applies_to_later_requests() {
         requests[1].headers.get("Authorization").map(String::as_str),
         Some("Bearer later")
     );
+}
+
+#[test]
+fn oversized_browser_response_respects_response_byte_limit() {
+    #[derive(Clone)]
+    struct HugeBrowser;
+
+    impl BrowserCapability for HugeBrowser {
+        fn render(&self, request: BrowserRequest) -> rule_rt::Result<BrowserResponse> {
+            Ok(BrowserResponse {
+                final_url: request.url,
+                html: format!("<html><body>{}</body></html>", "x".repeat(2048)),
+                status: 200,
+                headers: HashMap::new(),
+                cookies: Vec::new(),
+            })
+        }
+    }
+
+    let engine = Engine::new(
+        Config::default()
+            .with_max_response_bytes(256)
+            .with_browser(Arc::new(HugeBrowser)),
+    )
+    .unwrap();
+    let raw = json!({
+        "bookSourceName": "huge-browser",
+        "bookSourceUrl": "http://browser.example",
+        "searchUrl": "/page,{\"webView\":true}",
+        "ruleSearch": { "bookList": "div.book", "name": "a@text" }
+    })
+    .to_string();
+    let source = engine.compile_json(&raw).unwrap();
+    let error = source.search("x", 1).unwrap_err();
+    assert!(matches!(error, Error::Http(_)), "{error:?}");
+    assert!(error.to_string().contains("exceeds limit"), "{error}");
 }

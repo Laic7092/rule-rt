@@ -14,14 +14,15 @@ use reqwest::redirect::Policy;
 use crate::error::{Error, Result};
 use crate::event::{EngineEvent, SharedEventSink};
 use crate::host::{HostBridge, HttpRequest, HttpTransport};
+use crate::net_core::{
+    body_too_large_message, decode_body, effective_timeout, ensure_xml_declaration,
+    exceeds_body_limit, has_header, insert_cookie_if_absent, is_retryable_status,
+    merge_header_layers, remaining_timeout_budget, resolve_retry_count, retry_delay, MAX_REDIRECTS,
+};
 #[cfg(feature = "http")]
 use crate::net_core::{
-    compression_action, decode_deflate_body, explicit_timeout_ms, push_response_header,
+    compression_action, decode_deflate_body_with_limit, push_response_header,
     strip_content_encoding_headers, transparent_decoding_enabled, CompressionAction,
-};
-use crate::net_core::{
-    decode_body, effective_timeout, ensure_xml_declaration, has_header, insert_cookie_if_absent,
-    is_retryable_status, merge_header_layers, resolve_retry_count, retry_delay,
 };
 use crate::rate_limit::RateLimiter;
 use crate::spec::BookSource;
@@ -51,6 +52,7 @@ pub(crate) struct HttpSession {
     header_js: Option<String>,
     source_url: String,
     default_timeout: Duration,
+    max_response_bytes: Option<usize>,
     rate_limiter: RateLimiter,
     cookie_store: Option<SharedCookieStore>,
     cache_store: Option<SharedCacheStore>,
@@ -87,33 +89,51 @@ pub struct FetchedBytes {
     pub headers: HashMap<String, String>,
 }
 
+pub(crate) struct HttpSessionOptions<'a> {
+    pub header: Option<&'a str>,
+    pub enabled_cookie_jar: Option<bool>,
+    pub concurrent_rate: Option<&'a str>,
+    pub source_url: &'a str,
+    pub timeout: Duration,
+    pub proxy: Option<&'a str>,
+    pub max_response_bytes: Option<usize>,
+}
+
 impl HttpSession {
     pub fn new(
         source: &BookSource,
         timeout: Duration,
         proxy: Option<&str>,
         host: &HostBridge,
+        max_response_bytes: Option<usize>,
     ) -> Result<Self> {
         Self::new_from_parts(
-            source.header.as_deref(),
-            source.enabled_cookie_jar,
-            source.concurrent_rate.as_deref(),
-            &source.book_source_url,
-            timeout,
-            proxy,
             host,
+            HttpSessionOptions {
+                header: source.header.as_deref(),
+                enabled_cookie_jar: source.enabled_cookie_jar,
+                concurrent_rate: source.concurrent_rate.as_deref(),
+                source_url: &source.book_source_url,
+                timeout,
+                proxy,
+                max_response_bytes,
+            },
         )
     }
 
     pub(crate) fn new_from_parts(
-        header: Option<&str>,
-        enabled_cookie_jar: Option<bool>,
-        concurrent_rate: Option<&str>,
-        source_url: &str,
-        timeout: Duration,
-        proxy: Option<&str>,
         host: &HostBridge,
+        options: HttpSessionOptions<'_>,
     ) -> Result<Self> {
+        let HttpSessionOptions {
+            header,
+            enabled_cookie_jar,
+            concurrent_rate,
+            source_url,
+            timeout,
+            proxy,
+            max_response_bytes,
+        } = options;
         let header_js = header.and_then(crate::rule::extract_js_script);
         let source_proxy = extract_proxy_option(header)?;
         let effective_proxy = source_proxy.or_else(|| proxy.map(str::to_string));
@@ -183,9 +203,10 @@ impl HttpSession {
                         .build()
                         .map_err(|error| Error::Http(format!("build http client: {error}")))
                 };
-                let client = build_client(headers.clone(), Policy::limited(10), true)?;
+                let client = build_client(headers.clone(), Policy::limited(MAX_REDIRECTS), true)?;
                 let no_redirect_client = build_client(headers.clone(), Policy::none(), true)?;
-                let raw_client = build_client(headers.clone(), Policy::limited(10), false)?;
+                let raw_client =
+                    build_client(headers.clone(), Policy::limited(MAX_REDIRECTS), false)?;
                 let raw_no_redirect_client = build_client(headers, Policy::none(), false)?;
                 Backend::Reqwest {
                     client,
@@ -208,11 +229,26 @@ impl HttpSession {
             header_js,
             source_url: source_url.to_string(),
             default_timeout: timeout,
+            max_response_bytes,
             rate_limiter: RateLimiter::new(source_url, concurrent_rate),
             cookie_store,
             cache_store: None,
             event_sink,
         })
+    }
+
+    pub(crate) fn enforce_body_limit(&self, url: &str, len: usize) -> Result<()> {
+        if let Some(limit) = exceeds_body_limit(len, self.max_response_bytes) {
+            return Err(Error::Http(format!(
+                "read body from {url}: {}",
+                body_too_large_message(limit)
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn max_response_bytes(&self) -> Option<usize> {
+        self.max_response_bytes
     }
 
     pub(crate) fn attach_cache_store(&mut self, cache: SharedCacheStore) {
@@ -350,6 +386,22 @@ impl HttpSession {
             }
         }
         let timeout = effective_timeout(self.default_timeout, timeout_ms);
+        let budget_started = Instant::now();
+        let timeout_error = || Error::Timeout {
+            operation: format!("{method} {url}"),
+            after_ms: timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+        };
+        let retry_wait = |attempt: usize| -> Result<()> {
+            let delay = retry_delay(attempt);
+            let Some(remaining) = remaining_timeout_budget(timeout, budget_started.elapsed())
+            else {
+                return Err(timeout_error());
+            };
+            if delay >= remaining {
+                return Err(timeout_error());
+            }
+            crate::cancel::sleep(delay)
+        };
 
         match &self.backend {
             #[cfg(feature = "http")]
@@ -379,10 +431,10 @@ impl HttpSession {
                 let mut last_error = None;
                 for attempt in 0..=retries {
                     crate::cancel::check()?;
+                    let remaining = remaining_timeout_budget(timeout, budget_started.elapsed())
+                        .ok_or_else(timeout_error)?;
                     let mut request = client.request(method_parsed.clone(), url);
-                    if let Some(timeout) = explicit_timeout_ms(timeout_ms) {
-                        request = request.timeout(timeout);
-                    }
+                    request = request.timeout(remaining);
                     for (name, value) in &merged_headers {
                         if let (Ok(name), Ok(value)) = (
                             HeaderName::from_bytes(name.as_bytes()),
@@ -422,23 +474,22 @@ impl HttpSession {
                                 transparent,
                                 header_value(&response_headers, "content-encoding"),
                             );
-                            let bytes = response.bytes().map_err(|error| {
-                                Error::Http(format!("read body from {url}: {error}"))
-                            })?;
+                            let bytes =
+                                read_response_bytes(response, self.max_response_bytes, url)?;
                             let bytes = match action {
                                 CompressionAction::Deflate => {
                                     strip_content_encoding_headers(&mut response_headers);
-                                    decode_deflate_body(&bytes)?
+                                    decode_deflate_body_with_limit(&bytes, self.max_response_bytes)?
                                 }
                                 CompressionAction::PassthroughCompressed => {
                                     strip_content_encoding_headers(&mut response_headers);
-                                    bytes.to_vec()
+                                    bytes
                                 }
-                                CompressionAction::Raw => bytes.to_vec(),
+                                CompressionAction::Raw => bytes,
                             };
                             let retryable_status = is_retryable_status(status.as_u16());
                             if retryable_status && attempt < retries {
-                                crate::cancel::sleep(retry_delay(attempt))?;
+                                retry_wait(attempt)?;
                                 continue;
                             }
                             return Ok(FetchedBytes {
@@ -452,7 +503,7 @@ impl HttpSession {
                             crate::cancel::check()?;
                             last_error = Some(error.to_string());
                             if attempt < retries {
-                                crate::cancel::sleep(retry_delay(attempt))?;
+                                retry_wait(attempt)?;
                             }
                         }
                     }
@@ -466,12 +517,14 @@ impl HttpSession {
                 let mut last_error = None;
                 for attempt in 0..=retries {
                     crate::cancel::check()?;
+                    let remaining = remaining_timeout_budget(timeout, budget_started.elapsed())
+                        .ok_or_else(timeout_error)?;
                     let request = HttpRequest {
                         method: method.to_ascii_uppercase(),
                         url: url.to_string(),
                         headers: merged_headers.clone(),
                         body: body.map(|value| value.as_bytes().to_vec()),
-                        timeout: Some(timeout),
+                        timeout: Some(remaining),
                         follow_redirects: follow_redirects.unwrap_or(true),
                         cancel: crate::cancel::current(),
                     };
@@ -481,7 +534,7 @@ impl HttpSession {
                             let status = response.status;
                             let retryable_status = is_retryable_status(status);
                             if retryable_status && attempt < retries {
-                                crate::cancel::sleep(retry_delay(attempt))?;
+                                retry_wait(attempt)?;
                                 continue;
                             }
                             let final_url = if response.final_url.as_str().trim().is_empty() {
@@ -489,6 +542,7 @@ impl HttpSession {
                             } else {
                                 response.final_url
                             };
+                            self.enforce_body_limit(&final_url, response.body.len())?;
                             if let Some(store) = &self.cookie_store {
                                 for (name, value) in &response.headers {
                                     if name.eq_ignore_ascii_case("set-cookie") {
@@ -507,7 +561,7 @@ impl HttpSession {
                             crate::cancel::check()?;
                             last_error = Some(error.to_string());
                             if attempt < retries {
-                                crate::cancel::sleep(retry_delay(attempt))?;
+                                retry_wait(attempt)?;
                             }
                         }
                     }
@@ -649,6 +703,47 @@ fn is_login_header_site(source_key: &str, target_url: &str) -> bool {
         return true;
     };
     target_domain.eq_ignore_ascii_case(&source_domain)
+}
+
+#[cfg(feature = "http")]
+fn read_response_bytes(
+    mut response: reqwest::blocking::Response,
+    max_bytes: Option<usize>,
+    url: &str,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
+
+    if let Some(limit) = max_bytes {
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+        {
+            return Err(Error::Http(format!(
+                "read body from {url}: {}",
+                body_too_large_message(limit)
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        crate::cancel::check()?;
+        let read = response
+            .read(&mut chunk)
+            .map_err(|error| Error::Http(format!("read body from {url}: {error}")))?;
+        crate::cancel::check()?;
+        if read == 0 {
+            break;
+        }
+        if let Some(limit) = exceeds_body_limit(body.len().saturating_add(read), max_bytes) {
+            return Err(Error::Http(format!(
+                "read body from {url}: {}",
+                body_too_large_message(limit)
+            )));
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    Ok(body)
 }
 
 fn header_value<'a>(headers: &'a HashMap<String, String>, needle: &str) -> Option<&'a str> {
