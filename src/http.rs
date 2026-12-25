@@ -23,7 +23,7 @@ use crate::net_core::{
 };
 #[cfg(feature = "http")]
 use crate::net_core::{
-    compression_action, decode_deflate_body_with_limit, push_response_header,
+    compression_action, decode_content_encoded_body_with_limit, push_response_header,
     strip_content_encoding_headers, transparent_decoding_enabled, CompressionAction,
 };
 use crate::rate_limit::RateLimiter;
@@ -101,6 +101,40 @@ pub(crate) struct HttpSessionOptions<'a> {
     pub max_response_bytes: Option<usize>,
 }
 
+#[cfg(feature = "http")]
+struct SessionCookieProvider {
+    jar: Option<Arc<Jar>>,
+    store: Option<SharedCookieStore>,
+}
+
+#[cfg(feature = "http")]
+impl CookieStore for SessionCookieProvider {
+    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &url::Url) {
+        if let Some(store) = &self.store {
+            for value in cookie_headers {
+                if let Ok(cookie) = value.to_str() {
+                    store.set_cookie(url.as_str(), cookie);
+                }
+            }
+        } else if let Some(jar) = &self.jar {
+            jar.set_cookies(cookie_headers, url);
+        }
+    }
+
+    fn cookies(&self, url: &url::Url) -> Option<HeaderValue> {
+        if let Some(store) = &self.store {
+            let raw = store.cookie_header(url.as_str());
+            if raw.trim().is_empty() {
+                None
+            } else {
+                HeaderValue::from_str(&raw).ok()
+            }
+        } else {
+            self.jar.as_ref()?.cookies(url)
+        }
+    }
+}
+
 impl HttpSession {
     pub fn new(
         source: &BookSource,
@@ -166,6 +200,12 @@ impl HttpSession {
                 let cookie_enabled = enabled_cookie_jar.unwrap_or(true);
                 let jar =
                     (cookie_store.is_none() && cookie_enabled).then(|| Arc::new(Jar::default()));
+                let cookie_provider = cookie_enabled.then(|| {
+                    Arc::new(SessionCookieProvider {
+                        jar: jar.clone(),
+                        store: cookie_store.clone(),
+                    })
+                });
                 let proxy = effective_proxy;
                 let mut headers = HeaderMap::new();
                 for (name, value) in &default_headers {
@@ -176,15 +216,14 @@ impl HttpSession {
                         headers.insert(name, value);
                     }
                 }
-                let build_client = |headers: HeaderMap,
-                                    redirect: Policy,
-                                    transparent: bool|
-                 -> Result<Client> {
+                let build_client = |headers: HeaderMap, redirect: Policy| -> Result<Client> {
+                    // Response decoding is handled explicitly in
+                    // `request_bytes_inner` so stacked Content-Encoding values
+                    // and raw deflate streams are decoded with one shared limit
+                    // policy.
                     let mut builder = Client::builder()
-                        .gzip(transparent)
-                        .brotli(transparent)
-                        // Handle both zlib-wrapped and raw deflate in
-                        // `decode_deflate_body`; reqwest only handles zlib.
+                        .gzip(false)
+                        .brotli(false)
                         .deflate(false)
                         .timeout(timeout)
                         .connect_timeout(Duration::from_secs(10))
@@ -192,8 +231,8 @@ impl HttpSession {
                         .danger_accept_invalid_certs(true)
                         .danger_accept_invalid_hostnames(true)
                         .default_headers(headers);
-                    if let Some(shared) = &jar {
-                        builder = builder.cookie_provider(shared.clone());
+                    if let Some(provider) = &cookie_provider {
+                        builder = builder.cookie_provider(provider.clone());
                     }
                     if let Some(proxy) = proxy.as_deref().filter(|value| !value.trim().is_empty()) {
                         let proxy = reqwest::Proxy::all(proxy).map_err(|error| {
@@ -205,11 +244,10 @@ impl HttpSession {
                         .build()
                         .map_err(|error| Error::Http(format!("build http client: {error}")))
                 };
-                let client = build_client(headers.clone(), Policy::limited(MAX_REDIRECTS), true)?;
-                let no_redirect_client = build_client(headers.clone(), Policy::none(), true)?;
-                let raw_client =
-                    build_client(headers.clone(), Policy::limited(MAX_REDIRECTS), false)?;
-                let raw_no_redirect_client = build_client(headers, Policy::none(), false)?;
+                let client = build_client(headers.clone(), Policy::limited(MAX_REDIRECTS))?;
+                let no_redirect_client = build_client(headers.clone(), Policy::none())?;
+                let raw_client = build_client(headers.clone(), Policy::limited(MAX_REDIRECTS))?;
+                let raw_no_redirect_client = build_client(headers, Policy::none())?;
                 Backend::Reqwest {
                     client,
                     no_redirect_client,
@@ -438,12 +476,18 @@ impl HttpSession {
                     let mut request = client.request(method_parsed.clone(), url);
                     request = request.timeout(remaining);
                     for (name, value) in &merged_headers {
-                        if let (Ok(name), Ok(value)) = (
-                            HeaderName::from_bytes(name.as_bytes()),
-                            HeaderValue::from_str(value),
-                        ) {
-                            request = request.header(name, value);
-                        }
+                        let header_name =
+                            HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                                Error::Http(format!(
+                                    "invalid request header name `{name}`: {error}"
+                                ))
+                            })?;
+                        let header_value = HeaderValue::from_str(value).map_err(|error| {
+                            Error::Http(format!(
+                                "invalid request header value for `{name}`: {error}"
+                            ))
+                        })?;
+                        request = request.header(header_name, header_value);
                     }
                     if let Some(body) = body {
                         request = request.body(body.to_string());
@@ -479,13 +523,14 @@ impl HttpSession {
                             let bytes =
                                 read_response_bytes(response, self.max_response_bytes, url)?;
                             let bytes = match action {
-                                CompressionAction::Deflate => {
+                                CompressionAction::Decode(encodings) => {
+                                    let decoded = decode_content_encoded_body_with_limit(
+                                        &bytes,
+                                        &encodings,
+                                        self.max_response_bytes,
+                                    )?;
                                     strip_content_encoding_headers(&mut response_headers);
-                                    decode_deflate_body_with_limit(&bytes, self.max_response_bytes)?
-                                }
-                                CompressionAction::PassthroughCompressed => {
-                                    strip_content_encoding_headers(&mut response_headers);
-                                    bytes
+                                    decoded
                                 }
                                 CompressionAction::Raw => bytes,
                             };

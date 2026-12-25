@@ -9,13 +9,14 @@ use cbc::cipher::{
 };
 use chrono::{TimeZone, Utc};
 use rquickjs::context::EvalOptions;
-use rquickjs::{Context, Ctx, Function, Object, Runtime, Value as JsValue};
+use rquickjs::{Context, Ctx, Function, Object, Persistent, Runtime, Value as JsValue};
 use serde_json::json;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::cancel::CancelToken;
 use crate::dom::{self, Item};
+use crate::engine::{build_operation_vars, fetch_url_with_context, FetchInput};
 use crate::error::{Error, Result};
 use crate::host::{BrowserRequest, HostBridge};
 use crate::http::HttpSession;
@@ -29,6 +30,7 @@ pub struct RuntimeState {
     pub http: HttpSession,
     pub host: HostBridge,
     pub source: BookSource,
+    pub source_base: url::Url,
     pub variables: SharedVariableStore,
     pub cache: SharedCacheStore,
     pub key: Option<String>,
@@ -142,18 +144,80 @@ impl JsDeadline {
     }
 }
 
-fn build_runtime(state: Option<&RuntimeState>) -> Result<(Runtime, JsDeadline)> {
-    let config = js_config(state);
+thread_local! {
+    static ACTIVE_JS_DEADLINE: RefCell<Option<JsDeadline>> = const { RefCell::new(None) };
+}
+
+fn build_runtime(config: &JsConfig) -> Result<Runtime> {
     let runtime = Runtime::new().map_err(|error| Error::Js(error.to_string()))?;
     runtime.set_max_stack_size(config.max_stack_size.max(64 * 1024));
     runtime.set_memory_limit(config.memory_limit.max(1024 * 1024));
-    let deadline = JsDeadline::new(config.timeout);
-    let interrupt_deadline = deadline.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || {
-        crate::cancel::is_cancelled() || interrupt_deadline.expired()
+    runtime.set_interrupt_handler(Some(Box::new(|| {
+        crate::cancel::is_cancelled()
+            || ACTIVE_JS_DEADLINE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(JsDeadline::expired)
+            })
     })));
-    Ok((runtime, deadline))
+    Ok(runtime)
 }
+
+struct ActiveDeadlineGuard {
+    previous: Option<JsDeadline>,
+}
+
+impl Drop for ActiveDeadlineGuard {
+    fn drop(&mut self) {
+        ACTIVE_JS_DEADLINE.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+fn install_active_deadline(deadline: JsDeadline) -> ActiveDeadlineGuard {
+    let previous = ACTIVE_JS_DEADLINE.with(|slot| slot.borrow_mut().replace(deadline));
+    ActiveDeadlineGuard { previous }
+}
+
+const MAX_SESSION_EVALS: u64 = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JsSessionKey {
+    js_lib: String,
+    source_info: String,
+    book_info: String,
+    chapter_info: String,
+    rss_info: String,
+    memory_limit: usize,
+    max_stack_size: usize,
+}
+
+/// Reusable QuickJS runtime/context for repeated field evaluations on the
+/// same thread. Baseline globals (shim + jsLib) are restored before every
+/// evaluation and the context is rebuilt periodically to bound mutation leaks.
+struct JsSession {
+    // Drop order matters: persistent handles must die before the runtime.
+    baseline: Option<Persistent<Object<'static>>>,
+    context: Context,
+    _runtime: Runtime,
+    key: JsSessionKey,
+    evals: u64,
+}
+
+thread_local! {
+    static JS_SESSION: RefCell<Option<JsSession>> = const { RefCell::new(None) };
+    static JS_SESSION_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct SessionActiveGuard {
+    previous: bool,
+}
+
+impl Drop for SessionActiveGuard {
+    fn drop(&mut self) {
+        JS_SESSION_ACTIVE.with(|active| active.set(self.previous));
+    }
+}
+
 
 pub struct RuntimeGuard {
     previous: Option<RuntimeState>,
@@ -163,6 +227,7 @@ pub struct RuntimeGuard {
 impl Drop for RuntimeGuard {
     fn drop(&mut self) {
         crate::dom::clear_query_cache();
+        crate::rule::clear_compiled_rule_cache();
         ACTIVE_RUNTIME.with(|cell| *cell.borrow_mut() = self.previous.take());
     }
 }
@@ -312,41 +377,11 @@ fn eval_js_with_bindings_mode(
     };
     let _content = content_scope(&context_html, base_url, vars);
 
-    let timeout = js_config(runtime_state.as_ref()).timeout;
-    let (runtime, deadline) = build_runtime(runtime_state.as_ref())?;
-    let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
-
-    let result = context.with(|ctx| {
-        install_host(&ctx, runtime_state.as_ref(), deadline.clone())?;
-        install_runtime_libraries(&ctx)?;
-        let source = runtime_state.as_ref();
-        if let Some(source) = source {
-            if let Some(lib) = source
-                .source
-                .js_lib
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                if let Err(error) = eval_raw(&ctx, lib) {
-                    return Err(Error::Js(format!("jsLib failed: {error}")));
-                }
-            }
-        }
-        set_input(&ctx, input, base_url, vars, runtime_state.as_ref())?;
-        set_bindings(&ctx, bindings)?;
-        run_script_mode(&ctx, script, scalar)
-    });
-    if crate::cancel::is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    if deadline.expired() {
-        return Err(Error::Timeout {
-            operation: "javascript evaluation".to_string(),
-            after_ms: timeout.as_millis() as u64,
-        });
-    }
-    result
+    with_js_context(runtime_state.as_ref(), |ctx| {
+        set_input(ctx, input, base_url, vars, runtime_state.as_ref())?;
+        set_bindings(ctx, bindings)?;
+        run_script_mode(ctx, script, scalar)
+    })
 }
 
 /// Evaluate `loginCheckJs` with the response exposed as a `StrResponse`.
@@ -368,25 +403,9 @@ pub fn eval_login_check_response(
     }
     let runtime_state = active_runtime();
     let _content = content_scope(body, url, vars);
-    let timeout = js_config(runtime_state.as_ref()).timeout;
-    let (runtime, deadline) = build_runtime(runtime_state.as_ref())?;
-    let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
-    let output = context.with(|ctx| {
-        install_host(&ctx, runtime_state.as_ref(), deadline.clone())?;
-        install_runtime_libraries(&ctx)?;
-        if let Some(source) = runtime_state.as_ref() {
-            if let Some(lib) = source
-                .source
-                .js_lib
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                eval_raw(&ctx, lib).map_err(|error| Error::Js(format!("jsLib failed: {error}")))?;
-            }
-        }
+    let output = with_js_context(runtime_state.as_ref(), |ctx| {
         set_input(
-            &ctx,
+            ctx,
             &JsInput::Text(body.to_string()),
             url,
             vars,
@@ -404,12 +423,12 @@ pub fn eval_login_check_response(
              globalThis.__initialResult = globalThis.result;",
             envelope
         );
-        eval_raw(&ctx, &setup).map_err(Error::Js)?;
-        let mut value = match eval_raw(&ctx, script) {
+        eval_raw(ctx, &setup).map_err(Error::Js)?;
+        let mut value = match eval_raw(ctx, script) {
             Ok(value) => value,
             Err(error) => {
                 let wrapped = format!("(function() {{\n{script}\n}})()");
-                eval_raw(&ctx, &wrapped).map_err(|second| {
+                eval_raw(ctx, &wrapped).map_err(|second| {
                     if error.contains("return") || second.contains("return") {
                         Error::Js(second)
                     } else {
@@ -420,7 +439,7 @@ pub fn eval_login_check_response(
         };
         if value.is_undefined() || value.is_null() {
             if let Ok(fallback) = eval_raw(
-                &ctx,
+                ctx,
                 "(function(){ return (result !== __initialResult) ? result : undefined; })()",
             ) {
                 if !fallback.is_undefined() && !fallback.is_null() {
@@ -431,27 +450,14 @@ pub fn eval_login_check_response(
         ctx.globals()
             .set("__loginResultForOutput", value)
             .map_err(js_err)?;
-        let out = eval_raw(
-            &ctx,
-            "globalThis.__loginCheckOutput(__loginResultForOutput)",
-        )
-        .map_err(Error::Js)?;
+        let out = eval_raw(ctx, "globalThis.__loginCheckOutput(__loginResultForOutput)")
+            .map_err(Error::Js)?;
         Ok::<String, Error>(
             out.as_string()
                 .and_then(|value| value.to_string().ok())
                 .unwrap_or_default(),
         )
-    });
-    if crate::cancel::is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    if deadline.expired() {
-        return Err(Error::Timeout {
-            operation: "javascript evaluation".to_string(),
-            after_ms: timeout.as_millis() as u64,
-        });
-    }
-    let output = output?;
+    })?;
     Ok(parse_login_check_output(&output, body, url, status))
 }
 
@@ -513,32 +519,217 @@ pub fn eval_url_script(
     crate::cancel::check()?;
     let runtime_state = active_runtime();
     let _content = content_scope("", base_url, vars);
-    let timeout = js_config(runtime_state.as_ref()).timeout;
-    let (runtime, deadline) = build_runtime(runtime_state.as_ref())?;
-    let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
-    let result = context.with(|ctx| {
-        install_host(&ctx, runtime_state.as_ref(), deadline.clone())?;
-        install_runtime_libraries(&ctx)?;
-        if let Some(source) = runtime_state.as_ref() {
-            if let Some(lib) = source
-                .source
-                .js_lib
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                eval_raw(&ctx, lib).map_err(|error| Error::Js(format!("jsLib failed: {error}")))?;
-            }
-        }
+    with_js_context(runtime_state.as_ref(), |ctx| {
         set_input(
-            &ctx,
+            ctx,
             &JsInput::Text(result_input.to_string()),
             base_url,
             vars,
             runtime_state.as_ref(),
         )?;
-        run_script(&ctx, script)
-    });
+        run_script(ctx, script)
+    })
+}
+
+fn install_runtime_libraries(ctx: &Ctx<'_>) -> Result<()> {
+    eval_raw(ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
+    Ok(())
+}
+
+fn eval_source_lib(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
+    let Some(source) = state else {
+        return Ok(());
+    };
+    let Some(lib) = source
+        .source
+        .js_lib
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    eval_raw(ctx, lib)
+        .map(|_| ())
+        .map_err(|error| Error::Js(format!("jsLib failed: {error}")))
+}
+
+fn source_info_value(source: &BookSource) -> serde_json::Value {
+    json!({
+        "key": source.book_source_url,
+        "bookSourceUrl": source.book_source_url,
+        "name": source.book_source_name,
+        "comment": source.book_source_comment.clone().unwrap_or_default(),
+        "variableComment": source.variable_comment.clone().unwrap_or_default(),
+        "type": source.source_type(),
+    })
+}
+
+fn session_key(state: Option<&RuntimeState>) -> JsSessionKey {
+    let config = js_config(state);
+    let js_lib = state
+        .and_then(|state| {
+            state
+                .source
+                .js_lib
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+    JsSessionKey {
+        js_lib,
+        source_info: state
+            .map(|state| source_info_value(&state.source).to_string())
+            .unwrap_or_default(),
+        book_info: state
+            .map(|state| {
+                serde_json::to_value(state.book.clone().unwrap_or_default())
+                    .unwrap_or_else(|_| json!({}))
+                    .to_string()
+            })
+            .unwrap_or_default(),
+        chapter_info: state
+            .map(|state| {
+                serde_json::to_value(state.chapter.clone().unwrap_or_default())
+                    .unwrap_or_else(|_| json!({}))
+                    .to_string()
+            })
+            .unwrap_or_default(),
+        rss_info: state
+            .map(|state| {
+                serde_json::to_value(state.rss_article.clone().unwrap_or_default())
+                    .unwrap_or_else(|_| json!({}))
+                    .to_string()
+            })
+            .unwrap_or_default(),
+        memory_limit: config.memory_limit,
+        max_stack_size: config.max_stack_size,
+    }
+}
+
+fn snapshot_baseline(ctx: &Ctx<'_>) -> Result<Persistent<Object<'static>>> {
+    let value = eval_raw(
+        ctx,
+        "(function(){ var holder = {}; var keys = Object.getOwnPropertyNames(globalThis); \
+         for (var i = 0; i < keys.length; i++) { \
+           var key = keys[i]; \
+           holder[key] = Object.getOwnPropertyDescriptor(globalThis, key); \
+         } \
+         return holder; })()",
+    )
+    .map_err(Error::Js)?;
+    let object = value
+        .into_object()
+        .ok_or_else(|| Error::Js("baseline snapshot is not an object".to_string()))?;
+    Ok(Persistent::save(ctx, object))
+}
+
+fn reset_baseline(ctx: &Ctx<'_>, baseline: &Persistent<Object<'static>>) -> Result<()> {
+    let holder = baseline.clone().restore(ctx).map_err(js_err)?;
+    let globals = ctx.globals();
+    globals
+        .set("__engineResetHolder", holder)
+        .map_err(js_err)?;
+    eval_raw(
+        ctx,
+        "(function(){ \
+           var holder = globalThis.__engineResetHolder; \
+           try { delete globalThis.__engineResetHolder; } catch (e) {} \
+           if (!holder) return; \
+           var keep = {}; \
+           var keys = Object.keys(holder); \
+           for (var i = 0; i < keys.length; i++) { \
+             var key = keys[i]; \
+             keep[key] = true; \
+             try { Object.defineProperty(globalThis, key, holder[key]); } catch (e) {} \
+           } \
+           var current = Object.getOwnPropertyNames(globalThis); \
+           for (var j = 0; j < current.length; j++) { \
+             var key = current[j]; \
+             if (!keep[key] && key.indexOf('__engineReset') !== 0) { \
+               try { delete globalThis[key]; } catch (e) {} \
+             } \
+           } \
+           if (typeof globalThis.__engineResetShim === 'function') { \
+             try { globalThis.__engineResetShim(); } catch (e) {} \
+           } \
+         })()",
+    )
+    .map_err(Error::Js)?;
+    Ok(())
+}
+
+fn build_session(
+    key: JsSessionKey,
+    state: Option<&RuntimeState>,
+    config: &JsConfig,
+    deadline: &JsDeadline,
+) -> Result<JsSession> {
+    let runtime = build_runtime(config)?;
+    let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
+    let baseline = context.with(|ctx| {
+        install_host(&ctx, state, deadline.clone())?;
+        install_runtime_libraries(&ctx)?;
+        eval_source_lib(&ctx, state)?;
+        snapshot_baseline(&ctx)
+    })?;
+    Ok(JsSession {
+        baseline: Some(baseline),
+        context,
+        _runtime: runtime,
+        key,
+        evals: 0,
+    })
+}
+
+fn with_js_context<R>(
+    state: Option<&RuntimeState>,
+    f: impl FnOnce(&Ctx<'_>) -> Result<R>,
+) -> Result<R> {
+    crate::cancel::check()?;
+    let config = js_config(state);
+    let timeout = config.timeout;
+    let deadline = JsDeadline::new(timeout);
+    let _deadline_guard = install_active_deadline(deadline.clone());
+    let nested = JS_SESSION_ACTIVE.with(|active| active.replace(true));
+    let _active_guard = SessionActiveGuard { previous: nested };
+    let result = if nested {
+        // Re-entrant evaluation (for example a JS rule calling a Java helper
+        // that evaluates another rule) cannot share the locked session runtime.
+        let runtime = build_runtime(&config)?;
+        let context = Context::full(&runtime).map_err(|error| Error::Js(error.to_string()))?;
+        context.with(|ctx| {
+            install_host(&ctx, state, deadline.clone())?;
+            install_runtime_libraries(&ctx)?;
+            eval_source_lib(&ctx, state)?;
+            f(&ctx)
+        })
+    } else {
+        let key = session_key(state);
+        JS_SESSION.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let rebuild = slot
+                .as_ref()
+                .is_none_or(|session| session.key != key || session.evals >= MAX_SESSION_EVALS);
+            if rebuild {
+                *slot = Some(build_session(key.clone(), state, &config, &deadline)?);
+            }
+            let session = slot.as_mut().expect("session was just built");
+            session.evals += 1;
+            let baseline = session
+                .baseline
+                .as_ref()
+                .expect("session baseline exists")
+                .clone();
+            session.context.with(|ctx| {
+                reset_baseline(&ctx, &baseline)?;
+                install_host(&ctx, state, deadline.clone())?;
+                f(&ctx)
+            })
+        })
+    };
     if crate::cancel::is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -549,11 +740,6 @@ pub fn eval_url_script(
         });
     }
     result
-}
-
-fn install_runtime_libraries(ctx: &Ctx<'_>) -> Result<()> {
-    eval_raw(ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
-    Ok(())
 }
 
 fn secure_random_int() -> f64 {
@@ -570,7 +756,12 @@ fn secure_random_int() -> f64 {
 
 fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadline) -> Result<()> {
     let globals = ctx.globals();
-    let native = Object::new(ctx.clone()).map_err(js_err)?;
+    // The JS shim caches `globalThis.__native`; mutate the existing object in
+    // place so reused sessions refresh the native callbacks for each eval.
+    let native: Object = match globals.get("__native") {
+        Ok(native) => native,
+        Err(_) => Object::new(ctx.clone()).map_err(js_err)?,
+    };
 
     native
         .set(
@@ -593,7 +784,6 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
         )
         .map_err(js_err)?;
 
-    let http = state.map(|state| state.http.clone());
     let runtime_state = state.cloned();
     let http_deadline = deadline.clone();
     native
@@ -603,120 +793,47 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
                 ctx.clone(),
                 move |method: String, url: String, body: String, headers_json: String| -> String {
                     let _deadline_refresh = http_deadline.guard();
-                    let Some(http) = http.as_ref() else {
+                    let Some(state) = runtime_state.as_ref() else {
                         return json!({"ok": false, "error": "no active http session"}).to_string();
                     };
                     let spec = crate::request::UrlSpec::parse(url.trim());
-                    let mut headers: HashMap<String, String> =
+                    let extra_headers: HashMap<String, String> =
                         serde_json::from_str(&headers_json).unwrap_or_default();
-                    let mut final_headers = spec.headers.clone();
-                    final_headers.extend(headers.drain());
-                    let final_method = spec
+                    let effective_method = spec
                         .method
                         .clone()
                         .unwrap_or_else(|| method.trim().to_ascii_uppercase());
-                    let mut resolved_url = spec.url.trim().to_string();
-                    if let Some(state) = runtime_state.as_ref() {
-                        if url::Url::parse(&resolved_url).is_err() {
-                            if let Ok(base) = url::Url::parse(&state.source.book_source_url) {
-                                if let Ok(joined) = base.join(&resolved_url) {
-                                    resolved_url = joined.to_string();
-                                }
-                            }
-                        }
-                    }
-                    let origin_base = crate::request::base_origin_string(&resolved_url);
-                    if let Some(state) = runtime_state.as_ref() {
-                        if let Some(script) = spec.js.as_deref() {
-                            let vars = state.variables.list(&crate::store::source_namespace(
-                                &state.source.book_source_url,
-                            ));
-                            if let Ok(output) = eval_js(
-                                script,
-                                &JsInput::Text(resolved_url.clone()),
-                                &origin_base,
-                                &vars,
-                            ) {
-                                let output = output.trim();
-                                if !output.is_empty() {
-                                    resolved_url = output.to_string();
-                                    if url::Url::parse(&resolved_url).is_err() {
-                                        if let Ok(base) =
-                                            url::Url::parse(&state.source.book_source_url)
-                                        {
-                                            if let Ok(joined) = base.join(&resolved_url) {
-                                                resolved_url = joined.to_string();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let resolved_url =
-                        crate::request::encode_url_query(&resolved_url, spec.charset.as_deref());
-                    let raw_body = spec.body.clone().or_else(|| {
-                        (!body.is_empty() || final_method == "POST").then_some(body.clone())
-                    });
-                    let final_body = crate::request::encode_form_body_for_charset(
-                        &final_method,
-                        raw_body.as_deref(),
-                        &mut final_headers,
-                        spec.charset.as_deref(),
+                    let default_body =
+                        (!body.is_empty() || effective_method == "POST").then_some(body.as_str());
+                    let vars = build_operation_vars(
+                        &state.source,
+                        &state.variables,
+                        state.key.as_deref(),
+                        state.page,
+                        state.book.as_ref(),
+                        state.chapter.as_ref(),
                     );
-                    match http.request_options(
-                        &final_method,
-                        &resolved_url,
-                        &final_headers,
-                        final_body.as_deref(),
-                        crate::http::RequestOptions {
-                            retry: spec.retry,
-                            timeout_ms: spec.timeout_ms,
-                            forced_charset: spec.charset.as_deref(),
-                            follow_redirects: spec.follow_redirects,
-                            raw_hex: spec.response_type.is_some(),
+                    match fetch_url_with_context(
+                        &state.http,
+                        &state.host,
+                        &state.source,
+                        &state.source_base,
+                        FetchInput {
+                            spec: &spec,
+                            extra_headers: &extra_headers,
+                            default_method: Some(method.as_str()),
+                            default_body,
                         },
+                        &vars,
                     ) {
-                        Ok(mut fetched) => {
-                            if let Some(body_js) = spec
-                                .body_js
-                                .as_deref()
-                                .filter(|_| spec.response_type.is_none())
-                            {
-                                let vars = runtime_state
-                                    .as_ref()
-                                    .map(|state| {
-                                        state.variables.list(&crate::store::source_namespace(
-                                            &state.source.book_source_url,
-                                        ))
-                                    })
-                                    .unwrap_or_default();
-                                match eval_js(
-                                    body_js,
-                                    &JsInput::Text(fetched.body.clone()),
-                                    &origin_base,
-                                    &vars,
-                                ) {
-                                    Ok(output) => fetched.body = output,
-                                    Err(error) => {
-                                        return json!({
-                                            "ok": false,
-                                            "error": error.to_string(),
-                                            "body": ""
-                                        })
-                                        .to_string();
-                                    }
-                                }
-                            }
-                            json!({
-                                "ok": true,
-                                "body": fetched.body,
-                                "url": fetched.final_url,
-                                "code": fetched.status,
-                                "headers": fetched.headers,
-                            })
-                            .to_string()
-                        }
+                        Ok(fetched) => json!({
+                            "ok": true,
+                            "body": fetched.body,
+                            "url": fetched.final_url,
+                            "code": fetched.status,
+                            "headers": fetched.headers,
+                        })
+                        .to_string(),
                         Err(error) => {
                             json!({"ok": false, "error": error.to_string(), "body": ""}).to_string()
                         }
@@ -1716,14 +1833,7 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
 
     globals.set("__native", native).map_err(js_err)?;
     if let Some(state) = state {
-        let source_info = json!({
-            "key": state.source.book_source_url,
-            "bookSourceUrl": state.source.book_source_url,
-            "name": state.source.book_source_name,
-            "comment": state.source.book_source_comment.clone().unwrap_or_default(),
-            "variableComment": state.source.variable_comment.clone().unwrap_or_default(),
-            "type": state.source.source_type(),
-        });
+        let source_info = source_info_value(&state.source);
         let source_json = source_info.to_string();
         let source_value: JsValue = ctx
             .json_parse(source_json)
@@ -1820,11 +1930,30 @@ fn set_input(
     globals
         .set("page", state.map(|s| s.page).unwrap_or(1))
         .map_err(js_err)?;
-    for (name, value) in vars {
-        if name == "key" || name == "page" {
-            continue;
-        }
-        globals.set(name.as_str(), value.as_str()).map_err(js_err)?;
+    if !vars.is_empty() {
+        let filtered: serde_json::Map<String, serde_json::Value> = vars
+            .iter()
+            .filter(|(name, _)| name.as_str() != "key" && name.as_str() != "page")
+            .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+            .collect();
+        let parsed: JsValue = ctx
+            .json_parse(serde_json::Value::Object(filtered).to_string())
+            .map_err(|error| Error::Js(error.to_string()))?;
+        globals.set("__engineVars", parsed).map_err(js_err)?;
+        // Only expose operation variables that do not collide with engine or
+        // compatibility-layer globals (`result`, `url`, `java`, `source`, ...).
+        eval_raw(
+            ctx,
+            "(function(){ var v = globalThis.__engineVars; try { delete globalThis.__engineVars; } catch (e) {} \
+             if (!v || typeof v !== 'object') return; \
+             var keys = Object.keys(v); \
+             for (var i = 0; i < keys.length; i++) { \
+               var k = keys[i]; \
+               if (k === 'key' || k === 'page' || k === '__engineVars') continue; \
+               try { if (k in globalThis) continue; globalThis[k] = v[k]; } catch (e) {} \
+             } })()",
+        )
+        .map_err(Error::Js)?;
     }
     Ok(())
 }

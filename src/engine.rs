@@ -9,13 +9,14 @@ use crate::dom::{Item, ParsedBody};
 use crate::error::{Error, Result};
 use crate::host::BrowserRequest;
 use crate::host::HostBridge;
-use crate::http::{Fetched, FetchedBytes, RequestOptions};
+use crate::http::{Fetched, FetchedBytes, HttpSession, RequestOptions};
 use crate::js::{JsConfig, JsInput};
 use crate::pipeline::{body_root_item, extract_media_resources};
 use crate::request::{base_origin_string, encode_form_body_for_charset, encode_url_query, UrlSpec};
 use crate::rule::{render_url_rule, RulePlan};
 use crate::spec::{
-    Book, Chapter, ContentOutcome, ExploreEntry, MediaKind, MediaResource, SearchBook, TocOutcome,
+    Book, BookSource, Chapter, ContentOutcome, ExploreEntry, MediaKind, MediaResource, SearchBook,
+    TocOutcome,
 };
 
 const DEFAULT_MAX_TOC_PAGES: usize = 40;
@@ -69,8 +70,8 @@ impl Config {
     }
 
     pub fn with_page_caps(mut self, max_toc_pages: usize, max_content_pages: usize) -> Self {
-        self.max_toc_pages = max_toc_pages;
-        self.max_content_pages = max_content_pages;
+        self.max_toc_pages = max_toc_pages.max(1);
+        self.max_content_pages = max_content_pages.max(1);
         self
     }
 
@@ -248,6 +249,7 @@ impl CompiledSource {
             http: self.http.clone(),
             host: self.host.clone(),
             source: self.source.clone(),
+            source_base: self.source_base.clone(),
             variables: self.variables.clone(),
             cache: self.cache.clone(),
             key: key.map(str::to_string),
@@ -268,32 +270,7 @@ impl CompiledSource {
         book: Option<&Book>,
         chapter: Option<&Chapter>,
     ) -> HashMap<String, String> {
-        let mut vars = HashMap::new();
-        for (name, value) in self.variables.list(&crate::store::source_namespace(
-            &self.source.book_source_url,
-        )) {
-            if !name.starts_with("__") {
-                vars.insert(name, value);
-            }
-        }
-        if let Some(key) = key {
-            vars.insert("key".to_string(), key.to_string());
-            vars.insert("searchKey".to_string(), key.to_string());
-        }
-        vars.insert("page".to_string(), page.to_string());
-        if let Some(book) = book {
-            vars.insert("bookName".to_string(), book.name.clone());
-            vars.insert("bookAuthor".to_string(), book.author.clone());
-            vars.insert("bookUrl".to_string(), book.book_url.clone());
-            vars.insert("bookKind".to_string(), book.kind.clone());
-            vars.insert("bookIntro".to_string(), book.intro.clone());
-        }
-        if let Some(chapter) = chapter {
-            vars.insert("title".to_string(), chapter.title.clone());
-            vars.insert("chapterTitle".to_string(), chapter.title.clone());
-            vars.insert("chapterUrl".to_string(), chapter.url.clone());
-        }
-        vars
+        build_operation_vars(&self.source, &self.variables, key, page, book, chapter)
     }
 
     pub(crate) fn apply_puts(
@@ -318,162 +295,21 @@ impl CompiledSource {
         base: &Url,
         vars: &HashMap<String, String>,
     ) -> Result<Fetched> {
-        crate::cancel::check()?;
         let spec = UrlSpec::parse(raw_url.trim());
-        let mut url = self.resolve_url_string(base, &spec.url);
-        let origin_base = base_origin_string(&url);
-        if let Some(script) = spec.js.as_deref() {
-            let output =
-                crate::js::eval_js(script, &JsInput::Text(url.clone()), &origin_base, vars)?;
-            let output = output.trim();
-            if !output.is_empty() {
-                url = self.resolve_url_string(base, output);
-            }
-        }
-        let url = encode_url_query(&url, spec.charset.as_deref());
-        let method = spec.method.clone().unwrap_or_else(|| "GET".to_string());
-        let mut headers = spec.headers.clone();
-        let body = encode_form_body_for_charset(
-            &method,
-            spec.body.as_deref(),
-            &mut headers,
-            spec.charset.as_deref(),
-        );
-        crate::cancel::check()?;
-        let raw_hex = spec.response_type.is_some();
-        let mut fetched = if spec.web_view {
-            if !self.host.has_browser() {
-                return Err(Error::UnsupportedRule {
-                    rule: "webView".to_string(),
-                    reason: "webView requests require a host BrowserCapability or BrowserBroker"
-                        .to_string(),
-                });
-            }
-            crate::cancel::check()?;
-            self.http.acquire_rate_limit()?;
-            crate::cancel::check()?;
-            let mut browser_headers = self.http.request_headers_for(&url);
-            browser_headers.extend(headers.clone());
-            let response = crate::browser::browser_request(
-                &self.host,
-                Some(self.source.book_source_url.clone()),
-                BrowserRequest {
-                    url: url.clone(),
-                    method: Some(method.clone()),
-                    headers: browser_headers,
-                    body: body.clone(),
-                    script: spec.web_js.clone(),
-                    timeout_ms: spec.timeout_ms,
-                    cancel: crate::cancel::current(),
-                    ..Default::default()
-                },
-                false,
-                self.http.max_response_bytes(),
-            )?;
-            crate::cancel::check()?;
-            let final_url = if response.final_url.trim().is_empty() {
-                url
-            } else {
-                response.final_url
-            };
-            for cookie in &response.cookies {
-                self.http.cookie_set(&final_url, cookie);
-            }
-            Fetched {
-                final_url,
-                body: response.html,
-                status: if response.status == 0 {
-                    200
-                } else {
-                    response.status
-                },
-                headers: response.headers,
-                warnings: Vec::new(),
-            }
-        } else {
-            self.http.request_options(
-                &method,
-                &url,
-                &headers,
-                body.as_deref(),
-                RequestOptions {
-                    retry: spec.retry,
-                    timeout_ms: spec.timeout_ms,
-                    forced_charset: spec.charset.as_deref(),
-                    follow_redirects: spec.follow_redirects,
-                    raw_hex,
-                },
-            )?
-        };
-        crate::cancel::check()?;
-        let login_warnings = self.apply_login_check(&mut fetched, vars)?;
-        if !login_warnings.is_empty() {
-            fetched.warnings.extend(login_warnings);
-            crate::event::warnings(
-                &self.host,
-                "loginCheckJs",
-                &self.source.book_source_url,
-                &fetched.warnings,
-            );
-        }
-        if let Some(script) = spec.body_js.as_deref().filter(|_| !raw_hex) {
-            let output = crate::js::eval_js(
-                script,
-                &JsInput::Text(fetched.body.clone()),
-                &origin_base,
-                vars,
-            )?;
-            fetched.body = output;
-        }
-        Ok(fetched)
-    }
-
-    fn apply_login_check(
-        &self,
-        fetched: &mut Fetched,
-        vars: &HashMap<String, String>,
-    ) -> Result<Vec<String>> {
-        let Some(script) = self
-            .source
-            .login_check_js
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
-            return Ok(Vec::new());
-        };
-        let script = crate::rule::extract_js_script(script).unwrap_or_else(|| script.to_string());
-        let checked = match crate::js::eval_login_check_response(
-            &script,
-            &fetched.body,
-            &fetched.final_url,
-            fetched.status,
-            &fetched.headers,
+        let extra_headers = HashMap::new();
+        fetch_url_with_context(
+            &self.http,
+            &self.host,
+            &self.source,
+            base,
+            FetchInput {
+                spec: &spec,
+                extra_headers: &extra_headers,
+                default_method: None,
+                default_body: None,
+            },
             vars,
-        ) {
-            Ok(checked) => checked,
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(error) => {
-                return Ok(vec![format!(
-                    "loginCheckJs failed, the response was kept: {error}"
-                )]);
-            }
-        };
-        let Some(checked) = checked else {
-            return Ok(Vec::new());
-        };
-        let mut warnings = Vec::new();
-        if let Some(url) = checked.url.filter(|value| !value.trim().is_empty()) {
-            fetched.final_url = url;
-        }
-        if let Some(status) = checked.status.filter(|status| *status >= 200) {
-            fetched.status = status;
-        }
-        if checked.body != fetched.body {
-            warnings.push("loginCheckJs replaced the response body".to_string());
-            fetched.body = checked.body;
-        }
-        Ok(warnings)
+        )
     }
 
     pub fn explore_entries(&self) -> Result<Vec<ExploreEntry>> {
@@ -742,10 +578,11 @@ impl CompiledSource {
         let mut warnings = Vec::new();
         let mut vars = self.operation_vars(None, 1, Some(book), None);
 
+        let max_toc_pages = self.max_toc_pages.max(1);
         let mut pages_fetched = 0usize;
         loop {
             crate::cancel::check()?;
-            if pages_fetched >= self.max_toc_pages {
+            if pages_fetched >= max_toc_pages {
                 break;
             }
             if current_url.is_empty() || !visited.insert(current_url.clone()) {
@@ -788,11 +625,10 @@ impl CompiledSource {
             }
             if next_urls.len() == 1 {
                 let next_url = next_urls.remove(0);
-                if pages_fetched >= self.max_toc_pages {
+                if pages_fetched >= max_toc_pages {
                     truncated = true;
                     warnings.push(format!(
-                        "toc stopped after {} pages; nextUrl={next_url}",
-                        self.max_toc_pages
+                        "toc stopped after {max_toc_pages} pages; nextUrl={next_url}"
                     ));
                     break;
                 }
@@ -803,12 +639,12 @@ impl CompiledSource {
             // Multiple next-page URLs: fetch them concurrently like upstream
             // BookChapterList's mapAsync branch. We do not follow nextTocUrl
             // from these pages to match upstream semantics.
-            let remaining = self.max_toc_pages.saturating_sub(pages_fetched);
+            let remaining = max_toc_pages.saturating_sub(pages_fetched);
             if remaining == 0 {
                 truncated = true;
                 warnings.push(format!(
-                    "toc stopped after {} pages; nextUrl={}",
-                    self.max_toc_pages, next_urls[0]
+                    "toc stopped after {max_toc_pages} pages; nextUrl={}",
+                    next_urls[0]
                 ));
                 break;
             }
@@ -817,8 +653,8 @@ impl CompiledSource {
             if take < total {
                 truncated = true;
                 warnings.push(format!(
-                    "toc stopped after {} pages; nextUrl={}",
-                    self.max_toc_pages, next_urls[take]
+                    "toc stopped after {max_toc_pages} pages; nextUrl={}",
+                    next_urls[take]
                 ));
             }
             let jobs: Vec<(usize, String)> = next_urls
@@ -1056,7 +892,8 @@ impl CompiledSource {
         let mut first_page_body: Option<String> = None;
         let mut first_page_base: Option<String> = None;
 
-        for page in 0..self.max_content_pages {
+        let max_content_pages = self.max_content_pages.max(1);
+        for page in 0..max_content_pages {
             crate::cancel::check()?;
             if !visited.insert(current_url.clone()) {
                 break;
@@ -1109,12 +946,11 @@ impl CompiledSource {
             }
             if next_urls.len() == 1 {
                 let candidate = next_urls.remove(0);
-                if page + 1 >= self.max_content_pages {
+                if page + 1 >= max_content_pages {
                     truncated = true;
                     next_url = candidate;
                     warnings.push(format!(
-                        "content stopped after {} pages; nextUrl={next_url}",
-                        self.max_content_pages
+                        "content stopped after {max_content_pages} pages; nextUrl={next_url}"
                     ));
                     break;
                 }
@@ -1124,13 +960,12 @@ impl CompiledSource {
 
             // Multiple next-page URLs are fetched once in rule order; their
             // own nextContentUrl links are ignored to match upstream semantics.
-            let remaining = self.max_content_pages.saturating_sub(page + 1);
+            let remaining = max_content_pages.saturating_sub(page + 1);
             if remaining == 0 {
                 truncated = true;
                 next_url = next_urls[0].clone();
                 warnings.push(format!(
-                    "content stopped after {} pages; nextUrl={next_url}",
-                    self.max_content_pages
+                    "content stopped after {max_content_pages} pages; nextUrl={next_url}"
                 ));
                 break;
             }
@@ -1139,8 +974,7 @@ impl CompiledSource {
                 truncated = true;
                 next_url = next_urls[take].clone();
                 warnings.push(format!(
-                    "content stopped after {} pages; nextUrl={next_url}",
-                    self.max_content_pages
+                    "content stopped after {max_content_pages} pages; nextUrl={next_url}"
                 ));
             }
             for (extra_index, extra_url) in next_urls.into_iter().take(take).enumerate() {
@@ -1700,33 +1534,7 @@ impl CompiledSource {
     }
 
     pub(crate) fn resolve_url_string(&self, base: &Url, value: &str) -> String {
-        let value = value.trim();
-        if value.is_empty() {
-            return String::new();
-        }
-        if value.starts_with("javascript") {
-            return String::new();
-        }
-        if value.starts_with("data:") {
-            return value.to_string();
-        }
-        let (url_part, options) = crate::request::split_url_options(value);
-        let suffix = &value[url_part.len()..];
-        if options.is_some() {
-            if Url::parse(url_part).is_ok() {
-                return value.to_string();
-            }
-            return base
-                .join(url_part)
-                .map(|url| format!("{url}{suffix}"))
-                .unwrap_or_else(|_| value.to_string());
-        }
-        if Url::parse(value).is_ok() {
-            return value.to_string();
-        }
-        base.join(value)
-            .map(|url| url.to_string())
-            .unwrap_or_else(|_| value.to_string())
+        resolve_url_string(base, value)
     }
 
     fn resolve_download_urls(&self, base: &Url, raw: &str) -> String {
@@ -1750,6 +1558,255 @@ impl CompiledSource {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+pub(crate) fn build_operation_vars(
+    source: &BookSource,
+    variables: &crate::store::SharedVariableStore,
+    key: Option<&str>,
+    page: i32,
+    book: Option<&Book>,
+    chapter: Option<&Chapter>,
+) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    for (name, value) in variables.list(&crate::store::source_namespace(&source.book_source_url)) {
+        if !name.starts_with("__") {
+            vars.insert(name, value);
+        }
+    }
+    if let Some(key) = key {
+        vars.insert("key".to_string(), key.to_string());
+        vars.insert("searchKey".to_string(), key.to_string());
+    }
+    vars.insert("page".to_string(), page.to_string());
+    if let Some(book) = book {
+        vars.insert("bookName".to_string(), book.name.clone());
+        vars.insert("bookAuthor".to_string(), book.author.clone());
+        vars.insert("bookUrl".to_string(), book.book_url.clone());
+        vars.insert("bookKind".to_string(), book.kind.clone());
+        vars.insert("bookIntro".to_string(), book.intro.clone());
+    }
+    if let Some(chapter) = chapter {
+        vars.insert("title".to_string(), chapter.title.clone());
+        vars.insert("chapterTitle".to_string(), chapter.title.clone());
+        vars.insert("chapterUrl".to_string(), chapter.url.clone());
+    }
+    vars
+}
+
+pub(crate) fn resolve_url_string(base: &Url, value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    if value.starts_with("javascript") {
+        return String::new();
+    }
+    if value.starts_with("data:") {
+        return value.to_string();
+    }
+    let (url_part, options) = crate::request::split_url_options(value);
+    let suffix = &value[url_part.len()..];
+    if options.is_some() {
+        if Url::parse(url_part).is_ok() {
+            return value.to_string();
+        }
+        return base
+            .join(url_part)
+            .map(|url| format!("{url}{suffix}"))
+            .unwrap_or_else(|_| value.to_string());
+    }
+    if Url::parse(value).is_ok() {
+        return value.to_string();
+    }
+    base.join(value)
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| value.to_string())
+}
+
+pub(crate) struct FetchInput<'a> {
+    pub spec: &'a UrlSpec,
+    pub extra_headers: &'a HashMap<String, String>,
+    pub default_method: Option<&'a str>,
+    pub default_body: Option<&'a str>,
+}
+
+/// Shared URL fetch path used by native engine operations and JS HTTP helpers
+/// (`java.ajax`, `http.get`, etc.), so login checks, webView requests and URL
+/// option scripts behave identically in both.
+pub(crate) fn fetch_url_with_context(
+    http: &HttpSession,
+    host: &HostBridge,
+    source: &BookSource,
+    base: &Url,
+    input: FetchInput<'_>,
+    vars: &HashMap<String, String>,
+) -> Result<Fetched> {
+    crate::cancel::check()?;
+    let spec = input.spec;
+    let mut url = resolve_url_string(base, &spec.url);
+    let origin_base = base_origin_string(&url);
+    if let Some(script) = spec.js.as_deref() {
+        let output = crate::js::eval_js(script, &JsInput::Text(url.clone()), &origin_base, vars)?;
+        let output = output.trim();
+        if !output.is_empty() {
+            url = resolve_url_string(base, output);
+        }
+    }
+    let url = encode_url_query(&url, spec.charset.as_deref());
+    let method = spec
+        .method
+        .clone()
+        .or_else(|| {
+            input
+                .default_method
+                .map(|value| value.trim().to_ascii_uppercase())
+        })
+        .unwrap_or_else(|| "GET".to_string());
+    let mut headers = spec.headers.clone();
+    headers.extend(
+        input
+            .extra_headers
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    let raw_body = spec.body.as_deref().or(input.default_body);
+    let body =
+        encode_form_body_for_charset(&method, raw_body, &mut headers, spec.charset.as_deref());
+    crate::cancel::check()?;
+    let raw_hex = spec.response_type.is_some();
+    let mut fetched = if spec.web_view {
+        if !host.has_browser() {
+            return Err(Error::UnsupportedRule {
+                rule: "webView".to_string(),
+                reason: "webView requests require a host BrowserCapability or BrowserBroker"
+                    .to_string(),
+            });
+        }
+        crate::cancel::check()?;
+        http.acquire_rate_limit()?;
+        crate::cancel::check()?;
+        let mut browser_headers = http.request_headers_for(&url);
+        browser_headers.extend(headers.clone());
+        let response = crate::browser::browser_request(
+            host,
+            Some(source.book_source_url.clone()),
+            BrowserRequest {
+                url: url.clone(),
+                method: Some(method.clone()),
+                headers: browser_headers,
+                body: body.clone(),
+                script: spec.web_js.clone(),
+                timeout_ms: spec.timeout_ms,
+                cancel: crate::cancel::current(),
+                ..Default::default()
+            },
+            false,
+            http.max_response_bytes(),
+        )?;
+        crate::cancel::check()?;
+        let final_url = if response.final_url.trim().is_empty() {
+            url
+        } else {
+            response.final_url
+        };
+        for cookie in &response.cookies {
+            http.cookie_set(&final_url, cookie);
+        }
+        Fetched {
+            final_url,
+            body: response.html,
+            status: if response.status == 0 {
+                200
+            } else {
+                response.status
+            },
+            headers: response.headers,
+            warnings: Vec::new(),
+        }
+    } else {
+        http.request_options(
+            &method,
+            &url,
+            &headers,
+            body.as_deref(),
+            RequestOptions {
+                retry: spec.retry,
+                timeout_ms: spec.timeout_ms,
+                forced_charset: spec.charset.as_deref(),
+                follow_redirects: spec.follow_redirects,
+                raw_hex,
+            },
+        )?
+    };
+    crate::cancel::check()?;
+    let login_warnings = apply_login_check(source, &mut fetched, vars)?;
+    if !login_warnings.is_empty() {
+        fetched.warnings.extend(login_warnings);
+        crate::event::warnings(
+            host,
+            "loginCheckJs",
+            &source.book_source_url,
+            &fetched.warnings,
+        );
+    }
+    if let Some(script) = spec.body_js.as_deref().filter(|_| !raw_hex) {
+        let output = crate::js::eval_js(
+            script,
+            &JsInput::Text(fetched.body.clone()),
+            &origin_base,
+            vars,
+        )?;
+        fetched.body = output;
+    }
+    Ok(fetched)
+}
+
+fn apply_login_check(
+    source: &BookSource,
+    fetched: &mut Fetched,
+    vars: &HashMap<String, String>,
+) -> Result<Vec<String>> {
+    let Some(script) = source
+        .login_check_js
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    let script = crate::rule::extract_js_script(script).unwrap_or_else(|| script.to_string());
+    let checked = match crate::js::eval_login_check_response(
+        &script,
+        &fetched.body,
+        &fetched.final_url,
+        fetched.status,
+        &fetched.headers,
+        vars,
+    ) {
+        Ok(checked) => checked,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(error) => {
+            return Ok(vec![format!(
+                "loginCheckJs failed, the response was kept: {error}"
+            )]);
+        }
+    };
+    let Some(checked) = checked else {
+        return Ok(Vec::new());
+    };
+    let mut warnings = Vec::new();
+    if let Some(url) = checked.url.filter(|value| !value.trim().is_empty()) {
+        fetched.final_url = url;
+    }
+    if let Some(status) = checked.status.filter(|status| *status >= 200) {
+        fetched.status = status;
+    }
+    if checked.body != fetched.body {
+        warnings.push("loginCheckJs replaced the response body".to_string());
+        fetched.body = checked.body;
+    }
+    Ok(warnings)
 }
 
 fn ensure_book_source_type(source: &crate::spec::BookSource, _text_only: bool) -> Result<()> {

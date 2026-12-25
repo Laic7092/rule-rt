@@ -31,10 +31,16 @@ pub(crate) fn parse_fragment(input: &str) -> Html {
     Html::parse_fragment(&normalized)
 }
 
-const MAX_CACHE_ENTRIES: usize = 8;
-const MAX_CACHE_KEY_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SELECTOR_CACHE_ENTRIES: usize = 256;
-const MAX_SELECTOR_KEY_BYTES: usize = 256 * 1024;
+const MAX_CACHE_ENTRIES: usize = 4;
+// Parsed DOM trees are usually several times larger than their source HTML;
+// budget against an estimated DOM size rather than raw key bytes only.
+const MAX_CACHE_ESTIMATED_DOM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SELECTOR_CACHE_ENTRIES: usize = 128;
+const MAX_SELECTOR_KEY_BYTES: usize = 64 * 1024;
+
+fn estimated_dom_bytes(input_len: usize) -> usize {
+    input_len.saturating_mul(4)
+}
 
 type CachedSelector = Result<Arc<Selector>, String>;
 
@@ -61,16 +67,20 @@ pub(crate) fn cached_document(input: &str) -> Rc<Html> {
         return document;
     }
     let document = Rc::new(parse_document(input));
-    if input.len() <= MAX_CACHE_KEY_BYTES {
+    let estimated = estimated_dom_bytes(input.len());
+    if estimated <= MAX_CACHE_ESTIMATED_DOM_BYTES {
         DOCUMENT_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
-            let mut total_keys: usize = cache.iter().map(|(key, _)| key.len()).sum();
+            let mut total: usize = cache
+                .iter()
+                .map(|(key, _)| estimated_dom_bytes(key.len()))
+                .sum();
             while !cache.is_empty()
                 && (cache.len() >= MAX_CACHE_ENTRIES
-                    || total_keys.saturating_add(input.len()) > MAX_CACHE_KEY_BYTES)
+                    || total.saturating_add(estimated) > MAX_CACHE_ESTIMATED_DOM_BYTES)
             {
                 if let Some((key, _)) = cache.pop() {
-                    total_keys = total_keys.saturating_sub(key.len());
+                    total = total.saturating_sub(estimated_dom_bytes(key.len()));
                 }
             }
             cache.insert(0, (input.to_string(), Rc::clone(&document)));
@@ -86,6 +96,7 @@ fn with_document<R>(input: &str, f: impl FnOnce(&Html) -> R) -> R {
 
 pub(crate) fn clear_query_cache() {
     DOCUMENT_CACHE.with(|cell| cell.borrow_mut().clear());
+    SELECTOR_CACHE.with(|cell| cell.borrow_mut().clear());
 }
 
 fn cached_selector(input: &str) -> Result<Arc<Selector>, String> {

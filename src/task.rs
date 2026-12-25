@@ -547,6 +547,46 @@ impl TaskBroker {
         }
         Ok(None)
     }
+
+    fn wait_code_result(&self, request_id: &str, wait: Duration) -> Result<()> {
+        let mut state = self.lock();
+        if state.code_results.contains_key(request_id) {
+            return Ok(());
+        }
+        if !state.active.contains_key(request_id) {
+            return Err(Error::Cancelled);
+        }
+        let (guard, _) = self
+            .wake
+            .wait_timeout(state, wait)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = guard;
+        if state.code_results.contains_key(request_id) || state.active.contains_key(request_id) {
+            Ok(())
+        } else {
+            Err(Error::Cancelled)
+        }
+    }
+
+    fn wait_http_result(&self, request_id: &str, wait: Duration) -> Result<()> {
+        let mut state = self.lock();
+        if state.http_results.contains_key(request_id) {
+            return Ok(());
+        }
+        if !state.active.contains_key(request_id) {
+            return Err(Error::Cancelled);
+        }
+        let (guard, _) = self
+            .wake
+            .wait_timeout(state, wait)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = guard;
+        if state.http_results.contains_key(request_id) || state.active.contains_key(request_id) {
+            Ok(())
+        } else {
+            Err(Error::Cancelled)
+        }
+    }
 }
 
 impl TaskRequest {
@@ -663,7 +703,10 @@ impl BrowserBroker for TaskBroker {
                     after_ms: timeout.as_millis() as u64,
                 });
             }
-            if let Err(error) = crate::cancel::sleep(Duration::from_millis(5)) {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if let Err(error) =
+                self.wait_code_result(&request_id, remaining.min(Duration::from_millis(20)))
+            {
                 break Err(error);
             }
         };
@@ -828,7 +871,10 @@ impl HttpTransport for TaskBroker {
                     after_ms: timeout.as_millis() as u64,
                 });
             }
-            if let Err(error) = crate::cancel::sleep(Duration::from_millis(5)) {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if let Err(error) =
+                self.wait_http_result(&request_id, remaining.min(Duration::from_millis(20)))
+            {
                 break Err(error);
             }
         };

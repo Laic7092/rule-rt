@@ -47,6 +47,7 @@ pub(crate) fn extract_media_resources(
     title: Option<String>,
 ) -> Vec<MediaResource> {
     let mut urls = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let doc = crate::dom::parse_fragment(text);
     let attr_names: &[&str] = match kind {
         MediaKind::Image => &[
@@ -59,16 +60,22 @@ pub(crate) fn extract_media_resources(
         MediaKind::Audio | MediaKind::Video => &["src", "href", "data-src", "data-url"],
         _ => &[],
     };
+    let tag_attrs: &[(&str, bool)] = match kind {
+        MediaKind::Image => &[("img", true), ("source", true)],
+        MediaKind::Audio => &[("audio", true), ("source", true), ("a", false)],
+        MediaKind::Video => &[("video", true), ("source", true), ("a", false)],
+        _ => &[],
+    };
     if !attr_names.is_empty() {
-        for selector in ["img", "audio", "video", "source", "a"] {
+        for (selector, trusted_attr) in tag_attrs {
             let Ok(selector) = scraper::Selector::parse(selector) else {
                 continue;
             };
             for element in doc.select(&selector) {
                 for attr in attr_names {
                     if let Some(value) = element.value().attr(attr) {
-                        if looks_like_media_url(value, kind) {
-                            push_media_url(&mut urls, base, value);
+                        if media_url_allowed(value, kind, *trusted_attr) {
+                            push_media_url(&mut urls, &mut seen, base, value);
                         }
                     }
                 }
@@ -87,7 +94,7 @@ pub(crate) fn extract_media_resources(
                     })
                     .map(|offset| start + offset)
                     .unwrap_or(text.len());
-                push_media_url(&mut urls, base, &text[start..end]);
+                push_media_url(&mut urls, &mut seen, base, &text[start..end]);
                 idx = end.max(start + 4);
             } else {
                 idx = start + 4;
@@ -98,7 +105,7 @@ pub(crate) fn extract_media_resources(
                 .trim()
                 .trim_matches(|ch| matches!(ch, '"' | '\'' | ',' | ']' | '['));
             if looks_like_media_url(line, kind) && !line.chars().any(char::is_whitespace) {
-                push_media_url(&mut urls, base, line);
+                push_media_url(&mut urls, &mut seen, base, line);
             }
         }
     }
@@ -114,9 +121,14 @@ pub(crate) fn extract_media_resources(
         .collect()
 }
 
-fn push_media_url(urls: &mut Vec<String>, base: &Url, raw: &str) {
+fn push_media_url(
+    urls: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+    base: &Url,
+    raw: &str,
+) {
     if let Some(resolved) = normalize_media_url(base, raw) {
-        if !urls.contains(&resolved) {
+        if seen.insert(resolved.clone()) {
             urls.push(resolved);
         }
     }
@@ -138,6 +150,10 @@ fn normalize_media_url(base: &Url, raw: &str) -> Option<String> {
 }
 
 fn looks_like_media_url(value: &str, kind: MediaKind) -> bool {
+    media_url_allowed(value, kind, false)
+}
+
+fn media_url_allowed(value: &str, kind: MediaKind, trusted_attr: bool) -> bool {
     let value = value.trim();
     if value.is_empty() || value.starts_with('#') || value.starts_with("javascript:") {
         return false;
@@ -153,14 +169,46 @@ fn looks_like_media_url(value: &str, kind: MediaKind) -> bool {
     if value.contains(char::is_whitespace) {
         return false;
     }
-    if Url::parse(value).is_ok() {
-        return true;
+    let path = value
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(value)
+        .to_ascii_lowercase();
+    let extension = path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.').map(|(_, ext)| ext));
+    if let Some(extension) = extension {
+        let matches_kind = match kind {
+            MediaKind::Image => matches!(
+                extension,
+                "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "avif" | "ico"
+            ),
+            MediaKind::Audio => matches!(
+                extension,
+                "mp3" | "aac" | "m4a" | "ogg" | "oga" | "wav" | "flac" | "opus" | "wma"
+            ),
+            MediaKind::Video => matches!(
+                extension,
+                "mp4" | "m4v" | "webm" | "mov" | "avi" | "mkv" | "flv" | "m3u8" | "ts"
+            ),
+            _ => false,
+        };
+        if matches_kind {
+            return true;
+        }
     }
-    if value.starts_with('/') || value.starts_with("//") || value.starts_with("./") {
-        return true;
+    match kind {
+        MediaKind::File => {
+            Url::parse(value).is_ok()
+                || value.starts_with('/')
+                || value.starts_with("//")
+                || value.starts_with("./")
+                || value.contains('.')
+        }
+        MediaKind::Image | MediaKind::Audio | MediaKind::Video => trusted_attr,
+        MediaKind::Other => false,
     }
-    matches!(kind, MediaKind::Image | MediaKind::Audio | MediaKind::Video)
-        && (value.contains('/') || value.contains('.'))
 }
 
 #[cfg(test)]

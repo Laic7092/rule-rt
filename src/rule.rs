@@ -140,8 +140,8 @@ pub struct RegexReplace {
     pub last_occurrence: Option<Regex>,
 }
 
-const MAX_COMPILED_RULE_CACHE_ENTRIES: usize = 256;
-const MAX_COMPILED_RULE_CACHE_BYTES: usize = 512 * 1024;
+const MAX_COMPILED_RULE_CACHE_ENTRIES: usize = 128;
+const MAX_COMPILED_RULE_CACHE_BYTES: usize = 256 * 1024;
 
 thread_local! {
     static COMPILED_RULE_CACHE: RefCell<Vec<(String, Rc<RulePlan>)>> =
@@ -150,6 +150,10 @@ thread_local! {
 
 /// Compile a rule once per evaluation thread and reuse it for repeated JS
 /// helper calls such as `java.getString` / `java.getElements`.
+pub(crate) fn clear_compiled_rule_cache() {
+    COMPILED_RULE_CACHE.with(|cell| cell.borrow_mut().clear());
+}
+
 pub(crate) fn with_compiled_rule<R>(rule: &str, f: impl FnOnce(&RulePlan) -> R) -> R {
     let cached = COMPILED_RULE_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();

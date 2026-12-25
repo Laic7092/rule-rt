@@ -1301,4 +1301,5 @@
   globalThis.cookie = cookie;
   globalThis.cache = cache;
   globalThis.Jsoup = org.jsoup.Jsoup;
+  globalThis.__engineResetJavaMemory = function () { memoryCache = {}; };
 })();

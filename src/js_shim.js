@@ -1005,6 +1005,7 @@
   var javaRuntimeLoaded = false;
   var javaRuntimeLoading = false;
   var javaRuntimeValues = {};
+  var javaRuntimeBaseline = null;
   function loadJavaRuntime() {
     if (javaRuntimeLoaded) return javaRuntimeValues;
     if (javaRuntimeLoading) return javaRuntimeValues;
@@ -1038,6 +1039,14 @@
         try { delete globalThis.__shimCore; } catch (e) {}
       }
       javaRuntimeLoaded = true;
+      if (javaRuntimeBaseline === null) {
+        javaRuntimeBaseline = {};
+        for (var baselineKey in javaRuntimeValues) {
+          if (Object.prototype.hasOwnProperty.call(javaRuntimeValues, baselineKey)) {
+            javaRuntimeBaseline[baselineKey] = javaRuntimeValues[baselineKey];
+          }
+        }
+      }
       return javaRuntimeValues;
     } finally {
       javaRuntimeLoading = false;
@@ -1060,5 +1069,23 @@
   for (var lazyIndex = 0; lazyIndex < lazyRuntimeGlobals.length; lazyIndex++) {
     defineLazyRuntimeGlobal(lazyRuntimeGlobals[lazyIndex]);
   }
+  globalThis.__engineResetShim = function () {
+    if (javaRuntimeBaseline) {
+      for (var k in javaRuntimeValues) {
+        if (Object.prototype.hasOwnProperty.call(javaRuntimeValues, k) &&
+            !Object.prototype.hasOwnProperty.call(javaRuntimeBaseline, k)) {
+          try { delete javaRuntimeValues[k]; } catch (e) {}
+        }
+      }
+      for (var k in javaRuntimeBaseline) {
+        if (Object.prototype.hasOwnProperty.call(javaRuntimeBaseline, k)) {
+          javaRuntimeValues[k] = javaRuntimeBaseline[k];
+        }
+      }
+    }
+    if (typeof globalThis.__engineResetJavaMemory === 'function') {
+      try { globalThis.__engineResetJavaMemory(); } catch (e) {}
+    }
+  };
 
 })();

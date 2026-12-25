@@ -47,6 +47,7 @@ pub struct RuntimeState {
     pub http: HttpSession,
     pub host: HostBridge,
     pub source: BookSource,
+    pub source_base: url::Url,
     pub variables: SharedVariableStore,
     pub cache: SharedCacheStore,
     pub key: Option<String>,

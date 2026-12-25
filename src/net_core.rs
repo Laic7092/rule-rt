@@ -14,13 +14,19 @@ pub(crate) const MAX_RETRIES: u32 = 10;
 pub(crate) const MAX_REDIRECTS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentEncoding {
+    Gzip,
+    Deflate,
+    Brotli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CompressionAction {
     /// Nothing to undo; keep decoded response bytes and headers as-is.
     Raw,
-    /// Transparently inflate a raw/zlib deflate body and strip encoding headers.
-    Deflate,
-    /// The transport already decoded gzip/br; only strip stale encoding headers.
-    PassthroughCompressed,
+    /// Decode these encodings in the order they were applied (the last one in
+    /// the header is undone first), then strip stale encoding headers.
+    Decode(Vec<ContentEncoding>),
 }
 
 pub(crate) fn resolve_retry_count(method: &str, retry: Option<u32>) -> usize {
@@ -103,19 +109,22 @@ pub(crate) fn compression_action(
     let Some(value) = content_encoding else {
         return CompressionAction::Raw;
     };
-    let lower = value.to_ascii_lowercase();
-    let mut compressed = false;
-    for part in lower.split(',') {
-        match part.trim() {
-            "deflate" => return CompressionAction::Deflate,
-            "gzip" | "br" => compressed = true,
-            _ => {}
+    let mut encodings = Vec::new();
+    for part in value.split(',') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "gzip" | "x-gzip" => encodings.push(ContentEncoding::Gzip),
+            "deflate" => encodings.push(ContentEncoding::Deflate),
+            "br" => encodings.push(ContentEncoding::Brotli),
+            "" | "identity" => {}
+            // Unknown encodings are not silently half-decoded: keep the body
+            // and headers untouched so the caller can inspect/report them.
+            _ => return CompressionAction::Raw,
         }
     }
-    if compressed {
-        CompressionAction::PassthroughCompressed
-    } else {
+    if encodings.is_empty() {
         CompressionAction::Raw
+    } else {
+        CompressionAction::Decode(encodings)
     }
 }
 
@@ -288,14 +297,40 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<String> {
     let head_len = bytes.len().min(4096);
     let head = String::from_utf8_lossy(&bytes[..head_len]);
     let lower = head.to_ascii_lowercase();
-    let idx = lower.find("charset=")?;
-    let rest = &head[idx + "charset=".len()..];
-    let rest = rest.trim_start_matches([' ', '"', '\'']);
-    let charset: String = rest
-        .chars()
-        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-        .collect();
-    (!charset.is_empty()).then_some(charset)
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find("<meta") {
+        let start = search + rel;
+        let after = start + "<meta".len();
+        if lower
+            .as_bytes()
+            .get(after)
+            .is_some_and(|byte| !byte.is_ascii_whitespace() && *byte != b'/' && *byte != b'>')
+        {
+            search = after;
+            continue;
+        }
+        let Some(end_rel) = head[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel;
+        let tag = &head[start..end];
+        let tag_lower = tag.to_ascii_lowercase();
+        let Some(idx) = tag_lower.find("charset=") else {
+            search = end + 1;
+            continue;
+        };
+        let rest = &tag[idx + "charset=".len()..];
+        let rest = rest.trim_start_matches([' ', '\t', '\r', '\n', '"', '\'']);
+        let charset: String = rest
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .collect();
+        if !charset.is_empty() {
+            return Some(charset);
+        }
+        search = end + 1;
+    }
+    None
 }
 
 enum DeflateAttempt {
@@ -344,6 +379,46 @@ pub(crate) fn decode_deflate_body_with_limit(
         DeflateAttempt::TooLarge(limit) => Err(Error::Http(body_too_large_message(limit))),
         DeflateAttempt::Invalid(error) => Err(Error::Http(format!("read deflate body: {error}"))),
     }
+}
+
+fn read_compressed_attempt(reader: impl std::io::Read, limit: Option<usize>) -> DeflateAttempt {
+    read_deflate_attempt(reader, limit)
+}
+
+fn read_limited_body(
+    reader: impl std::io::Read,
+    limit: Option<usize>,
+    label: &str,
+) -> Result<Vec<u8>> {
+    match read_compressed_attempt(reader, limit) {
+        DeflateAttempt::Decoded(out) => Ok(out),
+        DeflateAttempt::TooLarge(limit) => Err(Error::Http(body_too_large_message(limit))),
+        DeflateAttempt::Invalid(error) => Err(Error::Http(format!("read {label} body: {error}"))),
+    }
+}
+
+pub(crate) fn decode_content_encoded_body_with_limit(
+    bytes: &[u8],
+    encodings: &[ContentEncoding],
+    limit: Option<usize>,
+) -> Result<Vec<u8>> {
+    use flate2::read::GzDecoder;
+
+    let mut current = bytes.to_vec();
+    for encoding in encodings.iter().rev() {
+        current = match encoding {
+            ContentEncoding::Deflate => decode_deflate_body_with_limit(&current, limit)?,
+            ContentEncoding::Gzip => {
+                read_limited_body(GzDecoder::new(current.as_slice()), limit, "gzip")?
+            }
+            ContentEncoding::Brotli => read_limited_body(
+                brotli::Decompressor::new(current.as_slice(), 4096),
+                limit,
+                "brotli",
+            )?,
+        };
+    }
+    Ok(current)
 }
 
 #[cfg(test)]
@@ -450,19 +525,65 @@ mod tests {
         assert_eq!(compression_action(true, None), CompressionAction::Raw);
         assert_eq!(
             compression_action(true, Some("gzip, deflate")),
-            CompressionAction::Deflate
+            CompressionAction::Decode(vec![ContentEncoding::Gzip, ContentEncoding::Deflate])
         );
         assert_eq!(
             compression_action(true, Some("GZIP")),
-            CompressionAction::PassthroughCompressed
+            CompressionAction::Decode(vec![ContentEncoding::Gzip])
         );
         assert_eq!(
             compression_action(true, Some("br, gzip")),
-            CompressionAction::PassthroughCompressed
+            CompressionAction::Decode(vec![ContentEncoding::Brotli, ContentEncoding::Gzip])
         );
         assert_eq!(
             compression_action(true, Some("identity")),
             CompressionAction::Raw
+        );
+        assert_eq!(
+            compression_action(true, Some("gzip, unknown")),
+            CompressionAction::Raw
+        );
+    }
+
+    #[test]
+    fn stacked_content_encodings_are_decoded_in_reverse_order() {
+        use flate2::write::{DeflateEncoder, GzEncoder};
+        use flate2::Compression;
+        use std::io::Write;
+
+        let payload = b"stacked encoding payload";
+        // Server applied gzip first, then deflate: header is "gzip, deflate".
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(payload).unwrap();
+        let gzip = gzip.finish().unwrap();
+        let mut deflate = DeflateEncoder::new(Vec::new(), Compression::default());
+        deflate.write_all(&gzip).unwrap();
+        let deflate = deflate.finish().unwrap();
+        let decoded = decode_content_encoded_body_with_limit(
+            &deflate,
+            &[ContentEncoding::Gzip, ContentEncoding::Deflate],
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn meta_charset_sniffing_only_reads_meta_tags() {
+        let gbk = encoding_rs::GBK.encode("中文").0.into_owned();
+        let mut page = b"<html><head><script>var u='?charset=gbk';</script></head><body>".to_vec();
+        page.extend_from_slice("中文".as_bytes());
+        page.extend_from_slice(b"</body></html>");
+        assert_eq!(
+            decode_body(&page, Some("text/html"), None),
+            "<html><head><script>var u='?charset=gbk';</script></head><body>中文</body></html>"
+        );
+
+        let mut declared = b"<html><head><meta charset=gbk></head><body>".to_vec();
+        declared.extend_from_slice(&gbk);
+        assert_eq!(
+            decode_body(&declared, Some("text/html"), None),
+            "<html><head><meta charset=gbk></head><body>中文"
         );
     }
 
@@ -628,8 +749,16 @@ mod tests {
             if !transparent && !lower.is_empty() {
                 assert_eq!(action, CompressionAction::Raw);
             }
-            if transparent && lower.split(',').any(|part| part.trim() == "deflate") {
-                assert_eq!(action, CompressionAction::Deflate);
+            if transparent
+                && lower.split(',').any(|part| part.trim() == "deflate")
+                && !lower
+                    .split(',')
+                    .any(|part| !matches!(part.trim(), "deflate" | "gzip" | "br" | "identity" | ""))
+            {
+                let CompressionAction::Decode(encodings) = &action else {
+                    panic!("expected decode, got {action:?}");
+                };
+                assert!(encodings.contains(&ContentEncoding::Deflate));
             }
         }
     }
