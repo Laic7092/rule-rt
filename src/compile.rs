@@ -106,6 +106,34 @@ pub struct CompiledSource {
     pub(crate) thread_count: usize,
 }
 
+impl SourceRuntime {
+    pub(crate) fn runtime_state(
+        &self,
+        source: std::sync::Arc<BookSource>,
+        key: Option<&str>,
+        page: i32,
+        book: Option<std::sync::Arc<Book>>,
+        chapter: Option<std::sync::Arc<crate::spec::Chapter>>,
+        rss_article: Option<std::sync::Arc<crate::spec::RssArticle>>,
+    ) -> crate::js::RuntimeState {
+        crate::js::RuntimeState {
+            http: self.http.clone(),
+            host: self.host.clone(),
+            source,
+            source_base: self.source_base.clone(),
+            variables: self.variables.clone(),
+            cache: self.cache.clone(),
+            key: key.map(str::to_string),
+            page,
+            book,
+            chapter,
+            rss_article,
+            cancel: self.cancel.clone(),
+            js: self.js.clone(),
+        }
+    }
+}
+
 impl std::ops::Deref for CompiledSource {
     type Target = SourceRuntime;
 

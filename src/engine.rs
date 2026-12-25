@@ -261,22 +261,8 @@ impl CompiledSource {
         book: Option<Arc<Book>>,
         chapter: Option<Arc<Chapter>>,
     ) -> crate::js::RuntimeGuard {
-        crate::js::RuntimeState {
-            http: self.http.clone(),
-            host: self.host.clone(),
-            source: self.source.clone(),
-            source_base: self.source_base.clone(),
-            variables: self.variables.clone(),
-            cache: self.cache.clone(),
-            key: key.map(str::to_string),
-            page,
-            book,
-            chapter,
-            rss_article: None,
-            cancel: self.cancel.clone(),
-            js: self.js.clone(),
-        }
-        .enter()
+        self.runtime_state(self.source.clone(), key, page, book, chapter, None)
+            .enter()
     }
 
     pub(crate) fn operation_vars(

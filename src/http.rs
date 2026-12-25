@@ -67,6 +67,19 @@ pub(crate) struct RequestOptions<'a> {
     pub raw_hex: bool,
 }
 
+struct RawResponse {
+    final_url: String,
+    status: u16,
+    headers: HashMap<String, String>,
+    set_cookies: Vec<String>,
+    body: Vec<u8>,
+}
+
+enum SendFailure {
+    Fatal(Error),
+    Retry(String),
+}
+
 /// Retry only transient failures. Client errors such as 429 already ask the
 /// caller to slow down; hammering them with blind retries deepens throttling.
 
@@ -415,6 +428,62 @@ impl HttpSession {
             crate::cancel::sleep(delay)
         };
 
+        let mut last_error = None;
+        for attempt in 0..=retries {
+            crate::cancel::check()?;
+            let remaining = remaining_timeout_budget(timeout, budget_started.elapsed())
+                .ok_or_else(timeout_error)?;
+            let response = match self.send_once(
+                method,
+                url,
+                &merged_headers,
+                body,
+                follow_redirects,
+                remaining,
+            ) {
+                Ok(response) => response,
+                Err(SendFailure::Fatal(error)) => return Err(error),
+                Err(SendFailure::Retry(message)) => {
+                    last_error = Some(message);
+                    if attempt < retries {
+                        retry_wait(attempt)?;
+                    }
+                    continue;
+                }
+            };
+            crate::cancel::check()?;
+            if is_retryable_status(response.status) && attempt < retries {
+                retry_wait(attempt)?;
+                continue;
+            }
+            self.enforce_body_limit(&response.final_url, response.body.len())?;
+            if let Some(store) = &self.cookie_store {
+                for cookie in &response.set_cookies {
+                    store.set_cookie(&response.final_url, cookie);
+                }
+            }
+            return Ok(FetchedBytes {
+                final_url: response.final_url,
+                body: response.body,
+                status: response.status,
+                headers: response.headers,
+            });
+        }
+        Err(Error::Http(format!(
+            "{method} {url} failed: {}",
+            last_error.unwrap_or_else(|| "unknown error".to_string())
+        )))
+    }
+
+    fn send_once(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &HashMap<String, String>,
+        body: Option<&str>,
+        follow_redirects: Option<bool>,
+        timeout: Duration,
+    ) -> std::result::Result<RawResponse, SendFailure> {
         match &self.backend {
             #[cfg(feature = "http")]
             Backend::Reqwest {
@@ -422,8 +491,13 @@ impl HttpSession {
                 no_redirect_client,
                 ..
             } => {
-                let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
-                    .map_err(|error| Error::Http(format!("invalid method `{method}`: {error}")))?;
+                let method_parsed =
+                    reqwest::Method::from_bytes(method.as_bytes()).map_err(|error| {
+                        SendFailure::Fatal(Error::Http(format!(
+                            "invalid method `{method}`: {error}"
+                        )))
+                    })?;
+                let mut merged_headers = headers.clone();
                 let transparent =
                     transparent_decoding_enabled(&self.default_headers, &merged_headers);
                 if transparent {
@@ -437,162 +511,120 @@ impl HttpSession {
                 } else {
                     client
                 };
-                let mut last_error = None;
-                for attempt in 0..=retries {
-                    crate::cancel::check()?;
-                    let remaining = remaining_timeout_budget(timeout, budget_started.elapsed())
-                        .ok_or_else(timeout_error)?;
-                    let mut request = client.request(method_parsed.clone(), url);
-                    request = request.timeout(remaining);
-                    for (name, value) in &merged_headers {
-                        let header_name =
-                            HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
-                                Error::Http(format!(
-                                    "invalid request header name `{name}`: {error}"
-                                ))
-                            })?;
-                        let header_value = HeaderValue::from_str(value).map_err(|error| {
-                            Error::Http(format!(
-                                "invalid request header value for `{name}`: {error}"
-                            ))
-                        })?;
-                        request = request.header(header_name, header_value);
+                let mut request = client.request(method_parsed, url).timeout(timeout);
+                for (name, value) in &merged_headers {
+                    let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                        SendFailure::Fatal(Error::Http(format!(
+                            "invalid request header name `{name}`: {error}"
+                        )))
+                    })?;
+                    let header_value = HeaderValue::from_str(value).map_err(|error| {
+                        SendFailure::Fatal(Error::Http(format!(
+                            "invalid request header value for `{name}`: {error}"
+                        )))
+                    })?;
+                    request = request.header(header_name, header_value);
+                }
+                if let Some(body) = body {
+                    request = request.body(body.to_string());
+                }
+                let response = match request.send() {
+                    Ok(response) => response,
+                    Err(error) => {
+                        crate::cancel::check().map_err(SendFailure::Fatal)?;
+                        return Err(SendFailure::Retry(error.to_string()));
                     }
-                    if let Some(body) = body {
-                        request = request.body(body.to_string());
-                    }
-                    match request.send() {
-                        Ok(response) => {
-                            crate::cancel::check()?;
-                            let status = response.status();
-                            let final_url = response.url().to_string();
-                            if let Some(store) = &self.cookie_store {
-                                for value in response.headers().get_all(reqwest::header::SET_COOKIE)
-                                {
-                                    if let Ok(cookie) = value.to_str() {
-                                        store.set_cookie(&final_url, cookie);
-                                    }
-                                }
-                            }
-                            let mut response_headers = HashMap::new();
-                            for (name, value) in response.headers() {
-                                let Ok(value) = value.to_str() else {
-                                    continue;
-                                };
-                                push_response_header(
-                                    &mut response_headers,
-                                    name.as_str().to_string(),
-                                    value.to_string(),
-                                );
-                            }
-                            let action = compression_action(
-                                transparent,
-                                header_value(&response_headers, "content-encoding"),
-                            );
-                            let bytes =
-                                read_response_bytes(response, self.max_response_bytes, url)?;
-                            let bytes = match action {
-                                CompressionAction::Decode(encodings) => {
-                                    let decoded = decode_content_encoded_body_with_limit(
-                                        &bytes,
-                                        &encodings,
-                                        self.max_response_bytes,
-                                    )?;
-                                    strip_content_encoding_headers(&mut response_headers);
-                                    decoded
-                                }
-                                CompressionAction::Raw => bytes,
-                            };
-                            let retryable_status = is_retryable_status(status.as_u16());
-                            if retryable_status && attempt < retries {
-                                retry_wait(attempt)?;
-                                continue;
-                            }
-                            return Ok(FetchedBytes {
-                                final_url,
-                                body: bytes,
-                                status: status.as_u16(),
-                                headers: response_headers,
-                            });
-                        }
-                        Err(error) => {
-                            crate::cancel::check()?;
-                            last_error = Some(error.to_string());
-                            if attempt < retries {
-                                retry_wait(attempt)?;
-                            }
-                        }
+                };
+                crate::cancel::check().map_err(SendFailure::Fatal)?;
+                let status = response.status();
+                let final_url = response.url().to_string();
+                let mut set_cookies = Vec::new();
+                for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
+                    if let Ok(cookie) = value.to_str() {
+                        set_cookies.push(cookie.to_string());
                     }
                 }
-                Err(Error::Http(format!(
-                    "{method} {url} failed: {}",
-                    last_error.unwrap_or_else(|| "unknown error".to_string())
-                )))
+                let mut response_headers = HashMap::new();
+                for (name, value) in response.headers() {
+                    let Ok(value) = value.to_str() else {
+                        continue;
+                    };
+                    push_response_header(
+                        &mut response_headers,
+                        name.as_str().to_string(),
+                        value.to_string(),
+                    );
+                }
+                let action = compression_action(
+                    transparent,
+                    header_value(&response_headers, "content-encoding"),
+                );
+                let bytes = read_response_bytes(response, self.max_response_bytes, url)
+                    .map_err(SendFailure::Fatal)?;
+                let bytes = match action {
+                    CompressionAction::Decode(encodings) => {
+                        let decoded = decode_content_encoded_body_with_limit(
+                            &bytes,
+                            &encodings,
+                            self.max_response_bytes,
+                        )
+                        .map_err(SendFailure::Fatal)?;
+                        strip_content_encoding_headers(&mut response_headers);
+                        decoded
+                    }
+                    CompressionAction::Raw => bytes,
+                };
+                Ok(RawResponse {
+                    final_url,
+                    status: status.as_u16(),
+                    headers: response_headers,
+                    set_cookies,
+                    body: bytes,
+                })
             }
             Backend::Host(transport) => {
-                let mut last_error = None;
-                for attempt in 0..=retries {
-                    crate::cancel::check()?;
-                    let remaining = remaining_timeout_budget(timeout, budget_started.elapsed())
-                        .ok_or_else(timeout_error)?;
-                    let request = HttpRequest {
-                        method: method.to_ascii_uppercase(),
-                        url: url.to_string(),
-                        headers: merged_headers.clone(),
-                        body: body.map(|value| value.as_bytes().to_vec()),
-                        timeout: Some(remaining),
-                        follow_redirects: follow_redirects.unwrap_or(true),
-                        cancel: crate::cancel::current(),
-                    };
-                    match transport.send(request) {
-                        Ok(response) => {
-                            crate::cancel::check()?;
-                            let status = response.status;
-                            let retryable_status = is_retryable_status(status);
-                            if retryable_status && attempt < retries {
-                                retry_wait(attempt)?;
-                                continue;
-                            }
-                            let final_url = if response.final_url.as_str().trim().is_empty() {
-                                url.to_string()
-                            } else {
-                                response.final_url
-                            };
-                            self.enforce_body_limit(&final_url, response.body.len())?;
-                            if let Some(store) = &self.cookie_store {
-                                for (name, value) in &response.headers {
-                                    if name.eq_ignore_ascii_case("set-cookie") {
-                                        store.set_cookie(&final_url, value);
-                                    }
-                                }
-                            }
-                            return Ok(FetchedBytes {
-                                final_url,
-                                body: response.body,
-                                status: response.status,
-                                headers: response.headers,
-                            });
-                        }
-                        Err(error) => {
-                            crate::cancel::check()?;
-                            last_error = Some(error.to_string());
-                            if attempt < retries {
-                                retry_wait(attempt)?;
-                            }
-                        }
+                let request = HttpRequest {
+                    method: method.to_ascii_uppercase(),
+                    url: url.to_string(),
+                    headers: headers.clone(),
+                    body: body.map(|value| value.as_bytes().to_vec()),
+                    timeout: Some(timeout),
+                    follow_redirects: follow_redirects.unwrap_or(true),
+                    cancel: crate::cancel::current(),
+                };
+                let response = match transport.send(request) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        crate::cancel::check().map_err(SendFailure::Fatal)?;
+                        return Err(SendFailure::Retry(error.to_string()));
+                    }
+                };
+                crate::cancel::check().map_err(SendFailure::Fatal)?;
+                let final_url = if response.final_url.trim().is_empty() {
+                    url.to_string()
+                } else {
+                    response.final_url
+                };
+                let mut set_cookies = Vec::new();
+                for (name, value) in &response.headers {
+                    if name.eq_ignore_ascii_case("set-cookie") {
+                        set_cookies.push(value.clone());
                     }
                 }
-                Err(Error::Http(format!(
-                    "{method} {url} failed: {}",
-                    last_error.unwrap_or_else(|| "unknown error".to_string())
-                )))
+                Ok(RawResponse {
+                    final_url,
+                    status: response.status,
+                    headers: response.headers,
+                    set_cookies,
+                    body: response.body,
+                })
             }
             #[cfg(not(feature = "http"))]
-            Backend::Unavailable => Err(Error::UnsupportedRule {
+            Backend::Unavailable => Err(SendFailure::Fatal(Error::UnsupportedRule {
                 rule: "http".to_string(),
                 reason: "no host HttpTransport configured and the `http` feature is disabled"
                     .to_string(),
-            }),
+            })),
         }
     }
 

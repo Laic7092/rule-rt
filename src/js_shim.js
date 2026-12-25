@@ -164,8 +164,15 @@
   SymmetricCrypto.prototype.decryptStr = function (data) { return this.__run('dec', data, 'auto'); };
   SymmetricCrypto.prototype.setIv = function (iv) { this.__iv = iv; return this; };
 
-  function JsElement(html, context) {
+  function JsElement(html, context, docId) {
     this.__html = String(html == null ? '' : html);
+    this.__docId = (docId === undefined || docId === null) ? null : Number(docId);
+    if (this.__docId === null && typeof N.registerDoc === 'function') {
+      try {
+        var registered = Number(N.registerDoc(this.__html));
+        if (registered > 0) this.__docId = registered;
+      } catch (e) {}
+    }
     this.__ctx = context || null;
     this.__ctxFull = false;
     this.__ctxVersion = undefined;
@@ -175,11 +182,40 @@
     this.__version = 0;
   }
   JsElement.prototype.__isElement = true;
+  JsElement.prototype.__hasDoc = function () {
+    var owner = this.__owner || this;
+    return owner && owner.__docId != null && typeof N.docOp === 'function';
+  };
+  JsElement.prototype.__docOp = function (op, a, b) {
+    var owner = this.__owner || this;
+    if (!this.__hasDoc()) return null;
+    return N.docOp(
+      Number(owner.__docId),
+      !!owner.__isDocument,
+      JSON.stringify(this.__path || []),
+      String(op),
+      a == null ? '' : String(a),
+      b == null ? '' : String(b)
+    );
+  };
+  JsElement.prototype.__docSelectBy = function (op, key, value) {
+    var owner = this.__owner || this;
+    if (!this.__hasDoc() || typeof N.docSelectBy !== 'function') return null;
+    return N.docSelectBy(
+      Number(owner.__docId),
+      !!owner.__isDocument,
+      JSON.stringify(this.__path || []),
+      String(op),
+      String(key == null ? '' : key),
+      String(value == null ? '' : value)
+    );
+  };
   function contextsToElements(contexts, owner, prefix) {
     var out = [];
+    var ownerDoc = owner && owner.__docId != null ? owner.__docId : undefined;
     for (var i = 0; i < contexts.length; i++) {
       var item = contexts[i];
-      var el = new JsElement(item.html, item);
+      var el = new JsElement(item.html, item, ownerDoc);
       el.__owner = owner;
       el.__path = (prefix || []).concat(item.path || []);
       out.push(el);
@@ -192,15 +228,18 @@
     var owner = this.__owner || this;
     var version = owner.__version || 0;
     if (this.__ctxFull && this.__ctxVersion === version) return ctx;
-    if (typeof N.contextAtPath === 'function') {
-      var parsed = parseJson(
-        N.contextAtPath(
-          String(owner.__html),
-          !!owner.__isDocument,
-          JSON.stringify(this.__path || [])
-        ),
-        null
+    var raw = null;
+    if (this.__hasDoc()) {
+      raw = this.__docOp('context');
+    } else if (typeof N.contextAtPath === 'function') {
+      raw = N.contextAtPath(
+        String(owner.__html),
+        !!owner.__isDocument,
+        JSON.stringify(this.__path || [])
       );
+    }
+    if (raw != null) {
+      var parsed = parseJson(raw, null);
       if (parsed) {
         this.__ctx = parsed;
         if (parsed.html != null) this.__html = String(parsed.html);
@@ -214,20 +253,25 @@
     return ctx;
   };
   JsElement.prototype.select = function (selector) {
-    var contexts = parseJson(
-      N[this.__isDocument ? 'selectDocumentContext' : 'selectContext'](
+    var raw;
+    if (this.__hasDoc()) {
+      raw = this.__docOp('select', String(selector), this.__isDocument ? 'document' : 'wrapper');
+    } else {
+      raw = N[this.__isDocument ? 'selectDocumentContext' : 'selectContext'](
         this.__html, String(selector)
-      ), []
-    );
+      );
+    }
+    var contexts = parseJson(raw, []);
     var owner = this.__isDocument ? this : (this.__owner || this);
     var prefix = this.__isDocument ? [] : (this.__path || []);
     return contextsToElements(contexts, owner, prefix);
   };
   JsElement.prototype.__getBy = function (op, key, value) {
-    var contexts = parseJson(
-      N.selectBy(this.__html, String(op), String(key == null ? '' : key), String(value == null ? '' : value)),
-      []
-    );
+    var raw = this.__docSelectBy(op, key, value);
+    if (raw == null) {
+      raw = N.selectBy(this.__html, String(op), String(key == null ? '' : key), String(value == null ? '' : value));
+    }
+    var contexts = parseJson(raw, []);
     return contextsToElements(contexts, this.__owner || this, this.__path || []);
   };
   JsElement.prototype.selectFirst = function (selector) {
@@ -236,19 +280,32 @@
   JsElement.prototype.__mutate = function (op, name, value) {
     var owner = this.__owner || this;
     var pathJson = JSON.stringify(this.__path || []);
-    var packed = N.mutateWithTarget
-      ? parseJson(
-          N.mutateWithTarget(
-            owner.__html,
-            !!owner.__isDocument,
-            pathJson,
-            String(op),
-            name == null ? '' : String(name),
-            value == null ? '' : String(value)
-          ),
-          null
-        )
-      : null;
+    var packed = null;
+    if (this.__hasDoc() && typeof N.mutateAt === 'function') {
+      packed = parseJson(
+        N.mutateAt(
+          Number(owner.__docId),
+          !!owner.__isDocument,
+          pathJson,
+          String(op),
+          name == null ? '' : String(name),
+          value == null ? '' : String(value)
+        ),
+        null
+      );
+    } else if (N.mutateWithTarget) {
+      packed = parseJson(
+        N.mutateWithTarget(
+          owner.__html,
+          !!owner.__isDocument,
+          pathJson,
+          String(op),
+          name == null ? '' : String(name),
+          value == null ? '' : String(value)
+        ),
+        null
+      );
+    }
     if (packed && packed.found) {
       owner.__html = String(packed.root);
       if (packed.target != null) {
@@ -261,11 +318,13 @@
         if (op === 'before' && this.__path && this.__path.length > 0) {
           this.__path[this.__path.length - 1] += 1;
         }
-        var updated = N.elementHtmlAt(
-          owner.__html,
-          !!owner.__isDocument,
-          JSON.stringify(this.__path || [])
-        );
+        var updated = this.__hasDoc()
+          ? this.__docOp('outerHtml')
+          : N.elementHtmlAt(
+              owner.__html,
+              !!owner.__isDocument,
+              JSON.stringify(this.__path || [])
+            );
         if (updated != null) this.__html = String(updated);
       }
       owner.__version = (owner.__version || 0) + 1;
@@ -307,18 +366,30 @@
       this.__mutate('text', '', text);
       return this;
     }
-    return N.text(this.__html);
+    var result = this.__docOp('text');
+    return result !== null ? result : N.text(this.__html);
   };
-  JsElement.prototype.ownText = function () { return N.ownText(this.__html); };
+  JsElement.prototype.ownText = function () {
+    var result = this.__docOp('ownText');
+    return result !== null ? result : N.ownText(this.__html);
+  };
   JsElement.prototype.html = function (html) {
     if (arguments.length > 0) {
       this.__mutate('html', '', html);
       return this;
     }
+    var result = this.__docOp(this.__isDocument ? 'documentHtml' : 'innerHtml');
+    if (result !== null) return result;
     return this.__isDocument ? N.documentHtml(this.__html) : N.innerHtml(this.__html);
   };
   JsElement.prototype.outerHtml = function () {
-    return this.__isDocument ? N.documentHtml(this.__html) : this.__html;
+    if (this.__isDocument) {
+      var docResult = this.__docOp('documentHtml');
+      return docResult !== null ? docResult : N.documentHtml(this.__html);
+    }
+    if ((this.__path || []).length === 0) return this.__html;
+    var result = this.__docOp('outerHtml');
+    return result !== null ? result : this.__html;
   };
   JsElement.prototype.body = function () {
     var body = this.select('body').first();
@@ -330,13 +401,17 @@
     if (head) return head;
     return new JsElement(N.head(this.__html));
   };
-  JsElement.prototype.data = function () { return N.data(this.__html); };
+  JsElement.prototype.data = function () {
+    var result = this.__docOp('data');
+    return result !== null ? result : N.data(this.__html);
+  };
   JsElement.prototype.attr = function (name, value) {
     if (arguments.length > 1) {
       this.__mutate('attr', String(name), value);
       return this;
     }
-    var result = N.attr(this.__html, String(name));
+    var docResult = this.__docOp('attr', String(name));
+    var result = docResult !== null ? docResult : N.attr(this.__html, String(name));
     return result == null ? '' : String(result);
   };
   JsElement.prototype.removeAttr = function (name) {
@@ -416,18 +491,25 @@
     return copy;
   };
   JsElement.prototype.hasAttr = function (name) {
-    return !!N.hasAttr(this.__html, String(name));
+    var docResult = this.__docOp('hasAttr', String(name));
+    return docResult !== null ? docResult === '1' : !!N.hasAttr(this.__html, String(name));
   };
   JsElement.prototype.id = function () { return this.attr('id'); };
   JsElement.prototype.className = function () { return this.attr('class'); };
-  JsElement.prototype.tagName = function () { return N.tagName(this.__html); };
+  JsElement.prototype.tagName = function () {
+    var result = this.__docOp('tagName');
+    return result !== null ? result : N.tagName(this.__html);
+  };
   JsElement.prototype.title = function () { return N.title(this.__html); };
   JsElement.prototype.children = function () {
-    var contexts = parseJson(N.childrenContext(this.__html), []);
+    var raw = this.__docOp('childrenContext');
+    if (raw === null) raw = N.childrenContext(this.__html);
+    var contexts = parseJson(raw, []);
     return contextsToElements(contexts, this.__owner || this, this.__path || []);
   };
   JsElement.prototype.hasClass = function (cls) {
-    return !!N.hasClass(this.__html, String(cls));
+    var docResult = this.__docOp('hasClass', String(cls));
+    return docResult !== null ? docResult === '1' : !!N.hasClass(this.__html, String(cls));
   };
   JsElement.prototype.parent = function () {
     var ctx = this.__loadContext();
@@ -784,12 +866,13 @@
     }
   })(JsElements.prototype);
 
-  function __wrapDom(html) { return new JsElement(html); }
+  function __wrapDom(html, docId) { return new JsElement(html, null, docId); }
   globalThis.__wrapDom = __wrapDom;
-  globalThis.__wrapDomElements = function (htmls) {
+  globalThis.__wrapDomElements = function (htmls, docIds) {
     var arr = Array.isArray(htmls) ? htmls : parseJson(String(htmls || '[]'), []);
+    var ids = Array.isArray(docIds) ? docIds : parseJson(String(docIds || '[]'), []);
     var items = [];
-    for (var i = 0; i < arr.length; i++) items.push(new JsElement(String(arr[i])));
+    for (var i = 0; i < arr.length; i++) items.push(new JsElement(String(arr[i]), null, ids[i]));
     return new JsElements(items);
   };
   globalThis.JsElement = JsElement;

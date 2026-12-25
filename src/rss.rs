@@ -6,7 +6,7 @@ use url::Url;
 use crate::compile::{impl_source_state_methods, CompiledRssSource};
 use crate::dom::ParsedBody;
 use crate::error::{Error, Result};
-use crate::js::{JsInput, RuntimeGuard, RuntimeState};
+use crate::js::{JsInput, RuntimeGuard};
 use crate::pipeline::body_root_item;
 use crate::request::UrlSpec;
 use crate::rule::render_url_rule;
@@ -29,21 +29,14 @@ impl CompiledRssSource {
         page: i32,
         article: Option<Arc<RssArticle>>,
     ) -> RuntimeGuard {
-        RuntimeState {
-            http: self.http.clone(),
-            host: self.host.clone(),
-            source: self.source_projection.clone(),
-            source_base: self.source_base.clone(),
-            variables: self.variables.clone(),
-            cache: self.cache.clone(),
-            key: key.map(str::to_string),
+        self.runtime_state(
+            self.source_projection.clone(),
+            key,
             page,
-            book: None,
-            chapter: None,
-            rss_article: article,
-            cancel: self.cancel.clone(),
-            js: self.js.clone(),
-        }
+            None,
+            None,
+            article,
+        )
         .enter()
     }
 
@@ -543,22 +536,7 @@ fn parse_rss_sort_entries(value: &str, source_url: &str) -> Vec<ExploreEntry> {
 }
 
 fn resolve_url(base: &Url, value: &str) -> String {
-    let value = value.trim();
-    if value.is_empty() {
-        return String::new();
-    }
-    if value.starts_with("javascript") {
-        return String::new();
-    }
-    if value.starts_with("data:") {
-        return value.to_string();
-    }
-    if Url::parse(value).is_ok() {
-        return value.to_string();
-    }
-    base.join(value)
-        .map(|url| url.to_string())
-        .unwrap_or_else(|_| value.to_string())
+    crate::engine::resolve_url_string(base, value)
 }
 
 fn default_feed_article(sort_name: &str, source_url: &str) -> RssArticle {

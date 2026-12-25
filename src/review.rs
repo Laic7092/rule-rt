@@ -560,21 +560,14 @@ impl CompiledSource {
         chapter: &Chapter,
         locals: &ReviewPageLocals,
     ) -> crate::js::RuntimeGuard {
-        crate::js::RuntimeState {
-            http: self.http.clone(),
-            host: self.host.clone(),
-            source: self.source.clone(),
-            source_base: self.source_base.clone(),
-            variables: self.variables.clone(),
-            cache: self.cache.clone(),
-            key: None,
-            page: parse_i32(&locals.page).unwrap_or(1),
-            book: Some(Arc::new(book.clone())),
-            chapter: Some(Arc::new(chapter.clone())),
-            rss_article: None,
-            cancel: self.cancel.clone(),
-            js: self.js.clone(),
-        }
+        self.runtime_state(
+            self.source.clone(),
+            None,
+            parse_i32(&locals.page).unwrap_or(1),
+            Some(Arc::new(book.clone())),
+            Some(Arc::new(chapter.clone())),
+            None,
+        )
         .enter()
     }
 

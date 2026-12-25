@@ -2214,6 +2214,81 @@ pub fn mutate_element_html_with_target(
 }
 
 /// Return the current outer HTML at an element path, if it still exists.
+pub(crate) fn element_at_path<'a>(
+    html: &str,
+    doc: &'a Html,
+    document_mode: bool,
+    path: &[usize],
+) -> Option<ElementRef<'a>> {
+    let mut current = if document_mode {
+        doc.root_element()
+    } else {
+        wrapper_element(html, doc)
+    };
+    for index in path {
+        current = current
+            .children()
+            .filter_map(ElementRef::wrap)
+            .nth(*index)?;
+    }
+    Some(current)
+}
+
+pub(crate) fn outer_html_at_path_in_doc(
+    html: &str,
+    doc: &Html,
+    document_mode: bool,
+    path: &[usize],
+) -> Option<String> {
+    element_at_path(html, doc, document_mode, path).map(|element| outer_html(&element))
+}
+
+pub(crate) fn context_at_path_in_doc(
+    html: &str,
+    doc: &Html,
+    document_mode: bool,
+    path: &[usize],
+) -> Option<SelectedContext> {
+    let root = if document_mode {
+        doc.root_element()
+    } else {
+        wrapper_element(html, doc)
+    };
+    let mut current = root;
+    for index in path {
+        current = current
+            .children()
+            .filter_map(ElementRef::wrap)
+            .nth(*index)?;
+    }
+    Some(context_for_element(current, root))
+}
+
+pub(crate) fn element_children_contexts(el: ElementRef<'_>) -> Vec<SelectedContext> {
+    el.children()
+        .filter_map(ElementRef::wrap)
+        .map(|child| light_context_for_element(child, el))
+        .collect()
+}
+
+pub(crate) fn element_attr_value(el: &ElementRef<'_>, name: &str) -> Option<String> {
+    if let Some(abs_attr) = name.strip_prefix("abs:") {
+        resolve_abs_attribute(el, abs_attr)
+    } else {
+        element_attr(el, name).map(str::to_string)
+    }
+}
+
+pub(crate) fn element_has_class_value(el: &ElementRef<'_>, class_name: &str) -> bool {
+    jsoup_has_class(*el, class_name)
+}
+
+pub(crate) fn element_data_value(el: &ElementRef<'_>) -> String {
+    let mut out = String::new();
+    collect_element_data(*el, &mut out);
+    out
+}
+
 pub fn outer_html_at_path(root_html: &str, document_mode: bool, path: &[usize]) -> Option<String> {
     with_document(root_html, |doc| {
         let root = if document_mode {

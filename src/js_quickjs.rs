@@ -233,6 +233,7 @@ impl Drop for RuntimeGuard {
     fn drop(&mut self) {
         crate::dom::clear_query_cache();
         crate::rule::clear_compiled_rule_cache();
+        clear_documents();
         ACTIVE_CONTENT_CACHE.with(|cache| *cache.borrow_mut() = ContentScopeCache::default());
         ACTIVE_RUNTIME.with(|cell| *cell.borrow_mut() = self.previous.take());
     }
@@ -261,6 +262,34 @@ thread_local! {
     static ACTIVE_CONTENT: RefCell<Option<Rc<ContentScope>>> = const { RefCell::new(None) };
     static ACTIVE_CONTENT_CACHE: RefCell<ContentScopeCache> =
         RefCell::new(ContentScopeCache::default());
+}
+
+struct RegisteredDoc {
+    html: String,
+    doc: Rc<scraper::Html>,
+    #[allow(dead_code)]
+    version: u64,
+}
+
+thread_local! {
+    static DOC_REGISTRY: RefCell<Vec<RegisteredDoc>> = const { RefCell::new(Vec::new()) };
+}
+
+fn register_document(html: &str) -> u32 {
+    let doc = dom::cached_document(html);
+    DOC_REGISTRY.with(|cell| {
+        let mut registry = cell.borrow_mut();
+        registry.push(RegisteredDoc {
+            html: html.to_string(),
+            doc,
+            version: 0,
+        });
+        registry.len() as u32
+    })
+}
+
+fn clear_documents() {
+    DOC_REGISTRY.with(|cell| cell.borrow_mut().clear());
 }
 
 struct ContentScope {
@@ -869,6 +898,182 @@ fn secure_random_int() -> f64 {
     i32::from_ne_bytes(bytes) as f64
 }
 
+fn doc_op(
+    doc_id: u32,
+    document_mode: bool,
+    path_json: &str,
+    op: &str,
+    arg1: &str,
+    arg2: &str,
+) -> String {
+    let path: Vec<usize> = serde_json::from_str(path_json).unwrap_or_default();
+    DOC_REGISTRY.with(|cell| {
+        let registry = cell.borrow();
+        let Some(entry) = doc_id
+            .checked_sub(1)
+            .and_then(|index| registry.get(index as usize))
+        else {
+            return match op {
+                "context" => "null".to_string(),
+                "select" | "childrenContext" => "[]".to_string(),
+                "hasAttr" | "hasClass" => String::new(),
+                _ => String::new(),
+            };
+        };
+        match op {
+            "text" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                .map(|element| dom::element_text(&element))
+                .unwrap_or_default(),
+            "ownText" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                .map(|element| dom::own_text(&element))
+                .unwrap_or_default(),
+            "innerHtml" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                .map(|element| dom::inner_html(&element))
+                .unwrap_or_default(),
+            "outerHtml" => dom::outer_html_at_path_in_doc(
+                &entry.html,
+                &entry.doc,
+                document_mode,
+                &path,
+            )
+            .unwrap_or_default(),
+            "documentHtml" => dom::serialize_document(&entry.doc),
+            "attr" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                .and_then(|element| dom::element_attr_value(&element, arg1))
+                .unwrap_or_default(),
+            "hasAttr" => {
+                if dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                    .and_then(|element| dom::element_attr_value(&element, arg1))
+                    .is_some()
+                {
+                    "1".to_string()
+                } else {
+                    String::new()
+                }
+            }
+            "data" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                .map(|element| dom::element_data_value(&element))
+                .unwrap_or_default(),
+            "tagName" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                .map(|element| element.value().name().to_string())
+                .unwrap_or_default(),
+            "hasClass" => {
+                if dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                    .is_some_and(|element| dom::element_has_class_value(&element, arg1))
+                {
+                    "1".to_string()
+                } else {
+                    String::new()
+                }
+            }
+            "childrenContext" => {
+                let contexts =
+                    dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                        .map(dom::element_children_contexts)
+                        .unwrap_or_default();
+                serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
+            }
+            "context" => dom::context_at_path_in_doc(&entry.html, &entry.doc, document_mode, &path)
+                .and_then(|context| serde_json::to_string(&context).ok())
+                .unwrap_or_else(|| "null".to_string()),
+            "select" => {
+                let html = if path.is_empty() {
+                    entry.html.clone()
+                } else {
+                    match dom::outer_html_at_path_in_doc(
+                        &entry.html,
+                        &entry.doc,
+                        document_mode,
+                        &path,
+                    ) {
+                        Some(html) => html,
+                        None => return "[]".to_string(),
+                    }
+                };
+                let contexts = if arg2 == "document" {
+                    dom::select_document_outer_html_contexts(&html, arg1)
+                } else {
+                    dom::select_outer_html_contexts(&html, arg1)
+                };
+                serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
+            }
+            _ => String::new(),
+        }
+    })
+}
+
+fn doc_select_by(
+    doc_id: u32,
+    document_mode: bool,
+    path_json: &str,
+    op: &str,
+    key: &str,
+    value: &str,
+) -> String {
+    let path: Vec<usize> = serde_json::from_str(path_json).unwrap_or_default();
+    DOC_REGISTRY.with(|cell| {
+        let registry = cell.borrow();
+        let Some(entry) = doc_id
+            .checked_sub(1)
+            .and_then(|index| registry.get(index as usize))
+        else {
+            return "[]".to_string();
+        };
+        let html = if path.is_empty() {
+            entry.html.clone()
+        } else {
+            match dom::outer_html_at_path_in_doc(&entry.html, &entry.doc, document_mode, &path) {
+                Some(html) => html,
+                None => return "[]".to_string(),
+            }
+        };
+        let contexts = dom::html_node_select_contexts(&html, op, key, value);
+        serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
+    })
+}
+
+fn mutate_document(
+    doc_id: u32,
+    document_mode: bool,
+    path_json: &str,
+    op: &str,
+    name: &str,
+    value: &str,
+) -> String {
+    let Some(path) = serde_json::from_str::<Vec<usize>>(path_json).ok() else {
+        return "{\"found\":false}".to_string();
+    };
+    DOC_REGISTRY.with(|cell| {
+        let mut registry = cell.borrow_mut();
+        let Some(entry) = doc_id
+            .checked_sub(1)
+            .and_then(|index| registry.get_mut(index as usize))
+        else {
+            return "{\"found\":false}".to_string();
+        };
+        let Some((root, target)) = dom::mutate_element_html_with_target(
+            &entry.html,
+            document_mode,
+            &path,
+            op,
+            name,
+            value,
+        ) else {
+            return "{\"found\":false}".to_string();
+        };
+        let doc = dom::cached_document(&root);
+        entry.html = root.clone();
+        entry.doc = doc;
+        entry.version += 1;
+        serde_json::json!({
+            "found": true,
+            "root": root,
+            "target": target,
+        })
+        .to_string()
+    })
+}
+
 fn install_host(ctx: &Ctx<'_>, state: Option<&Arc<RuntimeState>>, _deadline: JsDeadline) -> Result<()> {
     let globals = ctx.globals();
     let host_ready: bool = globals.get("__engineHostReady").unwrap_or(false);
@@ -915,6 +1120,75 @@ fn install_host_functions<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<
         Ok(native) => native,
         Err(_) => Object::new(ctx.clone()).map_err(js_err)?,
     };
+
+    native
+        .set(
+            "registerDoc",
+            Function::new(ctx.clone(), |html: String| -> u32 { register_document(&html) })
+                .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "docOp",
+            Function::new(
+                ctx.clone(),
+                |doc_id: u32,
+                 document_mode: bool,
+                 path_json: String,
+                 op: String,
+                 arg1: String,
+                 arg2: String|
+                 -> String {
+                    doc_op(
+                        doc_id,
+                        document_mode,
+                        &path_json,
+                        &op,
+                        &arg1,
+                        &arg2,
+                    )
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "docSelectBy",
+            Function::new(
+                ctx.clone(),
+                |doc_id: u32,
+                 document_mode: bool,
+                 path_json: String,
+                 op: String,
+                 key: String,
+                 value: String|
+                 -> String {
+                    doc_select_by(doc_id, document_mode, &path_json, &op, &key, &value)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "mutateAt",
+            Function::new(
+                ctx.clone(),
+                |doc_id: u32,
+                 document_mode: bool,
+                 path_json: String,
+                 op: String,
+                 name: String,
+                 value: String|
+                 -> String {
+                    mutate_document(doc_id, document_mode, &path_json, &op, &name, &value)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
 
     native
         .set(
@@ -1990,22 +2264,38 @@ fn set_input(
             .json_parse(serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into()))
             .map_err(js_err)?,
         JsInput::Html(html) => {
+            let doc_id = register_document(html);
             globals
                 .set("__initialDomHtml", html.clone())
                 .map_err(js_err)?;
+            globals.set("__initialDocId", doc_id).map_err(js_err)?;
             // `__wrapDom` is installed by the JS shim and creates a Jsoup-like
             // element wrapper whose String() is the HTML itself.
-            eval_raw(ctx, "(__wrapDom(__initialDomHtml))").map_err(Error::Js)?
+            eval_raw(ctx, "(__wrapDom(__initialDomHtml, __initialDocId))").map_err(Error::Js)?
         }
         JsInput::Elements(items) => {
             let html = items.join("\n");
             globals.set("__initialDomHtml", html).map_err(js_err)?;
+            let doc_ids: Vec<u32> = items
+                .iter()
+                .map(|item| register_document(item))
+                .collect();
+            globals
+                .set(
+                    "__initialDocIds",
+                    serde_json::to_string(&doc_ids).unwrap_or_else(|_| "[]".into()),
+                )
+                .map_err(js_err)?;
             let items_json =
                 serde_json::to_string(items).map_err(|error| Error::Js(error.to_string()))?;
             globals
                 .set("__initialDomElements", items_json)
                 .map_err(js_err)?;
-            eval_raw(ctx, "(__wrapDomElements(__initialDomElements))").map_err(Error::Js)?
+            eval_raw(
+                ctx,
+                "(__wrapDomElements(__initialDomElements, __initialDocIds))",
+            )
+            .map_err(Error::Js)?
         }
         JsInput::Json(value) => ctx
             .json_parse(value.to_string())
