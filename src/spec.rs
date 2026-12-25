@@ -370,6 +370,8 @@ pub struct Chapter {
     pub is_volume: bool,
     pub is_vip: bool,
     pub is_pay: bool,
+    #[serde(default)]
+    pub index: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

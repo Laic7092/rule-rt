@@ -10,7 +10,8 @@ use crate::http::HttpSession;
 pub use crate::rule::Capability;
 use crate::rule::{template_contains_js, RegexReplace, RuleIssueKind, RulePlan};
 use crate::spec::{
-    BookInfoRule, BookSource, ContentRule, MediaConfig, ReviewRule, RssSource, SearchRule, TocRule,
+    Book, BookInfoRule, BookSource, ContentRule, MediaConfig, ReviewRule, RssSource, SearchRule,
+    TocRule,
 };
 use crate::store::{MemoryCacheStore, MemoryVariableStore, SharedCacheStore, SharedVariableStore};
 
@@ -104,6 +105,7 @@ pub(crate) struct SearchPlan {
     pub url: Option<String>,
     pub list: RulePlan,
     pub fields: SearchFields,
+    pub reverse: bool,
 }
 
 #[derive(Clone)]
@@ -141,6 +143,7 @@ pub(crate) struct TocPlan {
     pub is_vip: Option<RulePlan>,
     pub is_pay: Option<RulePlan>,
     pub next_toc_url: Option<RulePlan>,
+    pub reverse: bool,
 }
 
 #[derive(Clone)]
@@ -176,6 +179,7 @@ pub(crate) struct ContentPlan {
     pub image_decode_js: Option<String>,
     pub image_decode: Option<RulePlan>,
     pub pay_action: Option<String>,
+    pub source_regex: Option<String>,
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_source(
@@ -355,6 +359,21 @@ pub(crate) fn compile_source(
     {
         // formatJs is raw JavaScript in upstream Legado (no `js:` prefix).
         capabilities.insert(Capability::Js);
+    }
+
+    if let Some(pattern) = source
+        .book_url_pattern
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Err(error) = regex::Regex::new(pattern) {
+            issues.push(Issue {
+                field: "bookUrlPattern".to_string(),
+                kind: IssueKind::InvalidRule,
+                message: format!("invalid bookUrlPattern regex `{pattern}`: {error}"),
+            });
+        }
     }
 
     let mode = if issues.iter().any(|issue| {
@@ -586,6 +605,55 @@ impl CompiledSource {
 
     pub fn source_type(&self) -> i32 {
         self.source.source_type()
+    }
+
+    /// True when the source declares a `bookUrlPattern` regex that matches
+    /// `url`. Sources without a pattern never claim a URL (`bookUrlPattern`
+    /// is used by hosts when identifying a source for a book URL).
+    pub fn matches_book_url(&self, url: &str) -> bool {
+        self.source
+            .book_url_pattern
+            .as_deref()
+            .map(str::trim)
+            .filter(|pattern| !pattern.is_empty())
+            .and_then(|pattern| regex::Regex::new(pattern).ok())
+            .is_some_and(|regex| regex.is_match(url.trim()))
+    }
+
+    /// Run detail-page extraction and apply `ruleBookInfo.canReName` when
+    /// merging with an existing search-page book.
+    pub fn info_with_existing(
+        &self,
+        book_url: &str,
+        existing: &Book,
+        can_re_name: bool,
+    ) -> Result<Book> {
+        let detail = self.info(book_url)?;
+        let rename_allowed = can_re_name
+            && self
+                .source
+                .rule_book_info
+                .as_ref()
+                .and_then(|rule| rule.can_re_name.as_deref())
+                .is_some_and(|value| !value.trim().is_empty());
+        let mut merged = detail;
+        merged.name = if !merged.name.is_empty() && (rename_allowed || existing.name.is_empty()) {
+            merged.name
+        } else {
+            existing.name.clone()
+        };
+        merged.author =
+            if !merged.author.is_empty() && (rename_allowed || existing.author.is_empty()) {
+                merged.author
+            } else {
+                existing.author.clone()
+            };
+        merged.book_url = if merged.book_url.is_empty() {
+            existing.book_url.clone()
+        } else {
+            merged.book_url
+        };
+        Ok(merged)
     }
 
     pub fn media_config(&self) -> MediaConfig {
@@ -901,13 +969,9 @@ fn compile_search_plan(
         }
         capabilities.insert(Capability::Template);
     }
-    let list = compile_opt(
-        strip_list_prefix(rule.book_list.as_deref()),
-        "ruleSearch.bookList",
-        issues,
-        capabilities,
-    )
-    .unwrap_or_else(RulePlan::empty);
+    let (list_rule, reverse) = split_list_prefix(rule.book_list.as_deref());
+    let list = compile_opt(list_rule, "ruleSearch.bookList", issues, capabilities)
+        .unwrap_or_else(RulePlan::empty);
     let fields = SearchFields {
         name: compile_opt(
             rule.name.as_deref(),
@@ -964,7 +1028,12 @@ fn compile_search_plan(
             capabilities,
         ),
     };
-    SearchPlan { url, list, fields }
+    SearchPlan {
+        url,
+        list,
+        fields,
+        reverse,
+    }
 }
 
 fn compile_info_plan(
@@ -1041,15 +1110,12 @@ fn compile_toc_plan(
     issues: &mut Vec<Issue>,
     capabilities: &mut BTreeSet<Capability>,
 ) -> TocPlan {
-    let list = compile_opt(
-        strip_list_prefix(rule.chapter_list.as_deref()),
-        "ruleToc.chapterList",
-        issues,
-        capabilities,
-    )
-    .unwrap_or_else(RulePlan::empty);
+    let (list_rule, reverse) = split_list_prefix(rule.chapter_list.as_deref());
+    let list = compile_opt(list_rule, "ruleToc.chapterList", issues, capabilities)
+        .unwrap_or_else(RulePlan::empty);
     TocPlan {
         list,
+        reverse,
         chapter_name: compile_opt(
             rule.chapter_name.as_deref(),
             "ruleToc.chapterName",
@@ -1227,19 +1293,27 @@ fn compile_content_plan(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
+        source_regex: rule
+            .source_regex
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
     }
 }
 
-fn strip_list_prefix(rule: Option<&str>) -> Option<&str> {
-    let raw = rule?;
+fn split_list_prefix(rule: Option<&str>) -> (Option<&str>, bool) {
+    let Some(raw) = rule else {
+        return (None, false);
+    };
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix('+')
-        .or_else(|| trimmed.strip_prefix('-'))
-    {
-        return Some(rest.trim_start());
+    if let Some(rest) = trimmed.strip_prefix('-') {
+        return (Some(rest.trim_start()), true);
     }
-    Some(raw)
+    if let Some(rest) = trimmed.strip_prefix('+') {
+        return (Some(rest.trim_start()), false);
+    }
+    (Some(raw), false)
 }
 
 fn compile_opt(

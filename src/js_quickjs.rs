@@ -565,6 +565,68 @@ fn source_info_value(source: &BookSource) -> serde_json::Value {
     })
 }
 
+fn book_info_value(source: &BookSource, book: &Book) -> serde_json::Value {
+    let mut value = serde_json::to_value(book).unwrap_or_else(|_| json!({}));
+    if let Some(map) = value.as_object_mut() {
+        map.entry("origin".to_string())
+            .or_insert_with(|| json!(source.book_source_url));
+        map.entry("originName".to_string())
+            .or_insert_with(|| json!(source.book_source_name));
+        map.entry("latestChapterTitle".to_string())
+            .or_insert_with(|| json!(book.last_chapter));
+        map.entry("latestChapterTime".to_string())
+            .or_insert_with(|| json!(book.update_time));
+        map.entry("customTag".to_string())
+            .or_insert_with(|| json!(book.kind));
+        map.entry("customCoverUrl".to_string())
+            .or_insert_with(|| json!(book.cover_url));
+        map.entry("customIntro".to_string())
+            .or_insert_with(|| json!(book.intro));
+        map.entry("charset".to_string()).or_insert_with(|| json!(""));
+        map.entry("type".to_string())
+            .or_insert_with(|| json!(source.source_type()));
+        map.entry("group".to_string())
+            .or_insert_with(|| json!(source.book_source_group.clone().unwrap_or_default()));
+        map.entry("originOrder".to_string())
+            .or_insert_with(|| json!(source.custom_order.unwrap_or(0)));
+        map.entry("lastCheckTime".to_string()).or_insert_with(|| json!(0));
+        map.entry("lastCheckCount".to_string()).or_insert_with(|| json!(0));
+        map.entry("totalChapterNum".to_string()).or_insert_with(|| json!(0));
+        map.entry("durChapterTitle".to_string()).or_insert_with(|| json!(""));
+        map.entry("durChapterIndex".to_string()).or_insert_with(|| json!(0));
+        map.entry("durChapterPos".to_string()).or_insert_with(|| json!(0));
+        map.entry("durChapterTime".to_string()).or_insert_with(|| json!(0));
+        map.entry("canUpdate".to_string()).or_insert_with(|| json!(true));
+        map.entry("order".to_string()).or_insert_with(|| json!(0));
+        map.entry("variable".to_string()).or_insert_with(|| json!(""));
+    }
+    value
+}
+
+fn chapter_info_value(
+    book: Option<&Book>,
+    chapter: &Chapter,
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(chapter).unwrap_or_else(|_| json!({}));
+    if let Some(map) = value.as_object_mut() {
+        map.entry("baseUrl".to_string())
+            .or_insert_with(|| json!(chapter.url));
+        map.entry("bookUrl".to_string()).or_insert_with(|| {
+            json!(book.map(|book| book.book_url.clone()).unwrap_or_default())
+        });
+        map.entry("index".to_string())
+            .or_insert_with(|| json!(chapter.index));
+        map.entry("resourceUrl".to_string())
+            .or_insert_with(|| json!(chapter.url));
+        map.entry("tag".to_string())
+            .or_insert_with(|| json!(chapter.update_time));
+        map.entry("start".to_string()).or_insert_with(|| json!(0));
+        map.entry("end".to_string()).or_insert_with(|| json!(0));
+        map.entry("variable".to_string()).or_insert_with(|| json!(""));
+    }
+    value
+}
+
 fn session_key(state: Option<&RuntimeState>) -> JsSessionKey {
     let config = js_config(state);
     let js_lib = state
@@ -585,15 +647,13 @@ fn session_key(state: Option<&RuntimeState>) -> JsSessionKey {
             .unwrap_or_default(),
         book_info: state
             .map(|state| {
-                serde_json::to_value(state.book.clone().unwrap_or_default())
-                    .unwrap_or_else(|_| json!({}))
+                book_info_value(&state.source, &state.book.clone().unwrap_or_default())
                     .to_string()
             })
             .unwrap_or_default(),
         chapter_info: state
             .map(|state| {
-                serde_json::to_value(state.chapter.clone().unwrap_or_default())
-                    .unwrap_or_else(|_| json!({}))
+                chapter_info_value(state.book.as_ref(), &state.chapter.clone().unwrap_or_default())
                     .to_string()
             })
             .unwrap_or_default(),
@@ -823,6 +883,7 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
                             extra_headers: &extra_headers,
                             default_method: Some(method.as_str()),
                             default_body,
+                            source_regex: None,
                         },
                         &vars,
                     ) {
@@ -1839,14 +1900,14 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
             .json_parse(source_json)
             .map_err(|error| Error::Js(error.to_string()))?;
         globals.set("__sourceInfo", source_value).map_err(js_err)?;
-        let book_json = serde_json::to_value(state.book.clone().unwrap_or_default())
-            .unwrap_or_else(|_| json!({}));
+        let book_json =
+            book_info_value(&state.source, &state.book.clone().unwrap_or_default());
         let book_value: JsValue = ctx
             .json_parse(book_json.to_string())
             .map_err(|error| Error::Js(error.to_string()))?;
         globals.set("__bookInfo", book_value).map_err(js_err)?;
-        let chapter_json = serde_json::to_value(state.chapter.clone().unwrap_or_default())
-            .unwrap_or_else(|_| json!({}));
+        let chapter_json =
+            chapter_info_value(state.book.as_ref(), &state.chapter.clone().unwrap_or_default());
         let chapter_value: JsValue = ctx
             .json_parse(chapter_json.to_string())
             .map_err(|error| Error::Js(error.to_string()))?;

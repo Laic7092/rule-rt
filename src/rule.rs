@@ -84,6 +84,8 @@ pub enum Expr {
         prefix: Option<Box<RulePlan>>,
         script: String,
     },
+    Captures(String),
+    Sequence(Vec<RulePlan>),
     Chain {
         op: ChainOp,
         parts: Vec<RulePlan>,
@@ -116,6 +118,7 @@ pub enum Leaf {
     Regex {
         pattern: String,
     },
+    RegexStages(Vec<String>),
     Identity,
     Error {
         rule: String,
@@ -137,7 +140,6 @@ pub struct RegexReplace {
     pub first_only: bool,
     pub compiled: Option<Regex>,
     pub negative_lookahead: Option<Regex>,
-    pub last_occurrence: Option<Regex>,
 }
 
 const MAX_COMPILED_RULE_CACHE_ENTRIES: usize = 128;
@@ -210,6 +212,9 @@ impl RulePlan {
         if raw.is_empty() {
             return Self::empty();
         }
+        if let Some(sequence) = compile_js_sequence(raw) {
+            return sequence;
+        }
         if let Some((prefix, script)) = split_js_rule(raw) {
             let mut capabilities = BTreeSet::new();
             capabilities.insert(Capability::Js);
@@ -239,6 +244,39 @@ impl RulePlan {
         }
 
         let (core, transform, mut issues, mut capabilities) = split_regex(raw);
+        if let Some(patterns) = regex_rule_patterns(core) {
+            capabilities.insert(Capability::Regex);
+            let mut valid = true;
+            for pattern in &patterns {
+                if let Err(error) = Regex::new(&normalize_regex_pattern(pattern)) {
+                    issues.push(RuleIssue {
+                        kind: RuleIssueKind::InvalidRule,
+                        message: format!("invalid regex `{pattern}`: {error}"),
+                    });
+                    valid = false;
+                }
+            }
+            let leaf = if !valid {
+                Leaf::Error {
+                    rule: raw.to_string(),
+                    reason: "invalid regex".to_string(),
+                }
+            } else if patterns.len() == 1 {
+                Leaf::Regex {
+                    pattern: patterns.into_iter().next().unwrap_or_default(),
+                }
+            } else {
+                Leaf::RegexStages(patterns)
+            };
+            return Self {
+                raw: raw.to_string(),
+                expr: Expr::Leaf(leaf),
+                transform,
+                issues,
+                capabilities,
+                puts: Vec::new(),
+            };
+        }
         let (parts, delimiter) = split_top_level(core, &["&&", "||", "%%", "&"]);
         if let Some(delimiter) = delimiter {
             let op = match delimiter {
@@ -258,6 +296,17 @@ impl RulePlan {
                     op,
                     parts: children,
                 },
+                transform,
+                issues,
+                capabilities,
+                puts: Vec::new(),
+            };
+        }
+
+        if !is_regex_prefixed(core) && contains_capture_placeholder(core) {
+            return Self {
+                raw: raw.to_string(),
+                expr: Expr::Captures(core.trim().to_string()),
                 transform,
                 issues,
                 capabilities,
@@ -292,6 +341,8 @@ impl RulePlan {
             Expr::Js { prefix, script } => {
                 eval_js_leaf(prefix.as_deref(), script, item, base_url, vars)?
             }
+            Expr::Captures(raw) => eval_capture_template(raw, item),
+            Expr::Sequence(parts) => eval_sequence_string(parts, item, base_url, vars)?,
             Expr::Chain { op, parts } => eval_chain_string(*op, parts, item, base_url, vars)?,
         };
         if let Some(transform) = &self.transform {
@@ -301,6 +352,31 @@ impl RulePlan {
         }
         value = value.map(|text| unescape_html_entities(&text));
         Ok(value.filter(|text| !text.is_empty()))
+    }
+
+    /// Evaluate an AllInOne leading-`:` regex rule into the first match's
+    /// capture array (`[full, group1, ...]`), used by init rules.
+    pub(crate) fn eval_regex_groups(
+        &self,
+        item: &Item<'_>,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<Option<Vec<String>>> {
+        let patterns: &[String] = match &self.expr {
+            Expr::Leaf(Leaf::Regex { pattern }) => std::slice::from_ref(pattern),
+            Expr::Leaf(Leaf::RegexStages(patterns)) => patterns.as_slice(),
+            _ => return Ok(None),
+        };
+        let source = regex_source_for_item(item);
+        let Some(mut groups) = regex_first_captures(&source, patterns) else {
+            return Ok(None);
+        };
+        if let Some(transform) = &self.transform {
+            for value in &mut groups {
+                *value = transform.apply_in(value, item, base_url, vars)?;
+            }
+        }
+        Ok(Some(groups))
     }
 
     /// Evaluate a rule as a string list like upstream
@@ -322,6 +398,8 @@ impl RulePlan {
             Expr::Js { prefix, script } => {
                 eval_js_leaf_list(prefix.as_deref(), script, item, base_url, vars)?
             }
+            Expr::Captures(raw) => eval_capture_template(raw, item),
+            Expr::Sequence(parts) => eval_sequence_list(parts, item, base_url, vars)?,
             Expr::Chain { op, parts } => eval_chain_string(*op, parts, item, base_url, vars)?,
         }) else {
             return Ok(Vec::new());
@@ -431,6 +509,19 @@ impl RulePlan {
             Expr::Js { prefix, script } => {
                 eval_js_list(prefix.as_deref(), script, body, base_url, vars)
             }
+            Expr::Captures(raw) => {
+                let item = body.item();
+                Ok(eval_capture_template(raw, &item)
+                    .map(|text| {
+                        text.lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(|line| Item::Text(Cow::Owned(line.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default())
+            }
+            Expr::Sequence(parts) => select_sequence_list(parts, body, base_url, vars),
             Expr::Chain { op, parts } => match op {
                 ChainOp::Or => {
                     for part in parts {
@@ -511,17 +602,7 @@ impl RegexReplace {
                 return Ok(replacement.to_string());
             }
             if let Some(regex) = &self.compiled {
-                let out = if self.first_only {
-                    regex.replacen(text, 1, replacement).into_owned()
-                } else {
-                    regex.replace_all(text, replacement).into_owned()
-                };
-                let out = if self.last_occurrence.is_some() && out == text {
-                    self.apply_regex(text, regex, replacement, self.first_only)?
-                } else {
-                    out
-                };
-                return Ok(out);
+                return self.apply_regex(text, regex, replacement, self.first_only);
             }
         }
         let raw_pattern = pattern.unwrap_or(&self.pattern);
@@ -529,7 +610,11 @@ impl RegexReplace {
         if let Some(regex) = parse_last_occurrence(&normalized) {
             let matches: Vec<_> = regex.find_iter(text).collect();
             let Some(last) = matches.last() else {
-                return Ok(text.to_string());
+                return Ok(if self.first_only {
+                    String::new()
+                } else {
+                    text.to_string()
+                });
             };
             let tail = regex.replacen(&text[last.start()..], 1, replacement);
             let mut out = String::with_capacity(text.len() + tail.len());
@@ -576,11 +661,13 @@ impl RegexReplace {
         replacement: &str,
         first_only: bool,
     ) -> Result<String> {
-        Ok(if first_only {
-            regex.replacen(text, 1, replacement).into_owned()
-        } else {
-            regex.replace_all(text, replacement).into_owned()
-        })
+        if first_only {
+            let Some(found) = regex.find(text) else {
+                return Ok(String::new());
+            };
+            return Ok(regex.replacen(found.as_str(), 1, replacement).into_owned());
+        }
+        Ok(regex.replace_all(text, replacement).into_owned())
     }
 }
 
@@ -655,6 +742,7 @@ fn eval_leaf_string(
             Ok((!rendered.is_empty()).then_some(rendered))
         }
         Leaf::Regex { pattern } => Ok(eval_regex_string(pattern, item)),
+        Leaf::RegexStages(patterns) => Ok(eval_regex_stages_string(patterns, item)),
         Leaf::Identity => Ok(identity_string(item)),
         Leaf::Css(css) => Ok(eval_css_string(css, item, base_url)),
         Leaf::Flexible { css, json } => match item {
@@ -836,25 +924,28 @@ fn select_leaf_list<'a>(
                 BodyRef::Json(value) => value.to_string(),
                 BodyRef::Text(text) => text.to_string(),
             };
-            let normalized = normalize_regex_pattern(pattern);
-            let Ok(regex) = Regex::new(&normalized) else {
-                return Ok(Vec::new());
+            let patterns = std::slice::from_ref(pattern);
+            Ok(regex_get_elements(&source, patterns)
+                .into_iter()
+                .map(|groups| {
+                    Item::OwnedJson(Value::Array(
+                        groups.into_iter().map(Value::String).collect(),
+                    ))
+                })
+                .collect())
+        }
+        Leaf::RegexStages(patterns) => {
+            let source = match body {
+                BodyRef::Html(doc) => dom::serialize_document(doc),
+                BodyRef::Json(value) => value.to_string(),
+                BodyRef::Text(text) => text.to_string(),
             };
-            // Upstream AnalyzeByRegex.getElements returns one list per match:
-            // [full match, group 1, group 2, ...]. Expose that as a JSON array
-            // so JS (`result[1]`) and JSONPath rules can address the groups.
-            Ok(regex
-                .captures_iter(&source)
-                .map(|captures| {
-                    let groups = captures
-                        .iter()
-                        .map(|group| {
-                            Value::String(
-                                group.map(|value| value.as_str()).unwrap_or("").to_string(),
-                            )
-                        })
-                        .collect();
-                    Item::OwnedJson(Value::Array(groups))
+            Ok(regex_get_elements(&source, patterns)
+                .into_iter()
+                .map(|groups| {
+                    Item::OwnedJson(Value::Array(
+                        groups.into_iter().map(Value::String).collect(),
+                    ))
                 })
                 .collect())
         }
@@ -1068,19 +1159,92 @@ fn join_values(values: impl Iterator<Item = String>) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
-fn eval_regex_string(pattern: &str, item: &Item<'_>) -> Option<String> {
-    let source = match item {
+fn regex_source_for_item(item: &Item<'_>) -> String {
+    match item {
         Item::Element(element) => dom::outer_html(element),
         Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
         Item::Json(value) => value.to_string(),
         Item::OwnedJson(value) => value.to_string(),
+    }
+}
+
+fn regex_apply_stages(source: &str, patterns: &[String]) -> Option<String> {
+    let mut current = source.to_string();
+    for pattern in patterns {
+        let regex = Regex::new(&normalize_regex_pattern(pattern)).ok()?;
+        let mut next = String::new();
+        for found in regex.find_iter(&current) {
+            next.push_str(found.as_str());
+        }
+        if next.is_empty() {
+            return None;
+        }
+        current = next;
+    }
+    Some(current)
+}
+
+fn regex_first_captures(source: &str, patterns: &[String]) -> Option<Vec<String>> {
+    let (last, prefix) = patterns.split_last()?;
+    let current = if prefix.is_empty() {
+        source.to_string()
+    } else {
+        regex_apply_stages(source, prefix)?
     };
+    let regex = Regex::new(&normalize_regex_pattern(last)).ok()?;
+    let captures = regex.captures(&current)?;
+    Some(
+        captures
+            .iter()
+            .map(|group| group.map(|m| m.as_str()).unwrap_or("").to_string())
+            .collect(),
+    )
+}
+
+fn regex_get_elements(source: &str, patterns: &[String]) -> Vec<Vec<String>> {
+    let Some((last, prefix)) = patterns.split_last() else {
+        return Vec::new();
+    };
+    let current = if prefix.is_empty() {
+        source.to_string()
+    } else {
+        let Some(current) = regex_apply_stages(source, prefix) else {
+            return Vec::new();
+        };
+        current
+    };
+    let Ok(regex) = Regex::new(&normalize_regex_pattern(last)) else {
+        return Vec::new();
+    };
+    regex
+        .captures_iter(&current)
+        .map(|captures| {
+            captures
+                .iter()
+                .map(|group| group.map(|m| m.as_str()).unwrap_or("").to_string())
+                .collect()
+        })
+        .collect()
+}
+
+fn eval_regex_string(pattern: &str, item: &Item<'_>) -> Option<String> {
+    let source = regex_source_for_item(item);
     let regex = Regex::new(&normalize_regex_pattern(pattern)).ok()?;
     let captures = regex.captures(&source)?;
     captures
         .get(1)
         .or_else(|| captures.get(0))
         .map(|m| m.as_str().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn eval_regex_stages_string(patterns: &[String], item: &Item<'_>) -> Option<String> {
+    let source = regex_source_for_item(item);
+    let groups = regex_first_captures(&source, patterns)?;
+    groups
+        .get(1)
+        .or_else(|| groups.first())
+        .cloned()
         .filter(|value| !value.is_empty())
 }
 
@@ -1301,6 +1465,332 @@ fn js_value_to_item(value: Value) -> Item<'static> {
     }
 }
 
+#[derive(Debug, Clone)]
+enum JsPiece {
+    Text(String),
+    Script(String),
+}
+
+fn split_js_pieces(raw: &str) -> Option<Vec<JsPiece>> {
+    let mut pieces = Vec::new();
+    let mut pos = 0usize;
+    let mut found = false;
+    while pos < raw.len() {
+        let rest = &raw[pos..];
+        let lt = find_top_level_token_ci(rest, "<js>");
+        let at = find_top_level_token_ci(rest, "@js:");
+        let (idx, is_at) = match (lt, at) {
+            (None, None) => break,
+            (Some(a), None) => (a, false),
+            (None, Some(b)) => (b, true),
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, false)
+                } else {
+                    (b, true)
+                }
+            }
+        };
+        let before = &rest[..idx];
+        if !before.trim().is_empty() {
+            pieces.push(JsPiece::Text(before.to_string()));
+        }
+        found = true;
+        if is_at {
+            pieces.push(JsPiece::Script(rest[idx + 4..].to_string()));
+            pos = raw.len();
+            break;
+        }
+        let after = &rest[idx + 4..];
+        if let Some(end) = find_ascii_ci(after, "</js>") {
+            pieces.push(JsPiece::Script(after[..end].to_string()));
+            pos += idx + 4 + end + 5;
+        } else {
+            pieces.push(JsPiece::Script(after.to_string()));
+            pos = raw.len();
+        }
+    }
+    if pos < raw.len() {
+        let tail = &raw[pos..];
+        if !tail.trim().is_empty() {
+            pieces.push(JsPiece::Text(tail.to_string()));
+        }
+    }
+    found.then_some(pieces)
+}
+
+fn compile_js_sequence(raw: &str) -> Option<RulePlan> {
+    let pieces = split_js_pieces(raw)?;
+    let js_count = pieces
+        .iter()
+        .filter(|piece| matches!(piece, JsPiece::Script(_)))
+        .count();
+    if js_count == 1 {
+        let last_is_script = matches!(pieces.last(), Some(JsPiece::Script(_)));
+        let prefix_shape = pieces.len() == 1
+            || (pieces.len() == 2 && matches!(pieces.first(), Some(JsPiece::Text(_))));
+        if last_is_script && prefix_shape {
+            return None;
+        }
+    }
+    let mut plans = Vec::new();
+    let mut issues = Vec::new();
+    let mut capabilities = BTreeSet::new();
+    for piece in pieces {
+        let plan = match piece {
+            JsPiece::Text(text) => RulePlan::compile(&text),
+            JsPiece::Script(script) => {
+                let (script_core, transform, _regex_issues, regex_capabilities) =
+                    split_regex(&script);
+                let mut plan_capabilities = regex_capabilities;
+                plan_capabilities.insert(Capability::Js);
+                RulePlan {
+                    raw: script.trim().to_string(),
+                    expr: Expr::Js {
+                        prefix: None,
+                        script: script_core.to_string(),
+                    },
+                    transform,
+                    issues: Vec::new(),
+                    capabilities: plan_capabilities,
+                    puts: Vec::new(),
+                }
+            }
+        };
+        issues.extend(plan.issues.clone());
+        capabilities.extend(plan.capabilities.iter().copied());
+        plans.push(plan);
+    }
+    if plans.is_empty() {
+        return None;
+    }
+    if plans.len() == 1 {
+        let mut plan = plans.remove(0);
+        plan.raw = raw.to_string();
+        return Some(plan);
+    }
+    Some(RulePlan {
+        raw: raw.to_string(),
+        expr: Expr::Sequence(plans),
+        transform: None,
+        issues,
+        capabilities,
+        puts: Vec::new(),
+    })
+}
+
+fn regex_rule_patterns(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    let rest = if let Some(rest) = strip_prefix_ci(trimmed, "@regex:") {
+        rest
+    } else {
+        trimmed.strip_prefix(':')?
+    };
+    let patterns: Vec<String> = rest
+        .split("&&")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!patterns.is_empty()).then_some(patterns)
+}
+
+fn is_regex_prefixed(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with(':') || strip_prefix_ci(trimmed, "@regex:").is_some()
+}
+
+fn contains_capture_placeholder(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'$' && idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_digit() {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn capture_array<'a>(item: &'a Item<'_>) -> Option<&'a [Value]> {
+    match item {
+        Item::Json(Value::Array(values)) | Item::OwnedJson(Value::Array(values)) => {
+            Some(values.as_slice())
+        }
+        _ => None,
+    }
+}
+
+fn eval_capture_template(raw: &str, item: &Item<'_>) -> Option<String> {
+    let Some(values) = capture_array(item) else {
+        return (!raw.is_empty()).then(|| raw.to_string());
+    };
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'$' && idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_digit() {
+            let start_digits = idx + 1;
+            let mut end_digits = start_digits + 1;
+            if end_digits < bytes.len() && bytes[end_digits].is_ascii_digit() {
+                end_digits += 1;
+            }
+            let token = &raw[start_digits..end_digits];
+            if let Ok(index) = token.parse::<usize>() {
+                if let Some(value) = values.get(index) {
+                    if let Some(text) = dom::value_to_string(value) {
+                        out.push_str(&text);
+                    }
+                    idx = end_digits;
+                    continue;
+                }
+            }
+        }
+        let ch = raw[idx..].chars().next().unwrap_or('?');
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parsed_root_item(parsed: &ParsedBody) -> Item<'_> {
+    match parsed {
+        ParsedBody::Html(doc) => Item::Element(doc.root_element()),
+        ParsedBody::Json(value) => Item::Json(value),
+        ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
+    }
+}
+
+fn eval_plan_on_text(
+    plan: &RulePlan,
+    text: &str,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<Option<String>> {
+    if let Expr::Js {
+        prefix: None,
+        script,
+    } = &plan.expr
+    {
+        let mut out = if script.trim().is_empty() {
+            Some(text.to_string())
+        } else {
+            let value =
+                js::eval_js_scalar(script, &JsInput::Text(text.to_string()), base_url, vars)?;
+            (!value.is_empty()).then_some(value)
+        };
+        if let Some(transform) = &plan.transform {
+            if let Some(value) = out.take() {
+                out = Some(transform.apply_in(
+                    &value,
+                    &Item::Text(Cow::Borrowed(text)),
+                    base_url,
+                    vars,
+                )?);
+            }
+        }
+        return Ok(out
+            .map(|value| unescape_html_entities(&value))
+            .filter(|value| !value.is_empty()));
+    }
+    if matches!(plan.expr, Expr::Leaf(Leaf::Identity) | Expr::Empty) {
+        return plan.eval_string(&Item::Text(Cow::Borrowed(text)), base_url, vars);
+    }
+    let parsed = ParsedBody::parse(text);
+    let root = parsed_root_item(&parsed);
+    plan.eval_string(&root, base_url, vars)
+}
+
+fn eval_sequence_string(
+    parts: &[RulePlan],
+    item: &Item<'_>,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<Option<String>> {
+    let Some((first, rest)) = parts.split_first() else {
+        return Ok(None);
+    };
+    let mut value = first.eval_string(item, base_url, vars)?;
+    for part in rest {
+        let Some(text) = value.take() else {
+            return Ok(None);
+        };
+        value = eval_plan_on_text(part, &text, base_url, vars)?;
+    }
+    Ok(value)
+}
+
+fn eval_sequence_list(
+    parts: &[RulePlan],
+    item: &Item<'_>,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<Option<String>> {
+    if let Some((last, prefix)) = parts.split_last() {
+        if let Expr::Js {
+            prefix: None,
+            script,
+        } = &last.expr
+        {
+            if let Some(input) = eval_sequence_string(prefix, item, base_url, vars)? {
+                let mut out = if script.trim().is_empty() {
+                    input
+                } else {
+                    js::eval_js(script, &JsInput::Text(input), base_url, vars)?
+                };
+                if let Some(transform) = &last.transform {
+                    let next = transform.apply_in(
+                        &out,
+                        &Item::Text(Cow::Borrowed(out.as_str())),
+                        base_url,
+                        vars,
+                    )?;
+                    out = next;
+                }
+                return Ok((!out.is_empty()).then_some(out));
+            }
+            return Ok(None);
+        }
+    }
+    eval_sequence_string(parts, item, base_url, vars)
+}
+
+fn own_item_owned(item: Item<'_>) -> Item<'static> {
+    match item {
+        Item::Element(element) => Item::Markup(Cow::Owned(dom::outer_html(&element))),
+        Item::Markup(markup) => Item::Markup(Cow::Owned(markup.into_owned())),
+        Item::Text(text) => Item::Text(Cow::Owned(text.into_owned())),
+        Item::Json(value) => Item::OwnedJson(value.clone()),
+        Item::OwnedJson(value) => Item::OwnedJson(value),
+    }
+}
+
+fn select_sequence_list(
+    parts: &[RulePlan],
+    body: BodyRef<'_>,
+    base_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<Vec<Item<'static>>> {
+    let Some((last, prefix)) = parts.split_last() else {
+        return Ok(Vec::new());
+    };
+    if prefix.is_empty() {
+        return Ok(last
+            .select_list_body(body, base_url, vars)?
+            .into_iter()
+            .map(own_item_owned)
+            .collect());
+    }
+    let root = body.item();
+    let Some(text) = eval_sequence_string(prefix, &root, base_url, vars)? else {
+        return Ok(Vec::new());
+    };
+    let parsed = ParsedBody::parse(&text);
+    let parsed_body = BodyRef::from_parsed(&parsed);
+    let items = last.select_list_body(parsed_body, base_url, vars)?;
+    Ok(items.into_iter().map(own_item_owned).collect())
+}
+
 fn split_js_rule(raw: &str) -> Option<(Option<String>, String)> {
     let trimmed = raw.trim();
     if let Some(idx) = find_top_level_token_ci(trimmed, "@js:") {
@@ -1488,6 +1978,13 @@ fn parse_leaf(
         return Leaf::Template(raw.to_string());
     }
 
+    if raw.contains("{$") && !raw.contains("{{") {
+        capabilities.insert(Capability::JsonPath);
+        return Leaf::Json {
+            path: raw.to_string(),
+        };
+    }
+
     if raw.starts_with('/') || raw.starts_with("./") {
         return compile_xpath(raw, raw, issues, capabilities);
     }
@@ -1496,13 +1993,6 @@ fn parse_leaf(
         capabilities.insert(Capability::JsonPath);
         return Leaf::Json {
             path: normalize_json_path(raw),
-        };
-    }
-
-    if raw.contains("{$") && !raw.contains("{{") {
-        capabilities.insert(Capability::JsonPath);
-        return Leaf::Json {
-            path: raw.to_string(),
         };
     }
 
@@ -1697,11 +2187,16 @@ fn split_regex(
     if let Some(stripped) = rest.strip_suffix("###") {
         rest = stripped;
         first_only = true;
+    } else if let Some(stripped) = rest.strip_suffix("##") {
+        rest = stripped;
     }
-    let mut segments = rest.splitn(3, "##");
-    let pattern = segments.next().unwrap_or_default();
-    let replacement = segments.next().unwrap_or("");
-    if segments.next().is_some() {
+    let mut segments: Vec<&str> = rest.split("##").collect();
+    while segments.len() > 2 && segments.last().is_some_and(|value| value.is_empty()) {
+        segments.pop();
+    }
+    let pattern = segments.first().copied().unwrap_or_default();
+    let replacement = segments.get(1).copied().unwrap_or("");
+    if segments.len() > 2 {
         first_only = true;
     }
 
@@ -1719,7 +2214,6 @@ fn split_regex(
         }
     }
     let mut negative_lookahead = None;
-    let mut last_occurrence = None;
     let normalized = normalize_regex_pattern(pattern);
     let compiled = if pattern.is_empty() || dynamic {
         None
@@ -1728,7 +2222,7 @@ fn split_regex(
             Ok(regex) => Some(regex),
             Err(error) => {
                 negative_lookahead = parse_negative_lookahead(&normalized);
-                last_occurrence = parse_last_occurrence(&normalized);
+                let last_occurrence = parse_last_occurrence(&normalized);
                 if negative_lookahead.is_none() && last_occurrence.is_none() {
                     let mut js_fallback = false;
                     #[cfg(feature = "js")]
@@ -1757,7 +2251,6 @@ fn split_regex(
             first_only,
             compiled,
             negative_lookahead,
-            last_occurrence,
         }),
         issues,
         capabilities,

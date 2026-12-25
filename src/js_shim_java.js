@@ -223,6 +223,55 @@
     var value = N.cacheGet(String(key));
     return value === undefined ? null : value;
   }
+  var currentContent = null;
+  var currentContentBase = null;
+  function unsupportedJava(name) {
+    throw new Error('java.' + name + ' is not supported by rule-rt (host filesystem/archive/font capability required)');
+  }
+  function base64DecodeBytesWithFlags(text, flags) {
+    var s = String(text == null ? '' : text);
+    var f = Number(flags) || 0;
+    if (f & 8) {
+      s = s.replace(/-/g, '+').replace(/_/g, '/');
+    }
+    s = s.replace(/\s+/g, '');
+    return parseJson(N.base64DecodeBytes(s), []);
+  }
+  function base64EncodeWithFlags(text, flags) {
+    var out = String(N.base64Encode(String(text == null ? '' : text)));
+    if (flags === undefined || flags === null) return out;
+    var f = Number(flags) || 0;
+    if (f & 8) {
+      out = out.replace(/\+/g, '-').replace(/\//g, '_');
+    }
+    if (f & 1) {
+      out = out.replace(/=+$/g, '');
+    }
+    return out;
+  }
+  function urlEncodeComponent(text, charset) {
+    var s = String(text == null ? '' : text);
+    var bytes;
+    if (charset) {
+      bytes = parseJson(N.strToBytes(s, String(charset)), []);
+    } else {
+      bytes = stringToBytes(s);
+    }
+    var out = '';
+    for (var i = 0; i < bytes.length; i++) {
+      var b = Number(bytes[i]) & 255;
+      var ch = String.fromCharCode(b);
+      if ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+          ch === '*' || ch === '-' || ch === '.' || ch === '_') {
+        out += ch;
+      } else if (b === 32) {
+        out += '+';
+      } else {
+        out += '%' + (b < 16 ? '0' : '') + b.toString(16).toUpperCase();
+      }
+    }
+    return out;
+  }
   var java = {
     ajax: function (url, options) {
       var method = 'GET', body = '', headers = {};
@@ -274,9 +323,17 @@
         return new StrResponse({ ok: false, body: errorText(e), url: String(url), code: 200, headers: {} });
       }
     },
+    setContent: function (content, baseUrl) {
+      currentContent = content === undefined || content === null ? null : String(content);
+      currentContentBase = baseUrl === undefined || baseUrl === null ? null : String(baseUrl);
+      return java;
+    },
     getString: function (rule, content) {
       if (arguments.length > 1 && content !== undefined && content !== null) {
         return String(N.getStringIn(String(rule), String(content)) || '');
+      }
+      if (arguments.length < 2 && currentContent !== null) {
+        return String(N.getStringIn(String(rule), currentContent) || '');
       }
       return String(N.getString(String(rule)) || '');
     },
@@ -284,17 +341,26 @@
       if (arguments.length > 1 && content !== undefined && content !== null) {
         return parseJson(N.getStringListIn(String(rule), String(content)), []);
       }
+      if (arguments.length < 2 && currentContent !== null) {
+        return parseJson(N.getStringListIn(String(rule), currentContent), []);
+      }
       return parseJson(N.getStringList(String(rule)), []);
     },
     getElement: function (rule, content) {
       if (arguments.length > 1 && content !== undefined && content !== null) {
         return new JsElements(parseJson(N.getElementsIn(String(rule), String(content)), []));
       }
+      if (arguments.length < 2 && currentContent !== null) {
+        return new JsElements(parseJson(N.getElementsIn(String(rule), currentContent), []));
+      }
       return new JsElements(parseJson(N.getElements(String(rule)), []));
     },
     getElements: function (rule, content) {
       if (arguments.length > 1 && content !== undefined && content !== null) {
         return new JsElements(parseJson(N.getElementsIn(String(rule), String(content)), []));
+      }
+      if (arguments.length < 2 && currentContent !== null) {
+        return new JsElements(parseJson(N.getElementsIn(String(rule), currentContent), []));
       }
       return new JsElements(parseJson(N.getElements(String(rule)), []));
     },
@@ -308,15 +374,24 @@
     md5EncodeToHex: function (s) { return N.md5(String(s)); },
     sha1: function (s) { return N.sha1(String(s)); },
     sha256: function (s) { return N.sha256(String(s)); },
-    base64Encode: function (s) { return N.base64Encode(String(s)); },
-    base64Decode: function (s, charset) {
+    base64Encode: function (s, flags) {
+      if (arguments.length > 1) return base64EncodeWithFlags(s, flags);
+      return String(N.base64Encode(String(s)));
+    },
+    base64Decode: function (s, arg) {
       if (arguments.length > 1) {
-        var bytes = parseJson(N.base64DecodeBytes(String(s)), []);
-        return String(N.bytesToStr(JSON.stringify(bytes), String(charset)));
+        if (typeof arg === 'number' || /^[+-]?\d+$/.test(String(arg))) {
+          var bytes = base64DecodeBytesWithFlags(String(s), arg);
+          return String(N.bytesToStr(JSON.stringify(bytes), 'UTF-8'));
+        }
+        var bytesCharset = base64DecodeBytesWithFlags(String(s), 0);
+        return String(N.bytesToStr(JSON.stringify(bytesCharset), String(arg)));
       }
       return String(N.base64Decode(String(s)));
     },
-    base64DecodeToByteArray: function (s) { return parseJson(N.base64DecodeBytes(String(s)), []); },
+    base64DecodeToByteArray: function (s, flags) {
+      return base64DecodeBytesWithFlags(s, flags === undefined ? 0 : flags);
+    },
     hexDecodeToByteArray: function (s) {
       var str = String(s).replace(/[^0-9a-fA-F]/g, ''), bytes = [];
       for (var i = 0; i + 1 < str.length; i += 2) bytes.push(parseInt(str.substring(i, i + 2), 16));
@@ -342,8 +417,12 @@
       var bytes = parseJson(N.hmacBytes(String(algorithm || 'HmacSHA256'), JSON.stringify(stringToBytes(String(key == null ? '' : key))), JSON.stringify(stringToBytes(String(data == null ? '' : data)))), []);
       return String(N.base64EncodeBytes(JSON.stringify(bytes)));
     },
-    encodeURI: function (s) { return encodeURIComponent(String(s)); },
-    decodeURI: function (s) { try { return decodeURIComponent(String(s)); } catch (e) { return String(s); } },
+    encodeURI: function (s, enc) { return urlEncodeComponent(s, enc); },
+    decodeURI: function (s) { try { return decodeURIComponent(String(s).replace(/\+/g, ' ')); } catch (e) { return String(s); } },
+    utf8ToGbk: function (s) {
+      var bytes = parseJson(N.strToBytes(String(s == null ? '' : s), 'UTF-8'), []);
+      return String(N.bytesToStr(JSON.stringify(bytes), 'GBK'));
+    },
     hexEncodeToString: function (s) {
       var bytes = stringToBytes(String(s)), out = '';
       for (var i = 0; i < bytes.length; i++) out += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
@@ -410,7 +489,61 @@
       }
       return new JavaUrl(u);
     },
-    htmlFormat: function (str) { return String(str == null ? '' : str); },
+    htmlFormat: function (str, redirectUrl) {
+      var s = String(str == null ? '' : str);
+      s = s.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\\r/g, '\n');
+      s = s.replace(/(&nbsp;)+/g, ' ')
+        .replace(/(&ensp;|&emsp;)/g, ' ')
+        .replace(/(&thinsp;|&zwnj;|&zwj;|\u2009|\u200C|\u200D)/g, '');
+      s = s.replace(/<\/?(?:div|p|br|hr|h\d|article|dd|dl)[^>]*>/gi, '\n');
+      s = s.replace(/<!--[\s\S]*?-->/g, '');
+      s = s.replace(/<img\b[^>]*>/gi, function (tag) {
+        var src = '';
+        var attrs = ['data-src', 'data-original', 'data-lazy-src', '_src', 'src'];
+        for (var i = 0; i < attrs.length && !src; i++) {
+          var re = new RegExp('\\b' + attrs[i].replace('-', '\\-') + '\\s*=\\s*([\\\'"])([^\\\'"]*)\\1', 'i');
+          var m = re.exec(tag);
+          if (m && m[2]) src = m[2];
+        }
+        if (!src) return '';
+        if (redirectUrl) {
+          try {
+            var base = String(redirectUrl);
+            if (!/^[a-z][a-z0-9+.-]*:/i.test(src)) {
+              var origin = base.match(/^[a-z][a-z0-9+.-]*:\/\/[^\/]+/i);
+              if (src.indexOf('//') === 0) src = (origin ? origin[0].split(':')[0] : 'https') + ':' + src;
+              else if (src.charAt(0) === '/') src = (origin ? origin[0] : '') + src;
+              else src = base.split(/[?#]/)[0].replace(/[^\/]*$/, '') + src;
+            }
+          } catch (e) {}
+        }
+        return '<img src="' + src.replace(/"/g, '&quot;') + '">';
+      });
+      s = s.replace(/<\/?(?!img\b)[a-zA-Z][^<>]*>/gi, '');
+      s = s.replace(/\s*\n+\s*/g, '\n\u3000\u3000')
+        .replace(/^[\s\u3000]+/, '')
+        .replace(/[\s\u3000]+$/, '');
+      return s;
+    },
+    getFile: function () { unsupportedJava('getFile'); },
+    readFile: function () { unsupportedJava('readFile'); },
+    readTxtFile: function () { unsupportedJava('readTxtFile'); },
+    deleteFile: function () { unsupportedJava('deleteFile'); },
+    unzipFile: function () { unsupportedJava('unzipFile'); },
+    un7zFile: function () { unsupportedJava('un7zFile'); },
+    unrarFile: function () { unsupportedJava('unrarFile'); },
+    unArchiveFile: function () { unsupportedJava('unArchiveFile'); },
+    getTxtInFolder: function () { unsupportedJava('getTxtInFolder'); },
+    getZipStringContent: function () { unsupportedJava('getZipStringContent'); },
+    getZipByteArrayContent: function () { unsupportedJava('getZipByteArrayContent'); },
+    getRarStringContent: function () { unsupportedJava('getRarStringContent'); },
+    getRarByteArrayContent: function () { unsupportedJava('getRarByteArrayContent'); },
+    get7zStringContent: function () { unsupportedJava('get7zStringContent'); },
+    get7zByteArrayContent: function () { unsupportedJava('get7zByteArrayContent'); },
+    queryBase64TTF: function () { unsupportedJava('queryBase64TTF'); },
+    queryTTF: function () { unsupportedJava('queryTTF'); },
+    replaceFont: function () { unsupportedJava('replaceFont'); },
+    downloadFile: function () { unsupportedJava('downloadFile'); },
     importScript: function () { throw new Error('java.importScript is not supported in this build'); },
     refreshExplore: function () {},
     clearCache: function () {},
@@ -444,9 +577,18 @@
       return String(env.code == null ? '' : env.code);
     },
     timeFormat: function (t) {
-      var d = new Date(Number(t) || Date.now());
+      var ms;
+      if (t === undefined || t === null || t === '') {
+        ms = Date.now();
+      } else if (typeof t === 'number' || /^\d+$/.test(String(t).trim())) {
+        ms = Number(t);
+      } else {
+        var parsed = new Date(String(t)).getTime();
+        ms = isNaN(parsed) ? Date.now() : parsed;
+      }
+      var d = new Date(ms);
       function p(n) { return (n < 10 ? '0' : '') + n; }
-      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+      return d.getFullYear() + '/' + p(d.getMonth() + 1) + '/' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
     },
     timeFormatUTC: function (t, format, sh) {
       return String(N.timeFormatUTC(Number(t) || 0, String(format == null ? '' : format), sh === undefined ? 8 : Math.trunc(Number(sh) || 0)));
@@ -1301,5 +1443,9 @@
   globalThis.cookie = cookie;
   globalThis.cache = cache;
   globalThis.Jsoup = org.jsoup.Jsoup;
-  globalThis.__engineResetJavaMemory = function () { memoryCache = {}; };
+  globalThis.__engineResetJavaMemory = function () {
+    memoryCache = {};
+    currentContent = null;
+    currentContentBase = null;
+  };
 })();

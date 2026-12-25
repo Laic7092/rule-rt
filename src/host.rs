@@ -110,6 +110,8 @@ pub struct BrowserRequest {
     pub body: Option<String>,
     /// Optional JS snippet to execute in the page before reading the result.
     pub script: Option<String>,
+    /// Optional resource-sniffing regex from `ruleContent.sourceRegex`.
+    pub source_regex: Option<String>,
     pub title: Option<String>,
     /// True when the host should wait for user interaction such as login or
     /// verification before returning the page.

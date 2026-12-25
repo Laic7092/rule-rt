@@ -295,6 +295,16 @@ impl CompiledSource {
         base: &Url,
         vars: &HashMap<String, String>,
     ) -> Result<Fetched> {
+        self.fetch_url_with_source_regex(raw_url, base, vars, None)
+    }
+
+    pub(crate) fn fetch_url_with_source_regex(
+        &self,
+        raw_url: &str,
+        base: &Url,
+        vars: &HashMap<String, String>,
+        source_regex: Option<&str>,
+    ) -> Result<Fetched> {
         let spec = UrlSpec::parse(raw_url.trim());
         let extra_headers = HashMap::new();
         fetch_url_with_context(
@@ -307,6 +317,7 @@ impl CompiledSource {
                 extra_headers: &extra_headers,
                 default_method: None,
                 default_body: None,
+                source_regex,
             },
             vars,
         )
@@ -467,9 +478,18 @@ impl CompiledSource {
             };
             let init_plan = RulePlan::compile(init);
             self.apply_puts(&init_plan, &root_item, field_base.as_str(), &mut vars)?;
-            let computed = init_plan
-                .eval_string(&root_item, field_base.as_str(), &vars)?
-                .map(|text| ParsedBody::parse(&text));
+            let computed = if let Some(groups) =
+                init_plan.eval_regex_groups(&root_item, field_base.as_str(), &vars)?
+            {
+                let value = serde_json::Value::Array(
+                    groups.into_iter().map(serde_json::Value::String).collect(),
+                );
+                Some(ParsedBody::parse(&value.to_string()))
+            } else {
+                init_plan
+                    .eval_string(&root_item, field_base.as_str(), &vars)?
+                    .map(|text| ParsedBody::parse(&text))
+            };
             let init_body = computed;
             return self.info_from_body(
                 plan,
@@ -671,6 +691,13 @@ impl CompiledSource {
             break;
         }
 
+        if plan.reverse {
+            chapters.reverse();
+        }
+        for (index, chapter) in chapters.iter_mut().enumerate() {
+            chapter.index = index as i32;
+        }
+
         if let Some(format_js) = self
             .source
             .rule_toc
@@ -743,7 +770,16 @@ impl CompiledSource {
                 };
                 let init_plan = RulePlan::compile(init);
                 self.apply_puts(&init_plan, &root_item, field_base.as_str(), vars)?;
-                init_plan.eval_string(&root_item, field_base.as_str(), vars)?
+                if let Some(groups) =
+                    init_plan.eval_regex_groups(&root_item, field_base.as_str(), vars)?
+                {
+                    let value = serde_json::Value::Array(
+                        groups.into_iter().map(serde_json::Value::String).collect(),
+                    );
+                    Some(value.to_string())
+                } else {
+                    init_plan.eval_string(&root_item, field_base.as_str(), vars)?
+                }
             };
             if let Some(output) = computed.filter(|output| !output.trim().is_empty()) {
                 body = ParsedBody::parse(&output);
@@ -814,6 +850,7 @@ impl CompiledSource {
                 is_volume,
                 is_vip,
                 is_pay,
+                index: 0,
             });
         }
         Ok(ParsedTocPage {
@@ -898,7 +935,12 @@ impl CompiledSource {
             if !visited.insert(current_url.clone()) {
                 break;
             }
-            let fetched = self.fetch_url(&current_url, &self.source_base, &vars)?;
+            let fetched = self.fetch_url_with_source_regex(
+                &current_url,
+                &self.source_base,
+                &vars,
+                plan.source_regex.as_deref(),
+            )?;
             warnings.extend(fetched.warnings.clone());
             crate::event::progress(
                 &self.host,
@@ -982,7 +1024,12 @@ impl CompiledSource {
                 if !visited.insert(extra_url.clone()) {
                     continue;
                 }
-                let fetched = self.fetch_url(&extra_url, &self.source_base, &vars)?;
+                let fetched = self.fetch_url_with_source_regex(
+                    &extra_url,
+                    &self.source_base,
+                    &vars,
+                    plan.source_regex.as_deref(),
+                )?;
                 warnings.extend(fetched.warnings.clone());
                 crate::event::progress(
                     &self.host,
@@ -1357,6 +1404,9 @@ impl CompiledSource {
                 word_count: word_count.unwrap_or_default(),
             });
         }
+        if plan.reverse {
+            books.reverse();
+        }
         Ok(books)
     }
 
@@ -1629,6 +1679,7 @@ pub(crate) struct FetchInput<'a> {
     pub extra_headers: &'a HashMap<String, String>,
     pub default_method: Option<&'a str>,
     pub default_body: Option<&'a str>,
+    pub source_regex: Option<&'a str>,
 }
 
 /// Shared URL fetch path used by native engine operations and JS HTTP helpers
@@ -1697,6 +1748,7 @@ pub(crate) fn fetch_url_with_context(
                 headers: browser_headers,
                 body: body.clone(),
                 script: spec.web_js.clone(),
+                source_regex: input.source_regex.map(str::to_string),
                 timeout_ms: spec.timeout_ms,
                 cancel: crate::cancel::current(),
                 ..Default::default()
