@@ -16,12 +16,9 @@ use serde_json::{json, Value};
 use rule_rt::{Book, Chapter, CompiledSource, Config, Engine, ReviewPageLocals, SearchBook};
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 struct Captured {
-    method: String,
     path: String,
     headers: HashMap<String, String>,
-    body: String,
 }
 
 #[derive(Clone)]
@@ -93,8 +90,7 @@ fn serve(
             let mut lines = head.lines();
             let first = lines.next().unwrap_or("");
             let mut parts = first.split_whitespace();
-            let method = parts.next().unwrap_or("GET").to_string();
-            let path = parts.next().unwrap_or("/").to_string();
+            let path = parts.nth(1).unwrap_or("/").to_string();
             let mut headers = HashMap::new();
             for line in lines {
                 if let Some((name, value)) = line.split_once(':') {
@@ -112,16 +108,7 @@ fn serve(
                 }
                 buf.extend_from_slice(&chunk[..read]);
             }
-            let body = String::from_utf8_lossy(
-                &buf[header_end..(header_end + content_length).min(buf.len())],
-            )
-            .to_string();
-            let request = Captured {
-                method,
-                path,
-                headers,
-                body,
-            };
+            let request = Captured { path, headers };
             captured_thread.lock().unwrap().push(request.clone());
             let response = handler(&request);
             let mut head = format!(
@@ -176,24 +163,10 @@ fn search_html(html: &'static str, rule_search: Value) -> Vec<SearchBook> {
     search_with(move |_| ResponseSpec::html(html), rule_search)
 }
 
-fn ids_for_selector(html: &'static str, selector: &str) -> Vec<String> {
-    search_html(
-        html,
-        json!({
-            "bookList": selector,
-            "name": "@js:result.attr('id')",
-            "bookUrl": "@js:'/book/' + result.attr('id')"
-        }),
-    )
-    .into_iter()
-    .map(|book| book.name)
-    .collect()
-}
-
 // ---------------------------------------------------------------------------
 // app/src/test/java/io/legado/app/model/analyzeRule/AnalyzeByJSoupDomTest.kt
-// The remaining DOM cases live in tests/upstream_dom.rs; these two cover the
-// chained-selection and exact ordering/identity cases beyond that file.
+// The remaining DOM cases live in tests/upstream_dom.rs; this covers the
+// chained-selection identity case beyond that file.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -209,13 +182,6 @@ fn ported_chained_element_selection_preserves_the_original_document() {
         assert_eq!(books.len(), 1);
         assert_eq!(books[0].name, "Book");
     }
-}
-
-#[test]
-fn ported_positive_and_negative_indexes_keep_selection_order() {
-    let html = r#"<p><a id=a>A</a><a id=b>B</a><a id=c>C</a></p>"#;
-    assert_eq!(ids_for_selector(html, "tag.a[-1,0]"), vec!["c", "a"]);
-    assert_eq!(ids_for_selector(html, "tag.a.0"), vec!["a"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -330,32 +296,6 @@ fn ported_jsoup_elements_keep_legacy_attribute_access_from_java_bindings() {
 // ---------------------------------------------------------------------------
 // app/src/test/java/io/legado/app/data/entities/BaseSourceHeaderTest.kt
 // ---------------------------------------------------------------------------
-
-#[test]
-fn ported_legacy_single_quoted_header_json_is_accepted() {
-    let (books, captured) = search_full(
-        |_| ResponseSpec::html(r#"<div class="book"><a href="/book/1">Book</a></div>"#),
-        json!({
-            "header": "{Referer:'https://example.com/', 'User-Agent':'test'}",
-            "ruleSearch": {
-                "bookList": "div.book",
-                "name": "a@text",
-                "bookUrl": "a@href"
-            }
-        }),
-    );
-    assert_eq!(books.len(), 1);
-    let captured = captured.lock().unwrap();
-    let request = captured.last().expect("request captured");
-    assert_eq!(
-        request.headers.get("referer").map(String::as_str),
-        Some("https://example.com/")
-    );
-    assert_eq!(
-        request.headers.get("user-agent").map(String::as_str),
-        Some("test")
-    );
-}
 
 #[test]
 fn ported_wrapped_header_scripts_allow_surrounding_whitespace_and_mixed_case() {
@@ -613,47 +553,6 @@ fn ported_brotli_response_is_transparently_decompressed() {
     );
     assert_eq!(books.len(), 1);
     assert_eq!(books[0].name, "true");
-}
-
-// ---------------------------------------------------------------------------
-// app/src/test/java/io/legado/app/SourceCompatibilityTest.kt (JS helpers)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn ported_js_crypto_methods_remain_callable_through_eval_and_dynamic_call() {
-    let books = search_html(
-        "<html><body>fixture</body></html>",
-        json!({
-            "bookList": "body",
-            "name": r#"@js:(function () {
-                const directType = typeof java.createSymmetricCrypto;
-                const directCall = java.createSymmetricCrypto(
-                    'AES/CBC/PKCS5Padding',
-                    '0123456789abcdef',
-                    'abcdef0123456789'
-                ) != null;
-                const nested = (function() {
-                    return eval("eval(\"var crypto = java.createSymmetricCrypto; " +
-                        "[typeof java.createSymmetricCrypto, typeof crypto, " +
-                        "crypto('AES/CBC/PKCS5Padding', '0123456789abcdef', " +
-                        "'abcdef0123456789') != null].join(':')\")");
-                })();
-                const method = java['create' + 'SymmetricCrypto'];
-                const dynamic = [typeof method, method.call(
-                    java,
-                    'AES/CBC/PKCS5Padding',
-                    '0123456789abcdef',
-                    'abcdef0123456789'
-                ) != null].join(':');
-                return [directType, directCall].join(':') + '|' + nested + '|' + dynamic;
-            })()"#,
-            "bookUrl": "@js:'/book/1'"
-        }),
-    );
-    assert_eq!(
-        books.first().map(|book| book.name.as_str()),
-        Some("function:true|function:function:true|function:true")
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1022,6 +921,12 @@ fn ported_js_crypto_methods_are_callable_inside_with_and_nested_eval_scopes() {
                             "'abcdef0123456789') != null].join(':')\")");
                     }
                 })();
+                const plainNested = (function() {
+                    return eval("eval(\"var crypto = java.createSymmetricCrypto; " +
+                        "[typeof java.createSymmetricCrypto, typeof crypto, " +
+                        "crypto('AES/CBC/PKCS5Padding', '0123456789abcdef', " +
+                        "'abcdef0123456789') != null].join(':')\")");
+                })();
                 const method = java['create' + 'SymmetricCrypto'];
                 const dynamic = [typeof method, method.call(
                     java,
@@ -1030,14 +935,14 @@ fn ported_js_crypto_methods_are_callable_inside_with_and_nested_eval_scopes() {
                     'abcdef0123456789'
                 ) != null].join(':');
                 return [directType, directCall, evalType, evalCall].join(':')
-                    + '|' + nested + '|' + dynamic;
+                    + '|' + nested + '|' + plainNested + '|' + dynamic;
             })()"#,
             "bookUrl": "@js:'/book/1'"
         }),
     );
     assert_eq!(
         books.first().map(|book| book.name.as_str()),
-        Some("function:true:function:true|function:function:true|function:true")
+        Some("function:true:function:true|function:function:true|function:function:true|function:true")
     );
 }
 

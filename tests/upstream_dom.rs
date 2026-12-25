@@ -182,6 +182,7 @@ fn excluding_and_ordering_indexes_keep_selection_semantics() {
         ("tag.a[!0,-1]@id", "b"),
         ("tag.a!1@id", "a\nc"),
         ("tag.a[-1,0]@id", "c\na"),
+        ("tag.a.0@id", "a"),
     ];
     for (rule, expected) in cases {
         let book = search(html, &format!("\"name\": \"{rule}\""));

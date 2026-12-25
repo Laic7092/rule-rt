@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 const MARK_LEFT: char = '\u{E000}';
 const MARK_RIGHT: char = '\u{E001}';
 
@@ -23,7 +22,8 @@ impl ProtectedContent {
     }
 }
 
-pub fn protect(content: &str) -> ProtectedContent {
+#[cfg(test)]
+fn protect(content: &str) -> ProtectedContent {
     protect_kinds(content, &ContentKinds::all())
 }
 
@@ -35,8 +35,9 @@ pub struct ContentKinds {
     pub newpage: bool,
 }
 
+#[cfg(test)]
 impl ContentKinds {
-    pub fn all() -> Self {
+    fn all() -> Self {
         Self {
             img: true,
             script: true,

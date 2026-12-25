@@ -1,4 +1,4 @@
-#![cfg_attr(not(feature = "js"), allow(dead_code))]
+#![cfg_attr(not(all(feature = "js", feature = "http")), allow(dead_code))]
 
 //! Native Legado-compatible book-source engine.
 //!

@@ -4,7 +4,8 @@ A Rust runtime library for declarative content-source rules, including the
 Legado book-source JSON format. Rules compile into native plans; JavaScript
 rules run in a small QuickJS sandbox. It is an engine library, not an app.
 
-See [`ROADMAP.md`](ROADMAP.md) for direction and milestones.
+See [`ROADMAP.md`](ROADMAP.md) for status and milestones, and
+[`docs/host-bridge.md`](docs/host-bridge.md) for the host integration API.
 
 ## Capabilities
 
@@ -60,11 +61,10 @@ cargo run --release -- content source.json http://127.0.0.1:8080/book/1 http://1
 ```sh
 node scripts/fetch-shuyuan.mjs 30 50
 cargo run --example corpus_scan -- corpus/shuyuan
-cargo test --test corpus
 ```
 
-The upstream Kotlin Legado checkout can be created with
-`./scripts/fetch-legado-upstream.sh`; see [`docs/upstream.md`](docs/upstream.md).
+The upstream Kotlin Legado reference checkout can be created with
+`./scripts/fetch-legado-upstream.sh`.
 
 ## Layout
 
@@ -82,7 +82,7 @@ src/pipeline.rs  shared body/item/media pipeline helpers
 src/parse_core.rs pure HTML preprocessing helpers
 src/engine.rs    search / info / toc / content pipeline
 src/bin/         CLI
-examples/        corpus tools
+examples/        host, task, benchmark, and corpus tools
 scripts/         corpus fetcher
 tests/           pipeline and compatibility tests
 ```

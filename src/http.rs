@@ -172,7 +172,10 @@ impl HttpSession {
         } = options;
         let header_js = header.and_then(crate::rule::extract_js_script);
         let source_proxy = extract_proxy_option(header)?;
+        #[cfg(feature = "http")]
         let effective_proxy = source_proxy.or_else(|| proxy.map(str::to_string));
+        #[cfg(not(feature = "http"))]
+        let _ = (source_proxy, proxy);
         let mut default_headers = if header_js.is_some() {
             HashMap::new()
         } else {

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use std::time::{Duration, Instant};
 
 use rquickjs::{Context, Runtime};
@@ -37,7 +36,8 @@ pub(crate) fn validate_regex(pattern: &str, flags: &str) -> Result<(), String> {
     })
 }
 
-pub fn apply_rules(text: &str, rules: &[ReplaceRuleStep]) -> Result<String, String> {
+#[cfg(test)]
+fn apply_rules(text: &str, rules: &[ReplaceRuleStep]) -> Result<String, String> {
     apply_rules_with_timeout(text, rules, DEFAULT_SCRIPT_TIMEOUT)
 }
 

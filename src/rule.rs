@@ -2224,14 +2224,21 @@ fn split_regex(
                 negative_lookahead = parse_negative_lookahead(&normalized);
                 let last_occurrence = parse_last_occurrence(&normalized);
                 if negative_lookahead.is_none() && last_occurrence.is_none() {
-                    let mut js_fallback = false;
-                    #[cfg(feature = "js")]
-                    {
-                        if crate::replace::validate_js_regex(&normalized).is_ok() {
-                            capabilities.insert(Capability::Js);
-                            js_fallback = true;
+                    let js_fallback = {
+                        #[cfg(feature = "js")]
+                        {
+                            if crate::replace::validate_js_regex(&normalized).is_ok() {
+                                capabilities.insert(Capability::Js);
+                                true
+                            } else {
+                                false
+                            }
                         }
-                    }
+                        #[cfg(not(feature = "js"))]
+                        {
+                            false
+                        }
+                    };
                     if !js_fallback {
                         issues.push(RuleIssue {
                             kind: RuleIssueKind::InvalidRule,
