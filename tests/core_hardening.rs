@@ -1,9 +1,10 @@
+mod common;
+
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use common::Request as Captured;
 use rule_rt::{
     BookSource, BrowserCapability, BrowserRequest, BrowserResponse, Config, Engine, HostBridge,
     HttpRequest, HttpResponse, HttpTransport, MemoryCookieStore, MemoryVariableStore, Result,
@@ -11,77 +12,18 @@ use rule_rt::{
 };
 use serde_json::json;
 
-#[derive(Debug, Clone)]
-struct Captured {
-    path: String,
-    headers: HashMap<String, String>,
-}
-
 fn serve(
     captured: Arc<Mutex<Vec<Captured>>>,
     response_body: &'static str,
 ) -> (u16, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = thread::spawn(move || {
-        for stream in listener.incoming().take(50) {
-            let Ok(mut stream) = stream else { continue };
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let header_end = loop {
-                let read = stream.read(&mut chunk).unwrap_or(0);
-                if read == 0 {
-                    break None;
-                }
-                buf.extend_from_slice(&chunk[..read]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break Some(pos + 4);
-                }
-            };
-            let Some(header_end) = header_end else {
-                continue;
-            };
-            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-            let mut lines = head.lines();
-            let first = lines.next().unwrap_or("");
-            let mut parts = first.split_whitespace();
-            let path = parts.nth(1).unwrap_or("/").to_string();
-            let mut headers = HashMap::new();
-            for line in lines {
-                if let Some((name, value)) = line.split_once(':') {
-                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-                }
-            }
-            let content_length = headers
-                .get("content-length")
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(0);
-            while buf.len() < header_end + content_length {
-                let read = stream.read(&mut chunk).unwrap_or(0);
-                if read == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..read]);
-            }
-            captured.lock().unwrap().push(Captured {
-                path: path.clone(),
-                headers,
-            });
-            if path.starts_with("/redirect-cookie") {
-                let header = "HTTP/1.1 302 Found\r\nSet-Cookie: sid=from-redirect; Path=/\r\nLocation: /after-cookie\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let _ = stream.write_all(header.as_bytes());
-                continue;
-            }
-            let response = response_body.replace("{path}", &path);
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                response.len()
-            );
-            let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(response.as_bytes());
+    common::serve(move |request| {
+        captured.lock().unwrap().push(request.clone());
+        if request.path.starts_with("/redirect-cookie") {
+            return common::Response::redirect("/after-cookie")
+                .header("Set-Cookie", "sid=from-redirect; Path=/");
         }
-    });
-    (port, handle)
+        common::Response::text(response_body.replace("{path}", &request.path))
+    })
 }
 
 #[test]

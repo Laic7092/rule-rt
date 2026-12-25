@@ -52,7 +52,7 @@ pub struct CompileReport {
 
 pub struct CompiledRssSource {
     pub(crate) source: RssSource,
-    pub(crate) source_projection: BookSource,
+    pub(crate) source_projection: std::sync::Arc<BookSource>,
     pub(crate) source_base: url::Url,
     pub(crate) report: CompileReport,
     pub(crate) http: HttpSession,
@@ -80,7 +80,7 @@ pub(crate) struct RssPlan {
 }
 
 pub struct CompiledSource {
-    pub(crate) source: BookSource,
+    pub(crate) source: std::sync::Arc<BookSource>,
     pub(crate) source_base: url::Url,
     pub(crate) report: CompileReport,
     pub(crate) http: HttpSession,
@@ -122,6 +122,7 @@ pub(crate) struct SearchFields {
 }
 
 pub(crate) struct InfoPlan {
+    pub init: Option<RulePlan>,
     pub name: Option<RulePlan>,
     pub author: Option<RulePlan>,
     pub intro: Option<RulePlan>,
@@ -135,6 +136,8 @@ pub(crate) struct InfoPlan {
 }
 
 pub(crate) struct TocPlan {
+    pub init: Option<RulePlan>,
+    pub pre_update_js: Option<RulePlan>,
     pub list: RulePlan,
     pub chapter_name: Option<RulePlan>,
     pub chapter_url: Option<RulePlan>,
@@ -169,6 +172,7 @@ pub(crate) struct ReviewPlan {
 }
 
 pub(crate) struct ContentPlan {
+    pub web_js: Option<RulePlan>,
     pub content: Option<RulePlan>,
     pub sub_content: Option<RulePlan>,
     pub title: Option<RulePlan>,
@@ -181,6 +185,236 @@ pub(crate) struct ContentPlan {
     pub pay_action: Option<String>,
     pub source_regex: Option<String>,
 }
+fn mark_js_capabilities(capabilities: &mut BTreeSet<Capability>, fields: &[Option<&str>]) {
+    if fields
+        .iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty())
+    {
+        capabilities.insert(Capability::Js);
+    }
+}
+
+fn push_login_url_issue(issues: &mut Vec<Issue>, login_url: Option<&str>) {
+    if login_url
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        issues.push(Issue {
+            field: "loginUrl".to_string(),
+            kind: IssueKind::IgnoredField,
+            message: "loginUrl is a host/browser responsibility and is not executed by the engine"
+                .to_string(),
+        });
+    }
+}
+
+fn build_source_report(
+    source_name: String,
+    source_url: String,
+    capabilities: BTreeSet<Capability>,
+    issues: Vec<Issue>,
+) -> CompileReport {
+    let mode = if issues.iter().any(|issue| {
+        matches!(
+            issue.kind,
+            IssueKind::UnsupportedRule | IssueKind::InvalidRule | IssueKind::UnsupportedJs
+        )
+    }) {
+        RunMode::Unsupported
+    } else if capabilities.contains(&Capability::Js) {
+        RunMode::NeedsJs
+    } else {
+        RunMode::Native
+    };
+    CompileReport {
+        source_name,
+        source_url,
+        mode,
+        capabilities: capabilities.into_iter().collect(),
+        issues,
+    }
+}
+
+fn resolve_source_base(
+    base_result: std::result::Result<url::Url, url::ParseError>,
+    field: &str,
+    issues: &mut Vec<Issue>,
+) -> url::Url {
+    match base_result {
+        Ok(url) => url,
+        Err(error) => {
+            issues.push(Issue {
+                field: field.to_string(),
+                kind: IssueKind::IgnoredField,
+                message: format!("invalid {field} ({error}); using placeholder base URL"),
+            });
+            url::Url::parse("https://invalid.local/").expect("valid placeholder URL")
+        }
+    }
+}
+
+struct SourceRuntimeParts {
+    http: HttpSession,
+    variables: SharedVariableStore,
+    cache: SharedCacheStore,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_parts(
+    host: &HostBridge,
+    source_url: &str,
+    header: Option<&str>,
+    enabled_cookie_jar: Option<bool>,
+    concurrent_rate: Option<&str>,
+    timeout: Duration,
+    proxy: Option<&str>,
+    max_response_bytes: Option<usize>,
+) -> Result<SourceRuntimeParts> {
+    let variables = host
+        .variable_store()
+        .unwrap_or_else(|| std::sync::Arc::new(MemoryVariableStore::new()));
+    let cache = host
+        .cache_store()
+        .unwrap_or_else(|| std::sync::Arc::new(MemoryCacheStore::default()));
+    let mut http = HttpSession::new_from_parts(
+        host,
+        crate::http::HttpSessionOptions {
+            header,
+            enabled_cookie_jar,
+            concurrent_rate,
+            source_url,
+            timeout,
+            proxy,
+            max_response_bytes,
+        },
+    )?;
+    http.attach_cache_store(cache.clone());
+    Ok(SourceRuntimeParts {
+        http,
+        variables,
+        cache,
+    })
+}
+
+macro_rules! impl_source_state_methods {
+    ($ty:ty, $source_ty:ty) => {
+        impl $ty {
+            /// Source-scoped cancellation token. Cancelling it aborts in-flight
+            /// operations that check cancellation (HTTP retries, pagination, JS loops).
+            pub fn cancellation(&self) -> crate::CancelToken {
+                self.cancel.clone()
+            }
+
+            /// Run a closure with an additional cancellation token for this call only.
+            pub fn with_cancel<T>(
+                &self,
+                token: &crate::cancel::CancelToken,
+                f: impl FnOnce(&Self) -> Result<T>,
+            ) -> crate::error::Result<T> {
+                let _guard = crate::cancel::enter(token.clone());
+                token.check()?;
+                f(self)
+            }
+
+            /// Current Legado source variable (source.getVariable).
+            pub fn source_variable(&self) -> Option<String> {
+                let url = self.__source_url();
+                self.variables
+                    .get(&crate::store::source_namespace(url), "__source_variable")
+            }
+
+            /// Set the Legado source variable (source.setVariable(value)).
+            pub fn set_source_variable(&self, value: &str) {
+                let url = self.__source_url();
+                self.variables.set(
+                    &crate::store::source_namespace(url),
+                    "__source_variable",
+                    value,
+                );
+            }
+
+            /// Read a source key/value entry (source.get(key)).
+            pub fn source_get(&self, key: &str) -> Option<String> {
+                let url = self.__source_url();
+                self.variables.get(
+                    &crate::store::source_namespace(url),
+                    &format!("__source_kv:{key}"),
+                )
+            }
+
+            /// Write a source key/value entry (source.put(key, value)).
+            pub fn source_put(&self, key: &str, value: &str) {
+                let url = self.__source_url();
+                self.variables.set(
+                    &crate::store::source_namespace(url),
+                    &format!("__source_kv:{key}"),
+                    value,
+                );
+            }
+
+            /// Remove a source key/value entry.
+            pub fn source_remove(&self, key: &str) -> bool {
+                let url = self.__source_url();
+                self.variables.remove(
+                    &crate::store::source_namespace(url),
+                    &format!("__source_kv:{key}"),
+                )
+            }
+
+            /// Cookie header currently stored for a URL.
+            pub fn cookie_header(&self, url: &str) -> String {
+                self.http.cookie_get(url)
+            }
+
+            /// Store a cookie for a URL in the active session/cookie store.
+            pub fn set_cookie(&self, url: &str, cookie: &str) -> bool {
+                self.http.cookie_set(url, cookie)
+            }
+
+            /// Clear cookies for a URL when the configured store/transport supports it.
+            pub fn clear_cookies(&self, url: &str) -> bool {
+                self.http.cookie_clear(url)
+            }
+
+            /// Read a source-scoped cache entry from the configured CacheStore.
+            pub fn cache_get(&self, key: &str) -> Option<String> {
+                let url = self.__source_url();
+                self.cache.get(&crate::store::source_namespace(url), key)
+            }
+
+            /// Write a source-scoped cache entry with an optional TTL.
+            pub fn cache_set(&self, key: &str, value: &str, ttl: Option<std::time::Duration>) {
+                let url = self.__source_url();
+                self.cache
+                    .set(&crate::store::source_namespace(url), key, value, ttl);
+            }
+
+            /// Remove a source-scoped cache entry.
+            pub fn cache_remove(&self, key: &str) -> bool {
+                let url = self.__source_url();
+                self.cache.remove(&crate::store::source_namespace(url), key)
+            }
+
+            pub fn source(&self) -> &$source_ty {
+                &self.source
+            }
+
+            pub fn report(&self) -> &crate::CompileReport {
+                &self.report
+            }
+
+            pub fn base_url(&self) -> crate::error::Result<url::Url> {
+                Ok(self.source_base.clone())
+            }
+        }
+    };
+}
+
+pub(crate) use impl_source_state_methods;
+
+impl_source_state_methods!(CompiledSource, BookSource);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_source(
     source: BookSource,
@@ -201,35 +435,15 @@ pub(crate) fn compile_source(
         capabilities.insert(Capability::Http);
     }
 
-    if source
-        .js_lib
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty())
-    {
-        capabilities.insert(Capability::Js);
-    }
-    for value in [
-        source.login_check_js.as_deref(),
-        source.cover_decode_js.as_deref(),
-    ] {
-        if value.map(str::trim).is_some_and(|value| !value.is_empty()) {
-            capabilities.insert(Capability::Js);
-        }
-    }
-    if source
-        .login_url
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty())
-    {
-        issues.push(Issue {
-            field: "loginUrl".to_string(),
-            kind: IssueKind::IgnoredField,
-            message: "loginUrl is a host/browser responsibility and is not executed by the engine"
-                .to_string(),
-        });
-    }
+    mark_js_capabilities(
+        &mut capabilities,
+        &[
+            source.js_lib.as_deref(),
+            source.login_check_js.as_deref(),
+            source.cover_decode_js.as_deref(),
+        ],
+    );
+    push_login_url_issue(&mut issues, source.login_url.as_deref());
     let review = match source.rule_review.as_ref() {
         Some(value) => match parse_review_rule(value) {
             Some(rule) => Some(compile_review_plan(&rule, &mut issues, &mut capabilities)),
@@ -376,50 +590,29 @@ pub(crate) fn compile_source(
         }
     }
 
-    let mode = if issues.iter().any(|issue| {
-        matches!(
-            issue.kind,
-            IssueKind::UnsupportedRule | IssueKind::InvalidRule | IssueKind::UnsupportedJs
-        )
-    }) {
-        RunMode::Unsupported
-    } else if capabilities.contains(&Capability::Js) {
-        RunMode::NeedsJs
-    } else {
-        RunMode::Native
-    };
-
-    let report = CompileReport {
-        source_name: source.book_source_name.clone(),
-        source_url: source_url.clone(),
-        mode,
-        capabilities: capabilities.into_iter().collect(),
+    let mut report = build_source_report(
+        source.book_source_name.clone(),
+        source_url,
+        capabilities,
         issues,
-    };
-
-    let variables = host
-        .variable_store()
-        .unwrap_or_else(|| std::sync::Arc::new(MemoryVariableStore::new()));
-    let cache = host
-        .cache_store()
-        .unwrap_or_else(|| std::sync::Arc::new(MemoryCacheStore::default()));
-    let mut http = HttpSession::new(&source, timeout, proxy, &host, max_response_bytes)?;
-    http.attach_cache_store(cache.clone());
-    let mut issues = report.issues;
-    let source_base = match source.base_url() {
-        Ok(url) => url,
-        Err(error) => {
-            issues.push(Issue {
-                field: "bookSourceUrl".to_string(),
-                kind: IssueKind::IgnoredField,
-                message: format!("invalid bookSourceUrl ({error}); using placeholder base URL"),
-            });
-            url::Url::parse("https://invalid.local/").expect("valid placeholder URL")
-        }
-    };
-    let report = CompileReport { issues, ..report };
+    );
+    let SourceRuntimeParts {
+        http,
+        variables,
+        cache,
+    } = build_runtime_parts(
+        &host,
+        &source.book_source_url,
+        source.header.as_deref(),
+        source.enabled_cookie_jar,
+        source.concurrent_rate.as_deref(),
+        timeout,
+        proxy,
+        max_response_bytes,
+    )?;
+    let source_base = resolve_source_base(source.base_url(), "bookSourceUrl", &mut report.issues);
     Ok(CompiledSource {
-        source,
+        source: std::sync::Arc::new(source),
         source_base,
         report,
         http,
@@ -441,63 +634,8 @@ pub(crate) fn compile_source(
 }
 
 impl CompiledSource {
-    /// Source-scoped cancellation token. Cancelling it aborts in-flight
-    /// operations that check cancellation (HTTP retries, pagination, JS loops).
-    pub fn cancellation(&self) -> CancelToken {
-        self.cancel.clone()
-    }
-
-    /// Run a closure with an additional cancellation token for this call only.
-    pub fn with_cancel<T>(
-        &self,
-        token: &CancelToken,
-        f: impl FnOnce(&Self) -> Result<T>,
-    ) -> Result<T> {
-        let _guard = crate::cancel::enter(token.clone());
-        token.check()?;
-        f(self)
-    }
-
-    /// Current Legado source variable (source.getVariable).
-    pub fn source_variable(&self) -> Option<String> {
-        self.variables.get(
-            &crate::store::source_namespace(&self.source.book_source_url),
-            "__source_variable",
-        )
-    }
-
-    /// Set the Legado source variable (source.setVariable(value)).
-    pub fn set_source_variable(&self, value: &str) {
-        self.variables.set(
-            &crate::store::source_namespace(&self.source.book_source_url),
-            "__source_variable",
-            value,
-        );
-    }
-
-    /// Read a source key/value entry (source.get(key)).
-    pub fn source_get(&self, key: &str) -> Option<String> {
-        self.variables.get(
-            &crate::store::source_namespace(&self.source.book_source_url),
-            &format!("__source_kv:{key}"),
-        )
-    }
-
-    /// Write a source key/value entry (source.put(key, value)).
-    pub fn source_put(&self, key: &str, value: &str) {
-        self.variables.set(
-            &crate::store::source_namespace(&self.source.book_source_url),
-            &format!("__source_kv:{key}"),
-            value,
-        );
-    }
-
-    /// Remove a source key/value entry.
-    pub fn source_remove(&self, key: &str) -> bool {
-        self.variables.remove(
-            &crate::store::source_namespace(&self.source.book_source_url),
-            &format!("__source_kv:{key}"),
-        )
+    fn __source_url(&self) -> &str {
+        self.source.book_source_url.as_str()
     }
 
     /// Read a book-scoped variable (book.getVariable(key)).
@@ -548,59 +686,6 @@ impl CompiledSource {
             &crate::store::chapter_namespace(&self.source.book_source_url, chapter_url),
             key,
         )
-    }
-
-    /// Cookie header currently stored for a URL.
-    pub fn cookie_header(&self, url: &str) -> String {
-        self.http.cookie_get(url)
-    }
-
-    /// Store a cookie for a URL in the active session/cookie store.
-    pub fn set_cookie(&self, url: &str, cookie: &str) -> bool {
-        self.http.cookie_set(url, cookie)
-    }
-
-    /// Clear cookies for a URL when the configured store/transport supports it.
-    pub fn clear_cookies(&self, url: &str) -> bool {
-        self.http.cookie_clear(url)
-    }
-
-    /// Read a source-scoped cache entry from the configured CacheStore.
-    pub fn cache_get(&self, key: &str) -> Option<String> {
-        self.cache.get(
-            &crate::store::source_namespace(&self.source.book_source_url),
-            key,
-        )
-    }
-
-    /// Write a source-scoped cache entry with an optional TTL.
-    pub fn cache_set(&self, key: &str, value: &str, ttl: Option<Duration>) {
-        self.cache.set(
-            &crate::store::source_namespace(&self.source.book_source_url),
-            key,
-            value,
-            ttl,
-        );
-    }
-
-    /// Remove a source-scoped cache entry.
-    pub fn cache_remove(&self, key: &str) -> bool {
-        self.cache.remove(
-            &crate::store::source_namespace(&self.source.book_source_url),
-            key,
-        )
-    }
-
-    pub fn source(&self) -> &BookSource {
-        &self.source
-    }
-
-    pub fn report(&self) -> &CompileReport {
-        &self.report
-    }
-
-    pub fn base_url(&self) -> Result<url::Url> {
-        Ok(self.source_base.clone())
     }
 
     pub fn source_type(&self) -> i32 {
@@ -691,43 +776,15 @@ pub(crate) fn compile_rss_source(
     let mut issues = Vec::new();
     let mut capabilities = BTreeSet::new();
     capabilities.insert(Capability::Http);
-    if source
-        .js_lib
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty())
-    {
-        capabilities.insert(Capability::Js);
-    }
-    if source
-        .login_check_js
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty())
-    {
-        capabilities.insert(Capability::Js);
-    }
-    if source
-        .cover_decode_js
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty())
-    {
-        capabilities.insert(Capability::Js);
-    }
-    if source
-        .login_url
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty())
-    {
-        issues.push(Issue {
-            field: "loginUrl".to_string(),
-            kind: IssueKind::IgnoredField,
-            message: "loginUrl is a host/browser responsibility and is not executed by the engine"
-                .to_string(),
-        });
-    }
+    mark_js_capabilities(
+        &mut capabilities,
+        &[
+            source.js_lib.as_deref(),
+            source.login_check_js.as_deref(),
+            source.cover_decode_js.as_deref(),
+        ],
+    );
+    push_login_url_issue(&mut issues, source.login_url.as_deref());
     if let Some(sort_url) = source
         .sort_url
         .as_deref()
@@ -813,45 +870,23 @@ pub(crate) fn compile_rss_source(
             &mut capabilities,
         ),
     };
-    let mode = if issues.iter().any(|issue| {
-        matches!(
-            issue.kind,
-            IssueKind::UnsupportedRule | IssueKind::InvalidRule | IssueKind::UnsupportedJs
-        )
-    }) {
-        RunMode::Unsupported
-    } else if capabilities.contains(&Capability::Js) {
-        RunMode::NeedsJs
-    } else {
-        RunMode::Native
-    };
-    let report = CompileReport {
-        source_name: source.source_name.clone(),
-        source_url: source_url.clone(),
-        mode,
-        capabilities: capabilities.into_iter().collect(),
-        issues,
-    };
-    let variables = host
-        .variable_store()
-        .unwrap_or_else(|| std::sync::Arc::new(MemoryVariableStore::new()));
-    let cache = host
-        .cache_store()
-        .unwrap_or_else(|| std::sync::Arc::new(MemoryCacheStore::default()));
-    let mut http = HttpSession::new_from_parts(
+    let SourceRuntimeParts {
+        http,
+        variables,
+        cache,
+    } = build_runtime_parts(
         &host,
-        crate::http::HttpSessionOptions {
-            header: source.header.as_deref(),
-            enabled_cookie_jar: source.enabled_cookie_jar,
-            concurrent_rate: source.concurrent_rate.as_deref(),
-            source_url: &source.source_url,
-            timeout,
-            proxy,
-            max_response_bytes,
-        },
+        &source.source_url,
+        source.header.as_deref(),
+        source.enabled_cookie_jar,
+        source.concurrent_rate.as_deref(),
+        timeout,
+        proxy,
+        max_response_bytes,
     )?;
-    http.attach_cache_store(cache.clone());
-    let source_projection = BookSource {
+    let mut report =
+        build_source_report(source.source_name.clone(), source_url, capabilities, issues);
+    let source_projection = std::sync::Arc::new(BookSource {
         book_source_name: source.source_name.clone(),
         book_source_url: source.source_url.clone(),
         book_source_group: source.source_group.clone(),
@@ -868,20 +903,8 @@ pub(crate) fn compile_rss_source(
         cover_decode_js: source.cover_decode_js.clone(),
         variable_comment: source.variable_comment.clone(),
         ..Default::default()
-    };
-    let mut issues = report.issues;
-    let source_base = match source.base_url() {
-        Ok(url) => url,
-        Err(error) => {
-            issues.push(Issue {
-                field: "sourceUrl".to_string(),
-                kind: IssueKind::IgnoredField,
-                message: format!("invalid sourceUrl ({error}); using placeholder base URL"),
-            });
-            url::Url::parse("https://invalid.local/").expect("valid placeholder URL")
-        }
-    };
-    let report = CompileReport { issues, ..report };
+    });
+    let source_base = resolve_source_base(source.base_url(), "sourceUrl", &mut report.issues);
     Ok(CompiledRssSource {
         source,
         source_projection,
@@ -1042,6 +1065,7 @@ fn compile_info_plan(
     capabilities: &mut BTreeSet<Capability>,
 ) -> InfoPlan {
     InfoPlan {
+        init: compile_raw_rule(rule.init.as_deref()),
         name: compile_opt(
             rule.name.as_deref(),
             "ruleBookInfo.name",
@@ -1114,6 +1138,8 @@ fn compile_toc_plan(
     let list = compile_opt(list_rule, "ruleToc.chapterList", issues, capabilities)
         .unwrap_or_else(RulePlan::empty);
     TocPlan {
+        init: compile_raw_rule(rule.init.as_deref()),
+        pre_update_js: compile_raw_rule(rule.pre_update_js.as_deref()),
         list,
         reverse,
         chapter_name: compile_opt(
@@ -1222,6 +1248,7 @@ fn compile_content_plan(
     };
 
     ContentPlan {
+        web_js: compile_raw_rule(rule.web_js.as_deref()),
         content: compile_opt(
             rule.content.as_deref(),
             "ruleContent.content",
@@ -1314,6 +1341,11 @@ fn split_list_prefix(rule: Option<&str>) -> (Option<&str>, bool) {
         return (Some(rest.trim_start()), false);
     }
     (Some(raw), false)
+}
+
+fn compile_raw_rule(rule: Option<&str>) -> Option<RulePlan> {
+    let raw = rule?.trim();
+    (!raw.is_empty()).then(|| RulePlan::compile(raw))
 }
 
 fn compile_opt(

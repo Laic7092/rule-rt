@@ -280,13 +280,7 @@ impl CompiledSource {
         base_url: &str,
         vars: &mut HashMap<String, String>,
     ) -> Result<()> {
-        for (key, put_rule) in &rule.puts {
-            crate::cancel::check()?;
-            let plan = RulePlan::compile(put_rule);
-            let value = plan.eval_string(item, base_url, vars)?.unwrap_or_default();
-            vars.insert(key.clone(), value);
-        }
-        Ok(())
+        apply_puts(rule, item, base_url, vars)
     }
 
     pub(crate) fn fetch_url(
@@ -413,7 +407,6 @@ impl CompiledSource {
     pub fn search(&self, key: &str, page: i32) -> Result<Vec<SearchBook>> {
         let _runtime = self.runtime(Some(key), page, None, None);
         crate::cancel::check()?;
-        ensure_book_source_type(&self.source, true)?;
         let plan = self
             .search
             .as_ref()
@@ -443,7 +436,6 @@ impl CompiledSource {
     pub fn info(&self, book_url: &str) -> Result<Book> {
         let _runtime = self.runtime(None, 1, None, None);
         crate::cancel::check()?;
-        ensure_book_source_type(&self.source, true)?;
         let book_spec = UrlSpec::parse(book_url.trim());
         let target = self.resolve_url_string(&self.source_base, &book_spec.url);
         if target.is_empty() {
@@ -463,21 +455,13 @@ impl CompiledSource {
             });
         };
 
-        if let Some(init) = self
-            .source
-            .rule_book_info
-            .as_ref()
-            .and_then(|rule| rule.init.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(init_plan) = plan.init.as_ref() {
             let root_item = match &body {
                 ParsedBody::Html(doc) => Item::Element(doc.root_element()),
                 ParsedBody::Json(value) => Item::Json(value),
                 ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
             };
-            let init_plan = RulePlan::compile(init);
-            self.apply_puts(&init_plan, &root_item, field_base.as_str(), &mut vars)?;
+            self.apply_puts(init_plan, &root_item, field_base.as_str(), &mut vars)?;
             let computed = if let Some(groups) =
                 init_plan.eval_regex_groups(&root_item, field_base.as_str(), &vars)?
             {
@@ -558,7 +542,6 @@ impl CompiledSource {
 
     pub fn toc_outcome(&self, book: &Book) -> Result<TocOutcome> {
         let _runtime = self.runtime(None, 1, Some(book), None);
-        ensure_book_source_type(&self.source, true)?;
         if self.source.source_type() == 3
             && self
                 .toc
@@ -754,22 +737,14 @@ impl CompiledSource {
         let mut body = ParsedBody::parse(&fetched.body);
         let field_base = self.field_base(&fetched.final_url);
         let mut warnings = Vec::new();
-        if let Some(init) = self
-            .source
-            .rule_toc
-            .as_ref()
-            .and_then(|rule| rule.init.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(init_plan) = plan.init.as_ref() {
             let computed = {
                 let root_item = match &body {
                     ParsedBody::Html(doc) => Item::Element(doc.root_element()),
                     ParsedBody::Json(value) => Item::Json(value),
                     ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
                 };
-                let init_plan = RulePlan::compile(init);
-                self.apply_puts(&init_plan, &root_item, field_base.as_str(), vars)?;
+                self.apply_puts(init_plan, &root_item, field_base.as_str(), vars)?;
                 if let Some(groups) =
                     init_plan.eval_regex_groups(&root_item, field_base.as_str(), vars)?
                 {
@@ -785,21 +760,13 @@ impl CompiledSource {
                 body = ParsedBody::parse(&output);
             }
         }
-        if let Some(pre_js) = self
-            .source
-            .rule_toc
-            .as_ref()
-            .and_then(|rule| rule.pre_update_js.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(pre_plan) = plan.pre_update_js.as_ref() {
             let root_item = match &body {
                 ParsedBody::Html(doc) => Item::Element(doc.root_element()),
                 ParsedBody::Json(value) => Item::Json(value),
                 ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
             };
-            let pre_plan = RulePlan::compile(pre_js);
-            self.apply_puts(&pre_plan, &root_item, field_base.as_str(), vars)?;
+            self.apply_puts(pre_plan, &root_item, field_base.as_str(), vars)?;
             if let Err(error) = pre_plan.eval_string(&root_item, field_base.as_str(), vars) {
                 if matches!(error, Error::Cancelled) {
                     return Err(error);
@@ -896,7 +863,6 @@ impl CompiledSource {
 
     pub fn content_outcome(&self, book: &Book, chapter: &Chapter) -> Result<ContentOutcome> {
         let _runtime = self.runtime(None, 1, Some(book), Some(chapter));
-        ensure_book_source_type(&self.source, true)?;
         if chapter.is_volume && chapter.url.starts_with(&chapter.title) {
             return Ok(ContentOutcome::default());
         }
@@ -1150,27 +1116,7 @@ impl CompiledSource {
         };
         let _runtime = self.runtime(None, 1, None, None);
         let vars = self.operation_vars(None, 1, None, None);
-        let script = crate::rule::extract_js_script(script).unwrap_or_else(|| script.to_string());
-        match crate::js::eval_js(
-            &script,
-            &JsInput::Text(raw.to_string()),
-            self.source.book_source_url.trim(),
-            &vars,
-        ) {
-            Ok(output) if !output.trim().is_empty() => Ok(output.trim().to_string()),
-            Ok(_) => Ok(raw.to_string()),
-            Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(error) => {
-                let warning = format!("coverDecodeJs failed, keeping the raw url: {error}");
-                crate::event::warnings(
-                    &self.host,
-                    "coverDecodeJs",
-                    &self.source.book_source_url,
-                    &[warning],
-                );
-                Ok(raw.to_string())
-            }
-        }
+        decode_cover_with_script(&self.host, script, &self.source.book_source_url, raw, &vars)
     }
 
     fn apply_image_rules(
@@ -1436,16 +1382,7 @@ impl CompiledSource {
         base_url: impl AsRef<str>,
         vars: &mut HashMap<String, String>,
     ) -> Result<Option<String>> {
-        let Some(rule) = rule else {
-            return Ok(None);
-        };
-        crate::cancel::check()?;
-        let base_url = base_url.as_ref();
-        self.apply_puts(rule, item, base_url, vars)?;
-        Ok(rule
-            .eval_string(item, base_url, vars)?
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty()))
+        eval_field_plan(rule, item, base_url.as_ref(), vars)
     }
 
     fn evaluate_content_page(
@@ -1458,7 +1395,7 @@ impl CompiledSource {
         media: &mut Vec<MediaResource>,
     ) -> Result<(ParsedBody, Url, String)> {
         let field_base = self.field_base(&fetched.final_url);
-        let body = self.parse_content_body(&fetched.body, &field_base, vars)?;
+        let body = self.parse_content_body(plan, &fetched.body, &field_base, vars)?;
         let mut text = self
             .eval_on_body(content_rule, &body, &field_base, vars)?
             .unwrap_or_default();
@@ -1488,19 +1425,13 @@ impl CompiledSource {
 
     fn parse_content_body(
         &self,
+        plan: &ContentPlan,
         raw: &str,
         field_base: &Url,
         vars: &mut HashMap<String, String>,
     ) -> Result<ParsedBody> {
         let original = ParsedBody::parse(raw);
-        let Some(web_js) = self
-            .source
-            .rule_content
-            .as_ref()
-            .and_then(|rule| rule.web_js.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
+        let Some(web_plan) = plan.web_js.as_ref() else {
             return Ok(original);
         };
         let output = {
@@ -1509,8 +1440,7 @@ impl CompiledSource {
                 ParsedBody::Json(value) => Item::Json(value),
                 ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
             };
-            let web_plan = RulePlan::compile(web_js);
-            self.apply_puts(&web_plan, &root_item, field_base.as_str(), vars)?;
+            self.apply_puts(web_plan, &root_item, field_base.as_str(), vars)?;
             web_plan.eval_string(&root_item, field_base.as_str(), vars)?
         };
         match output {
@@ -1546,17 +1476,7 @@ impl CompiledSource {
         base_url: impl AsRef<str>,
         vars: &mut HashMap<String, String>,
     ) -> Result<Option<String>> {
-        let Some(rule) = rule else {
-            return Ok(None);
-        };
-        crate::cancel::check()?;
-        let base_url = base_url.as_ref();
-        let item = body_root_item(body);
-        self.apply_puts(rule, &item, base_url, vars)?;
-        Ok(rule
-            .eval_string(&item, base_url, vars)?
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty()))
+        eval_on_body_plan(rule, body, base_url.as_ref(), vars)
     }
 
     pub(crate) fn eval_on_body_list(
@@ -1672,6 +1592,80 @@ pub(crate) fn resolve_url_string(base: &Url, value: &str) -> String {
     base.join(value)
         .map(|url| url.to_string())
         .unwrap_or_else(|_| value.to_string())
+}
+
+pub(crate) fn apply_puts(
+    rule: &RulePlan,
+    item: &Item<'_>,
+    base_url: &str,
+    vars: &mut HashMap<String, String>,
+) -> Result<()> {
+    for (key, plan) in &rule.puts {
+        crate::cancel::check()?;
+        let value = plan.eval_string(item, base_url, vars)?.unwrap_or_default();
+        vars.insert(key.clone(), value);
+    }
+    Ok(())
+}
+
+pub(crate) fn eval_field_plan(
+    rule: &Option<RulePlan>,
+    item: &Item<'_>,
+    base_url: &str,
+    vars: &mut HashMap<String, String>,
+) -> Result<Option<String>> {
+    let Some(rule) = rule else {
+        return Ok(None);
+    };
+    crate::cancel::check()?;
+    apply_puts(rule, item, base_url, vars)?;
+    Ok(rule
+        .eval_string(item, base_url, vars)?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty()))
+}
+
+pub(crate) fn eval_on_body_plan(
+    rule: &Option<RulePlan>,
+    body: &ParsedBody,
+    base_url: &str,
+    vars: &mut HashMap<String, String>,
+) -> Result<Option<String>> {
+    let Some(rule) = rule else {
+        return Ok(None);
+    };
+    crate::cancel::check()?;
+    let item = body_root_item(body);
+    apply_puts(rule, &item, base_url, vars)?;
+    Ok(rule
+        .eval_string(&item, base_url, vars)?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty()))
+}
+
+pub(crate) fn decode_cover_with_script(
+    host: &HostBridge,
+    script: &str,
+    source_url: &str,
+    cover_url: &str,
+    vars: &HashMap<String, String>,
+) -> Result<String> {
+    let script = crate::rule::extract_js_script(script).unwrap_or_else(|| script.to_string());
+    match crate::js::eval_js(
+        &script,
+        &JsInput::Text(cover_url.to_string()),
+        source_url.trim(),
+        vars,
+    ) {
+        Ok(output) if !output.trim().is_empty() => Ok(output.trim().to_string()),
+        Ok(_) => Ok(cover_url.to_string()),
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        Err(error) => {
+            let warning = format!("coverDecodeJs failed, keeping the raw url: {error}");
+            crate::event::warnings(host, "coverDecodeJs", source_url, &[warning]);
+            Ok(cover_url.to_string())
+        }
+    }
 }
 
 pub(crate) struct FetchInput<'a> {
@@ -1814,7 +1808,7 @@ pub(crate) fn fetch_url_with_context(
     Ok(fetched)
 }
 
-fn apply_login_check(
+pub(crate) fn apply_login_check(
     source: &BookSource,
     fetched: &mut Fetched,
     vars: &HashMap<String, String>,
@@ -1859,11 +1853,6 @@ fn apply_login_check(
         fetched.body = checked.body;
     }
     Ok(warnings)
-}
-
-fn ensure_book_source_type(source: &crate::spec::BookSource, _text_only: bool) -> Result<()> {
-    let _ = source;
-    Ok(())
 }
 
 fn truthy(value: &str) -> bool {

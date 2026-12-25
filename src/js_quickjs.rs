@@ -29,7 +29,7 @@ use crate::store::{SharedCacheStore, SharedVariableStore};
 pub struct RuntimeState {
     pub http: HttpSession,
     pub host: HostBridge,
-    pub source: BookSource,
+    pub source: std::sync::Arc<BookSource>,
     pub source_base: url::Url,
     pub variables: SharedVariableStore,
     pub cache: SharedCacheStore,

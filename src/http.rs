@@ -27,7 +27,6 @@ use crate::net_core::{
     strip_content_encoding_headers, transparent_decoding_enabled, CompressionAction,
 };
 use crate::rate_limit::RateLimiter;
-use crate::spec::BookSource;
 use crate::store::{SharedCacheStore, SharedCookieStore};
 
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
@@ -38,8 +37,6 @@ enum Backend {
     Reqwest {
         client: Client,
         no_redirect_client: Client,
-        raw_client: Client,
-        raw_no_redirect_client: Client,
         jar: Option<Arc<Jar>>,
     },
     Host(Arc<dyn HttpTransport>),
@@ -136,27 +133,6 @@ impl CookieStore for SessionCookieProvider {
 }
 
 impl HttpSession {
-    pub fn new(
-        source: &BookSource,
-        timeout: Duration,
-        proxy: Option<&str>,
-        host: &HostBridge,
-        max_response_bytes: Option<usize>,
-    ) -> Result<Self> {
-        Self::new_from_parts(
-            host,
-            HttpSessionOptions {
-                header: source.header.as_deref(),
-                enabled_cookie_jar: source.enabled_cookie_jar,
-                concurrent_rate: source.concurrent_rate.as_deref(),
-                source_url: &source.book_source_url,
-                timeout,
-                proxy,
-                max_response_bytes,
-            },
-        )
-    }
-
     pub(crate) fn new_from_parts(
         host: &HostBridge,
         options: HttpSessionOptions<'_>,
@@ -225,9 +201,6 @@ impl HttpSession {
                     // and raw deflate streams are decoded with one shared limit
                     // policy.
                     let mut builder = Client::builder()
-                        .gzip(false)
-                        .brotli(false)
-                        .deflate(false)
                         .timeout(timeout)
                         .connect_timeout(Duration::from_secs(10))
                         .redirect(redirect)
@@ -248,14 +221,10 @@ impl HttpSession {
                         .map_err(|error| Error::Http(format!("build http client: {error}")))
                 };
                 let client = build_client(headers.clone(), Policy::limited(MAX_REDIRECTS))?;
-                let no_redirect_client = build_client(headers.clone(), Policy::none())?;
-                let raw_client = build_client(headers.clone(), Policy::limited(MAX_REDIRECTS))?;
-                let raw_no_redirect_client = build_client(headers, Policy::none())?;
+                let no_redirect_client = build_client(headers, Policy::none())?;
                 Backend::Reqwest {
                     client,
                     no_redirect_client,
-                    raw_client,
-                    raw_no_redirect_client,
                     jar,
                 }
             }
@@ -451,8 +420,6 @@ impl HttpSession {
             Backend::Reqwest {
                 client,
                 no_redirect_client,
-                raw_client,
-                raw_no_redirect_client,
                 ..
             } => {
                 let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
@@ -465,11 +432,10 @@ impl HttpSession {
                         "gzip, deflate, br".to_string(),
                     );
                 }
-                let client = match (follow_redirects == Some(false), transparent) {
-                    (true, true) => no_redirect_client,
-                    (false, true) => client,
-                    (true, false) => raw_no_redirect_client,
-                    (false, false) => raw_client,
+                let client = if follow_redirects == Some(false) {
+                    no_redirect_client
+                } else {
+                    client
                 };
                 let mut last_error = None;
                 for attempt in 0..=retries {

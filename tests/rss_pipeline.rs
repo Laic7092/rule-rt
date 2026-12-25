@@ -1,32 +1,14 @@
-use std::io::{Read, Write};
-use std::net::TcpListener;
+mod common;
+
 use std::thread;
 
 use rule_rt::{Config, Engine, RssArticle, RunMode};
 
 fn serve() -> (u16, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = thread::spawn(move || {
-        for stream in listener.incoming().take(200) {
-            let Ok(mut stream) = stream else { continue };
-            let mut buffer = [0u8; 8192];
-            let read = stream.read(&mut buffer).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buffer[..read]);
-            let path = request
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .unwrap_or("/");
-            let (content_type, body) = route(path);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-        }
-    });
-    (port, handle)
+    common::serve(|request| {
+        let (content_type, body) = route(&request.path);
+        common::Response::new(200, content_type, body.into_bytes())
+    })
 }
 
 fn route(path: &str) -> (&'static str, String) {

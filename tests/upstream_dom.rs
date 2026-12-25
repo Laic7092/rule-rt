@@ -1,28 +1,11 @@
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::Arc;
+mod common;
+
 use std::thread;
 
 use rule_rt::{Config, Engine, SearchBook};
 
 fn serve_html(body: &'static str) -> (u16, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let body = Arc::new(body.to_string());
-    let handle = thread::spawn(move || {
-        for stream in listener.incoming().take(64) {
-            let Ok(mut stream) = stream else { continue };
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes());
-        }
-    });
-    (port, handle)
+    common::serve(move |_| common::Response::html(body))
 }
 
 fn compile_rules(

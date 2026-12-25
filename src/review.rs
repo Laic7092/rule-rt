@@ -562,7 +562,7 @@ impl CompiledSource {
         crate::js::RuntimeState {
             http: self.http.clone(),
             host: self.host.clone(),
-            source: self.source().clone(),
+            source: self.source.clone(),
             source_base: self.source_base.clone(),
             variables: self.variables.clone(),
             cache: self.cache.clone(),

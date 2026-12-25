@@ -4,126 +4,24 @@
 //! fixture/assertion semantics, adapted only at the entry point (local HTTP
 //! fixture instead of direct Kotlin API calls).
 
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+mod common;
+
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
 
+use common::{Request as Captured, Response as ResponseSpec};
 use rule_rt::{Book, Chapter, CompiledSource, Config, Engine, ReviewPageLocals, SearchBook};
-
-#[derive(Clone, Debug)]
-struct Captured {
-    path: String,
-    headers: HashMap<String, String>,
-}
-
-#[derive(Clone)]
-struct ResponseSpec {
-    status: u16,
-    content_type: String,
-    body: Vec<u8>,
-    headers: Vec<(String, String)>,
-}
-
-impl ResponseSpec {
-    fn html(body: impl Into<String>) -> Self {
-        Self {
-            status: 200,
-            content_type: "text/html; charset=utf-8".to_string(),
-            body: body.into().into_bytes(),
-            headers: Vec::new(),
-        }
-    }
-
-    fn json(body: impl Into<String>) -> Self {
-        Self {
-            status: 200,
-            content_type: "application/json; charset=utf-8".to_string(),
-            body: body.into().into_bytes(),
-            headers: Vec::new(),
-        }
-    }
-
-    fn bytes(content_type: &str, body: Vec<u8>, headers: Vec<(&str, &str)>) -> Self {
-        Self {
-            status: 200,
-            content_type: content_type.to_string(),
-            body,
-            headers: headers
-                .into_iter()
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect(),
-        }
-    }
-}
 
 fn serve(
     handler: impl Fn(&Captured) -> ResponseSpec + Send + Sync + 'static,
 ) -> (u16, Arc<Mutex<Vec<Captured>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
     let captured = Arc::new(Mutex::new(Vec::new()));
     let captured_thread = captured.clone();
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let header_end = loop {
-                let read = stream.read(&mut chunk).unwrap_or(0);
-                if read == 0 {
-                    break None;
-                }
-                buf.extend_from_slice(&chunk[..read]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break Some(pos + 4);
-                }
-            };
-            let Some(header_end) = header_end else {
-                continue;
-            };
-            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-            let mut lines = head.lines();
-            let first = lines.next().unwrap_or("");
-            let mut parts = first.split_whitespace();
-            let path = parts.nth(1).unwrap_or("/").to_string();
-            let mut headers = HashMap::new();
-            for line in lines {
-                if let Some((name, value)) = line.split_once(':') {
-                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-                }
-            }
-            let content_length = headers
-                .get("content-length")
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(0);
-            while buf.len() < header_end + content_length {
-                let read = stream.read(&mut chunk).unwrap_or(0);
-                if read == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..read]);
-            }
-            let request = Captured { path, headers };
-            captured_thread.lock().unwrap().push(request.clone());
-            let response = handler(&request);
-            let mut head = format!(
-                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                response.status,
-                response.content_type,
-                response.body.len()
-            );
-            for (name, value) in &response.headers {
-                head.push_str(&format!("{name}: {value}\r\n"));
-            }
-            head.push_str("\r\n");
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(&response.body);
-        }
+    let (port, _handle) = common::serve(move |request| {
+        captured_thread.lock().unwrap().push(request.clone());
+        handler(request)
     });
     (port, captured)
 }

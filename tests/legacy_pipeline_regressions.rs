@@ -1,58 +1,40 @@
-use std::io::{Read, Write};
-use std::net::TcpListener;
+mod common;
+
 use std::thread;
 
 use rule_rt::{Config, Engine};
 
 fn serve() -> (u16, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = thread::spawn(move || {
-        for stream in listener.incoming().take(80) {
-            let Ok(mut stream) = stream else { continue };
-            let mut buffer = [0u8; 16384];
-            let read = stream.read(&mut buffer).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buffer[..read]);
-            let path = request
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .unwrap_or("/");
-            let body = if path.starts_with("/search") {
-                r#"<html><body>
+    common::serve(|request| {
+        let path = request.path.as_str();
+        let body = if path.starts_with("/search") {
+            r#"<html><body>
                     <div id="items">
                         <div class="book"><a href="/book/1" data-id="42">Book One</a></div>
                         <div class="book"><a href="/book/2" data-id="43">Book Two</a></div>
                     </div>
                 </body></html>"#
-            } else if path.starts_with("/detail") {
-                r#"{"data":{"book_id":"42","title":"Book One"}}"#
-            } else if path == "/toc/42" {
-                r#"<html><body>
+        } else if path.starts_with("/detail") {
+            r#"{"data":{"book_id":"42","title":"Book One"}}"#
+        } else if path == "/toc/42" {
+            r#"<html><body>
                     <ul>
                         <li class="chapter"><a href="/chapter/1">Chapter 1</a></li>
                     </ul>
                 </body></html>"#
-            } else if path == "/chapter/1" {
-                r#"<html><body><div id="content">Interactive content body</div></body></html>"#
-            } else if path.starts_with("/empty") {
-                r#"<html><body><p>no matches here</p></body></html>"#
-            } else {
-                r#"<html><body>missing</body></html>"#
-            };
-            let content_type = if path.starts_with("/detail") {
-                "application/json; charset=utf-8"
-            } else {
-                "text/html; charset=utf-8"
-            };
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
+        } else if path == "/chapter/1" {
+            r#"<html><body><div id="content">Interactive content body</div></body></html>"#
+        } else if path.starts_with("/empty") {
+            r#"<html><body><p>no matches here</p></body></html>"#
+        } else {
+            r#"<html><body>missing</body></html>"#
+        };
+        if path.starts_with("/detail") {
+            common::Response::json(body)
+        } else {
+            common::Response::html(body)
         }
-    });
-    (port, handle)
+    })
 }
 
 #[test]

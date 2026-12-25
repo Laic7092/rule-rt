@@ -1,174 +1,100 @@
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+mod common;
+
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use common::Request as Captured;
 use rule_rt::{Config, Engine, RunMode};
 
-#[derive(Debug, Clone)]
-struct Captured {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-    body: String,
-}
-
 fn serve(captured: Arc<Mutex<Vec<Captured>>>) -> (u16, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = thread::spawn(move || {
-        for stream in listener.incoming().take(100) {
-            let Ok(mut stream) = stream else { continue };
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let header_end = loop {
-                let read = stream.read(&mut chunk).unwrap_or(0);
-                if read == 0 {
-                    break None;
-                }
-                buf.extend_from_slice(&chunk[..read]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break Some(pos + 4);
-                }
-            };
-            let Some(header_end) = header_end else {
-                continue;
-            };
-            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-            let mut lines = head.lines();
-            let first = lines.next().unwrap_or("");
-            let mut parts = first.split_whitespace();
-            let method = parts.next().unwrap_or("GET").to_string();
-            let path = parts.next().unwrap_or("/").to_string();
-            let mut headers = HashMap::new();
-            for line in lines {
-                if let Some((name, value)) = line.split_once(':') {
-                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-                }
-            }
-            let content_length = headers
-                .get("content-length")
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(0);
-            while buf.len() < header_end + content_length {
-                let read = stream.read(&mut chunk).unwrap_or(0);
-                if read == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..read]);
-            }
-            let body = String::from_utf8_lossy(
-                &buf[header_end..(header_end + content_length).min(buf.len())],
-            )
-            .to_string();
-            captured.lock().unwrap().push(Captured {
-                method,
-                path: path.clone(),
-                headers,
-                body,
-            });
-
-            if path.starts_with("/redirect") {
-                let header = "HTTP/1.1 302 Found\r\nLocation: /okhttp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let _ = stream.write_all(header.as_bytes());
-                continue;
-            }
-            if path.starts_with("/fail") {
-                let body = b"fail-body";
-                let header = format!(
-                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(body);
-                continue;
-            }
-            let (content_type, response_body): (&str, Vec<u8>) = if path.starts_with("/post-search")
-                || path.starts_with("/query")
-            {
-                (
-                    "text/html; charset=utf-8",
-                    br#"<html><body><div class="book"><a class="name" href="/book/1">Post Book</a></div></body></html>"#.to_vec(),
-                )
-            } else if path.starts_with("/gbk") {
-                let (bytes, _, _) = encoding_rs::GBK.encode(
-                    r#"<html><body><div class="book"><a class="name" href="/book/1">中文书</a></div></body></html>"#,
-                );
-                ("text/html", bytes.into_owned())
-            } else if path.starts_with("/ex") {
-                (
-                    "text/html; charset=utf-8",
-                    br#"<html><body><div class="book"><div id="x"><p class="a">A</p><p class="a">B</p><a id="book" href="/book/1">link</a><script>var secret = 1;</script></div></div></body></html>"#.to_vec(),
-                )
-            } else if path.starts_with("/multi-cookie") {
-                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nSet-Cookie: _a=1; Path=/\r\nSet-Cookie: _b=2; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-                let _ = stream.write_all(header.as_bytes());
-                continue;
-            } else if path.starts_with("/okhttp") {
-                ("text/plain; charset=utf-8", b"okhttp-ok".to_vec())
-            } else if path.starts_with("/info-var") {
-                (
-                    "text/html; charset=utf-8",
-                    br#"<html><body data-toc="/toc-var"><h1>Info Book</h1></body></html>"#.to_vec(),
-                )
-            } else if path.starts_with("/toc-var") {
-                (
-                    "text/html; charset=utf-8",
-                    br#"<html><body><a href="/chap-var">Ch1</a></body></html>"#.to_vec(),
-                )
-            } else if path.starts_with("/chap-var") {
-                (
-                    "text/html; charset=utf-8",
-                    br#"<html><body><div id="content">Hello</div></body></html>"#.to_vec(),
-                )
-            } else if path.starts_with("/chain") {
-                (
-                    "text/html; charset=utf-8",
-                    br#"<html><body><div id="sitebox"><dl><dt><a href="/book/1">Book One</a><a href="/book/2">Book Two</a></dt><dd class="ch"><a href="/ch/1">Chapter 1</a></dd></dl></div></body></html>"#.to_vec(),
-                )
-            } else if path.starts_with("/selector") {
-                (
-                    "text/html; charset=utf-8",
-                    br#"<html><body><div class="book"><p class="a">A</p><p class="a">B</p><div id="list"><p>A</p><p>B</p><p>C</p><p>D</p><p>E</p></div><a id="book" href="/book/1">link</a></div></body></html>"#.to_vec(),
-                )
-            } else if path.starts_with("/cdn/book/info") {
-                (
-                    "text/html; charset=utf-8",
-                    br#"<html><head><meta property="og:title" content="Meta Title"><meta property="og:novel:author" content="Meta Author"></head><body></body></html>"#.to_vec(),
-                )
-            } else if path.starts_with("/rules-json") {
-                (
-                    "application/json; charset=utf-8",
-                    br#"{"items":[{"id":1,"name":"one","tags":["a","b"]},{"id":2,"name":"two","tags":["c"]}]}"#.to_vec(),
-                )
-            } else if path.starts_with("/rules-html") {
-                (
-                    "text/html; charset=utf-8",
-                    br#"<html><body><div class="x" id="root"><p class="item" data-id="1">A <b>bold</b></p><p class="item" data-id="2">B</p><a href="/x?y=1">link</a></div></body></html>"#.to_vec(),
-                )
-            } else if path.starts_with("/api-search") {
-                (
-                    "application/json; charset=utf-8",
-                    br#"[{"ID":"abc","title":"JSON Book"}]"#.to_vec(),
-                )
-            } else if path.starts_with("/book/1") {
-                (
-                    "text/html; charset=utf-8",
-                    br#"<html><body><h1>Post Book</h1></body></html>"#.to_vec(),
-                )
-            } else {
-                ("text/plain; charset=utf-8", b"missing".to_vec())
-            };
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                response_body.len()
-            );
-            let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(&response_body);
+    common::serve(move |request| {
+        captured.lock().unwrap().push(request.clone());
+        let path = request.path.as_str();
+        if path.starts_with("/redirect") {
+            return common::Response::redirect("/okhttp");
         }
-    });
-    (port, handle)
+        if path.starts_with("/fail") {
+            return common::Response::new(500, "text/plain", b"fail-body".to_vec());
+        }
+        if path.starts_with("/multi-cookie") {
+            return common::Response::text("ok")
+                .header("Set-Cookie", "_a=1; Path=/")
+                .header("Set-Cookie", "_b=2; Path=/");
+        }
+        let (content_type, response_body): (&str, Vec<u8>) = if path.starts_with("/post-search")
+            || path.starts_with("/query")
+        {
+            (
+                "text/html; charset=utf-8",
+                br#"<html><body><div class="book"><a class="name" href="/book/1">Post Book</a></div></body></html>"#.to_vec(),
+            )
+        } else if path.starts_with("/gbk") {
+            let (bytes, _, _) = encoding_rs::GBK.encode(
+                r#"<html><body><div class="book"><a class="name" href="/book/1">中文书</a></div></body></html>"#,
+            );
+            ("text/html", bytes.into_owned())
+        } else if path.starts_with("/ex") {
+            (
+                "text/html; charset=utf-8",
+                br#"<html><body><div class="book"><div id="x"><p class="a">A</p><p class="a">B</p><a id="book" href="/book/1">link</a><script>var secret = 1;</script></div></div></body></html>"#.to_vec(),
+            )
+        } else if path.starts_with("/okhttp") {
+            ("text/plain; charset=utf-8", b"okhttp-ok".to_vec())
+        } else if path.starts_with("/info-var") {
+            (
+                "text/html; charset=utf-8",
+                br#"<html><body data-toc="/toc-var"><h1>Info Book</h1></body></html>"#.to_vec(),
+            )
+        } else if path.starts_with("/toc-var") {
+            (
+                "text/html; charset=utf-8",
+                br#"<html><body><a href="/chap-var">Ch1</a></body></html>"#.to_vec(),
+            )
+        } else if path.starts_with("/chap-var") {
+            (
+                "text/html; charset=utf-8",
+                br#"<html><body><div id="content">Hello</div></body></html>"#.to_vec(),
+            )
+        } else if path.starts_with("/chain") {
+            (
+                "text/html; charset=utf-8",
+                br#"<html><body><div id="sitebox"><dl><dt><a href="/book/1">Book One</a><a href="/book/2">Book Two</a></dt><dd class="ch"><a href="/ch/1">Chapter 1</a></dd></dl></div></body></html>"#.to_vec(),
+            )
+        } else if path.starts_with("/selector") {
+            (
+                "text/html; charset=utf-8",
+                br#"<html><body><div class="book"><p class="a">A</p><p class="a">B</p><div id="list"><p>A</p><p>B</p><p>C</p><p>D</p><p>E</p></div><a id="book" href="/book/1">link</a></div></body></html>"#.to_vec(),
+            )
+        } else if path.starts_with("/cdn/book/info") {
+            (
+                "text/html; charset=utf-8",
+                br#"<html><head><meta property="og:title" content="Meta Title"><meta property="og:novel:author" content="Meta Author"></head><body></body></html>"#.to_vec(),
+            )
+        } else if path.starts_with("/rules-json") {
+            (
+                "application/json; charset=utf-8",
+                br#"{"items":[{"id":1,"name":"one","tags":["a","b"]},{"id":2,"name":"two","tags":["c"]}]}"#.to_vec(),
+            )
+        } else if path.starts_with("/rules-html") {
+            (
+                "text/html; charset=utf-8",
+                br#"<html><body><div class="x" id="root"><p class="item" data-id="1">A <b>bold</b></p><p class="item" data-id="2">B</p><a href="/x?y=1">link</a></div></body></html>"#.to_vec(),
+            )
+        } else if path.starts_with("/api-search") {
+            (
+                "application/json; charset=utf-8",
+                br#"[{"ID":"abc","title":"JSON Book"}]"#.to_vec(),
+            )
+        } else if path.starts_with("/book/1") {
+            (
+                "text/html; charset=utf-8",
+                br#"<html><body><h1>Post Book</h1></body></html>"#.to_vec(),
+            )
+        } else {
+            ("text/plain; charset=utf-8", b"missing".to_vec())
+        };
+        common::Response::new(200, content_type, response_body)
+    })
 }
 
 #[test]

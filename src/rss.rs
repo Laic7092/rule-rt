@@ -2,126 +2,20 @@ use std::collections::{HashMap, HashSet};
 
 use url::Url;
 
-use crate::compile::CompiledRssSource;
-use crate::dom::{Item, ParsedBody};
+use crate::compile::{impl_source_state_methods, CompiledRssSource};
+use crate::dom::ParsedBody;
 use crate::error::{Error, Result};
-use crate::host::BrowserRequest;
 use crate::js::{JsInput, RuntimeGuard, RuntimeState};
 use crate::pipeline::body_root_item;
-use crate::request::{base_origin_string, encode_url_query, UrlSpec};
-use crate::rule::{render_url_rule, RulePlan};
+use crate::request::UrlSpec;
+use crate::rule::render_url_rule;
 use crate::spec::{ExploreEntry, RssArticle, RssFeed};
 
+impl_source_state_methods!(CompiledRssSource, crate::spec::RssSource);
+
 impl CompiledRssSource {
-    /// RSS source-scoped cancellation token.
-    pub fn cancellation(&self) -> crate::CancelToken {
-        self.cancel.clone()
-    }
-
-    /// Run a closure with an additional cancellation token for this call only.
-    pub fn with_cancel<T>(
-        &self,
-        token: &crate::CancelToken,
-        f: impl FnOnce(&Self) -> Result<T>,
-    ) -> Result<T> {
-        let _guard = crate::cancel::enter(token.clone());
-        token.check()?;
-        f(self)
-    }
-
-    /// Current Legado RSS source variable.
-    pub fn source_variable(&self) -> Option<String> {
-        self.variables.get(
-            &crate::store::source_namespace(&self.source.source_url),
-            "__source_variable",
-        )
-    }
-
-    /// Set the Legado RSS source variable.
-    pub fn set_source_variable(&self, value: &str) {
-        self.variables.set(
-            &crate::store::source_namespace(&self.source.source_url),
-            "__source_variable",
-            value,
-        );
-    }
-
-    /// Read a source key/value entry (source.get(key)).
-    pub fn source_get(&self, key: &str) -> Option<String> {
-        self.variables.get(
-            &crate::store::source_namespace(&self.source.source_url),
-            &format!("__source_kv:{key}"),
-        )
-    }
-
-    /// Write a source key/value entry (source.put(key, value)).
-    pub fn source_put(&self, key: &str, value: &str) {
-        self.variables.set(
-            &crate::store::source_namespace(&self.source.source_url),
-            &format!("__source_kv:{key}"),
-            value,
-        );
-    }
-
-    /// Remove a source key/value entry.
-    pub fn source_remove(&self, key: &str) -> bool {
-        self.variables.remove(
-            &crate::store::source_namespace(&self.source.source_url),
-            &format!("__source_kv:{key}"),
-        )
-    }
-
-    /// Cookie header currently stored for a URL.
-    pub fn cookie_header(&self, url: &str) -> String {
-        self.http.cookie_get(url)
-    }
-
-    /// Store a cookie for a URL in the active session/cookie store.
-    pub fn set_cookie(&self, url: &str, cookie: &str) -> bool {
-        self.http.cookie_set(url, cookie)
-    }
-
-    /// Clear cookies for a URL when the configured store/transport supports it.
-    pub fn clear_cookies(&self, url: &str) -> bool {
-        self.http.cookie_clear(url)
-    }
-
-    /// Read a source-scoped cache entry from the configured CacheStore.
-    pub fn cache_get(&self, key: &str) -> Option<String> {
-        self.cache.get(
-            &crate::store::source_namespace(&self.source.source_url),
-            key,
-        )
-    }
-
-    /// Write a source-scoped cache entry with an optional TTL.
-    pub fn cache_set(&self, key: &str, value: &str, ttl: Option<std::time::Duration>) {
-        self.cache.set(
-            &crate::store::source_namespace(&self.source.source_url),
-            key,
-            value,
-            ttl,
-        );
-    }
-
-    /// Remove a source-scoped cache entry.
-    pub fn cache_remove(&self, key: &str) -> bool {
-        self.cache.remove(
-            &crate::store::source_namespace(&self.source.source_url),
-            key,
-        )
-    }
-
-    pub fn source(&self) -> &crate::spec::RssSource {
-        &self.source
-    }
-
-    pub fn report(&self) -> &crate::compile::CompileReport {
-        &self.report
-    }
-
-    pub fn base_url(&self) -> Result<Url> {
-        Ok(self.source_base.clone())
+    fn __source_url(&self) -> &str {
+        self.source.source_url.as_str()
     }
 
     fn runtime(&self, key: Option<&str>, page: i32, article: Option<&RssArticle>) -> RuntimeGuard {
@@ -149,20 +43,14 @@ impl CompiledRssSource {
         page: i32,
         article: Option<&RssArticle>,
     ) -> HashMap<String, String> {
-        let mut vars = HashMap::new();
-        for (name, value) in self
-            .variables
-            .list(&crate::store::source_namespace(&self.source.source_url))
-        {
-            if !name.starts_with("__") {
-                vars.insert(name, value);
-            }
-        }
-        if let Some(key) = key {
-            vars.insert("key".to_string(), key.to_string());
-            vars.insert("searchKey".to_string(), key.to_string());
-        }
-        vars.insert("page".to_string(), page.to_string());
+        let mut vars = crate::engine::build_operation_vars(
+            &self.source_projection,
+            &self.variables,
+            key,
+            page,
+            None,
+            None,
+        );
         if let Some(article) = article {
             vars.insert("title".to_string(), article.title.clone());
             vars.insert("link".to_string(), article.link.clone());
@@ -203,59 +91,6 @@ impl CompiledRssSource {
         vars
     }
 
-    fn apply_puts(
-        &self,
-        rule: &RulePlan,
-        item: &Item<'_>,
-        base_url: &str,
-        vars: &mut HashMap<String, String>,
-    ) -> Result<()> {
-        for (key, put_rule) in &rule.puts {
-            crate::cancel::check()?;
-            let plan = RulePlan::compile(put_rule);
-            let value = plan.eval_string(item, base_url, vars)?.unwrap_or_default();
-            vars.insert(key.clone(), value);
-        }
-        Ok(())
-    }
-
-    fn eval_field(
-        &self,
-        rule: &Option<RulePlan>,
-        item: &Item<'_>,
-        base_url: &str,
-        vars: &mut HashMap<String, String>,
-    ) -> Result<Option<String>> {
-        let Some(rule) = rule else {
-            return Ok(None);
-        };
-        crate::cancel::check()?;
-        self.apply_puts(rule, item, base_url, vars)?;
-        Ok(rule
-            .eval_string(item, base_url, vars)?
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty()))
-    }
-
-    fn eval_on_body(
-        &self,
-        rule: &Option<RulePlan>,
-        body: &ParsedBody,
-        base_url: &str,
-        vars: &mut HashMap<String, String>,
-    ) -> Result<Option<String>> {
-        let Some(rule) = rule else {
-            return Ok(None);
-        };
-        crate::cancel::check()?;
-        let item = body_root_item(body);
-        self.apply_puts(rule, &item, base_url, vars)?;
-        Ok(rule
-            .eval_string(&item, base_url, vars)?
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty()))
-    }
-
     fn field_base(&self, final_url: &str) -> Url {
         if self.source.load_with_base_url.unwrap_or(true) {
             return self.source_base.clone();
@@ -269,162 +104,22 @@ impl CompiledRssSource {
         base: &Url,
         vars: &HashMap<String, String>,
     ) -> Result<crate::http::Fetched> {
-        crate::cancel::check()?;
         let spec = UrlSpec::parse(raw_url.trim());
-        let mut url = resolve_url(base, &spec.url);
-        let origin_base = base_origin_string(&url);
-        if let Some(script) = spec.js.as_deref() {
-            let output =
-                crate::js::eval_js(script, &JsInput::Text(url.clone()), &origin_base, vars)?;
-            let output = output.trim();
-            if !output.is_empty() {
-                url = resolve_url(base, output);
-            }
-        }
-        let url = encode_url_query(&url, spec.charset.as_deref());
-        let method = spec.method.clone().unwrap_or_else(|| "GET".to_string());
-        let mut headers = spec.headers.clone();
-        let body = crate::request::encode_form_body_for_charset(
-            &method,
-            spec.body.as_deref(),
-            &mut headers,
-            spec.charset.as_deref(),
-        );
-        crate::cancel::check()?;
-        let raw_hex = spec.response_type.is_some();
-        let mut fetched = if spec.web_view {
-            if !self.host.has_browser() {
-                return Err(Error::UnsupportedRule {
-                    rule: "webView".to_string(),
-                    reason: "webView requests require a host BrowserCapability or BrowserBroker"
-                        .to_string(),
-                });
-            }
-            crate::cancel::check()?;
-            self.http.acquire_rate_limit()?;
-            crate::cancel::check()?;
-            let mut browser_headers = self.http.request_headers_for(&url);
-            browser_headers.extend(headers.clone());
-            let response = crate::browser::browser_request(
-                &self.host,
-                Some(self.source.source_url.clone()),
-                BrowserRequest {
-                    url: url.clone(),
-                    method: Some(method.clone()),
-                    headers: browser_headers,
-                    body: body.clone(),
-                    script: spec.web_js.clone(),
-                    timeout_ms: spec.timeout_ms,
-                    cancel: crate::cancel::current(),
-                    ..Default::default()
-                },
-                false,
-                self.http.max_response_bytes(),
-            )?;
-            crate::cancel::check()?;
-            let final_url = if response.final_url.trim().is_empty() {
-                url
-            } else {
-                response.final_url
-            };
-            for cookie in &response.cookies {
-                self.http.cookie_set(&final_url, cookie);
-            }
-            crate::http::Fetched {
-                final_url,
-                body: response.html,
-                status: if response.status == 0 {
-                    200
-                } else {
-                    response.status
-                },
-                headers: response.headers,
-                warnings: Vec::new(),
-            }
-        } else {
-            self.http.request_options(
-                &method,
-                &url,
-                &headers,
-                body.as_deref(),
-                crate::http::RequestOptions {
-                    retry: spec.retry,
-                    timeout_ms: spec.timeout_ms,
-                    forced_charset: spec.charset.as_deref(),
-                    follow_redirects: spec.follow_redirects,
-                    raw_hex,
-                },
-            )?
-        };
-        crate::cancel::check()?;
-        let login_warnings = self.apply_login_check(&mut fetched, vars)?;
-        if !login_warnings.is_empty() {
-            fetched.warnings.extend(login_warnings);
-            crate::event::warnings(
-                &self.host,
-                "loginCheckJs",
-                &self.source.source_url,
-                &fetched.warnings,
-            );
-        }
-        if let Some(script) = spec.body_js.as_deref().filter(|_| !raw_hex) {
-            let output = crate::js::eval_js(
-                script,
-                &JsInput::Text(fetched.body.clone()),
-                &origin_base,
-                vars,
-            )?;
-            fetched.body = output;
-        }
-        Ok(fetched)
-    }
-
-    fn apply_login_check(
-        &self,
-        fetched: &mut crate::http::Fetched,
-        vars: &HashMap<String, String>,
-    ) -> Result<Vec<String>> {
-        let Some(script) = self
-            .source_projection
-            .login_check_js
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
-            return Ok(Vec::new());
-        };
-        let script = crate::rule::extract_js_script(script).unwrap_or_else(|| script.to_string());
-        let checked = match crate::js::eval_login_check_response(
-            &script,
-            &fetched.body,
-            &fetched.final_url,
-            fetched.status,
-            &fetched.headers,
+        let extra_headers = HashMap::new();
+        crate::engine::fetch_url_with_context(
+            &self.http,
+            &self.host,
+            &self.source_projection,
+            base,
+            crate::engine::FetchInput {
+                spec: &spec,
+                extra_headers: &extra_headers,
+                default_method: None,
+                default_body: None,
+                source_regex: None,
+            },
             vars,
-        ) {
-            Ok(checked) => checked,
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(error) => {
-                return Ok(vec![format!(
-                    "loginCheckJs failed, the response was kept: {error}"
-                )]);
-            }
-        };
-        let Some(checked) = checked else {
-            return Ok(Vec::new());
-        };
-        let mut warnings = Vec::new();
-        if let Some(url) = checked.url.filter(|value| !value.trim().is_empty()) {
-            fetched.final_url = url;
-        }
-        if let Some(status) = checked.status.filter(|status| *status >= 200) {
-            fetched.status = status;
-        }
-        if checked.body != fetched.body {
-            warnings.push("loginCheckJs replaced the response body".to_string());
-            fetched.body = checked.body;
-        }
-        Ok(warnings)
+        )
     }
 
     /// Evaluate `coverDecodeJs` for an RSS source. A broken script keeps the
@@ -445,27 +140,13 @@ impl CompiledRssSource {
         };
         let _runtime = self.runtime(None, 1, None);
         let vars = self.operation_vars(None, 1, None);
-        let script = crate::rule::extract_js_script(script).unwrap_or_else(|| script.to_string());
-        match crate::js::eval_js(
-            &script,
-            &JsInput::Text(raw.to_string()),
-            self.source_projection.book_source_url.trim(),
+        crate::engine::decode_cover_with_script(
+            &self.host,
+            script,
+            &self.source.source_url,
+            raw,
             &vars,
-        ) {
-            Ok(output) if !output.trim().is_empty() => Ok(output.trim().to_string()),
-            Ok(_) => Ok(raw.to_string()),
-            Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(error) => {
-                let warning = format!("coverDecodeJs failed, keeping the raw url: {error}");
-                crate::event::warnings(
-                    &self.host,
-                    "coverDecodeJs",
-                    &self.source.source_url,
-                    &[warning],
-                );
-                Ok(raw.to_string())
-            }
-        }
+        )
     }
 
     /// Parse the RSS source `sortUrl` into category entries.
@@ -545,7 +226,7 @@ impl CompiledRssSource {
         };
 
         let root_item = body_root_item(&body);
-        self.apply_puts(list_rule, &root_item, field_base.as_str(), &mut vars)?;
+        crate::engine::apply_puts(list_rule, &root_item, field_base.as_str(), &mut vars)?;
         let items = list_rule.select_list(&body, field_base.as_str(), &vars)?;
         let rule_next_page = self
             .source
@@ -556,9 +237,13 @@ impl CompiledRssSource {
         let next_url = match rule_next_page {
             Some(value) if value.eq_ignore_ascii_case("PAGE") => Some(target.clone()),
             Some(_) => {
-                let raw = self
-                    .eval_on_body(&self.plan.next_page, &body, field_base.as_str(), &mut vars)?
-                    .unwrap_or_default();
+                let raw = crate::engine::eval_on_body_plan(
+                    &self.plan.next_page,
+                    &body,
+                    field_base.as_str(),
+                    &mut vars,
+                )?
+                .unwrap_or_default();
                 let resolved = resolve_url(&field_base, &raw);
                 (!resolved.is_empty()).then_some(resolved)
             }
@@ -589,7 +274,12 @@ impl CompiledRssSource {
             let mut item_vars = vars.clone();
             let title = {
                 let _article_runtime = self.runtime(key, page, Some(&article));
-                self.eval_field(&self.plan.title, item, field_base.as_str(), &mut item_vars)?
+                crate::engine::eval_field_plan(
+                    &self.plan.title,
+                    item,
+                    field_base.as_str(),
+                    &mut item_vars,
+                )?
             }
             .unwrap_or_default();
             article.title = title;
@@ -598,7 +288,7 @@ impl CompiledRssSource {
             }
             let pub_date = {
                 let _article_runtime = self.runtime(key, page, Some(&article));
-                self.eval_field(
+                crate::engine::eval_field_plan(
                     &self.plan.pub_date,
                     item,
                     field_base.as_str(),
@@ -608,7 +298,7 @@ impl CompiledRssSource {
             article.pub_date = pub_date;
             let description = {
                 let _article_runtime = self.runtime(key, page, Some(&article));
-                self.eval_field(
+                crate::engine::eval_field_plan(
                     &self.plan.description,
                     item,
                     field_base.as_str(),
@@ -618,7 +308,12 @@ impl CompiledRssSource {
             article.description = description;
             let raw_image = {
                 let _article_runtime = self.runtime(key, page, Some(&article));
-                match self.eval_field(&self.plan.image, item, field_base.as_str(), &mut item_vars) {
+                match crate::engine::eval_field_plan(
+                    &self.plan.image,
+                    item,
+                    field_base.as_str(),
+                    &mut item_vars,
+                ) {
                     Ok(value) => value,
                     Err(error) => {
                         if matches!(error, Error::Cancelled) {
@@ -638,7 +333,12 @@ impl CompiledRssSource {
             }
             let raw_link = {
                 let _article_runtime = self.runtime(key, page, Some(&article));
-                self.eval_field(&self.plan.link, item, field_base.as_str(), &mut item_vars)?
+                crate::engine::eval_field_plan(
+                    &self.plan.link,
+                    item,
+                    field_base.as_str(),
+                    &mut item_vars,
+                )?
             }
             .unwrap_or_default();
             article.link = resolve_url(&field_base, &raw_link);
@@ -768,8 +468,7 @@ impl CompiledRssSource {
         vars: &mut HashMap<String, String>,
     ) -> Result<(String, Vec<String>)> {
         let body = ParsedBody::parse(html);
-        let text = self
-            .eval_on_body(&self.plan.content, &body, base_url, vars)?
+        let text = crate::engine::eval_on_body_plan(&self.plan.content, &body, base_url, vars)?
             .unwrap_or_default();
         let mut next_urls = Vec::new();
         let media_contract = self.source.rss_type() != 0 || article.article_type != 0;
@@ -777,7 +476,7 @@ impl CompiledRssSource {
             if let Some(rule) = self.plan.next_content_url.as_ref() {
                 let root = body_root_item(&body);
                 let base = Url::parse(base_url).unwrap_or_else(|_| self.source_base.clone());
-                self.apply_puts(rule, &root, base_url, vars)?;
+                crate::engine::apply_puts(rule, &root, base_url, vars)?;
                 let raw_values = rule.eval_string_list(&root, base_url, vars)?;
                 for raw in raw_values {
                     for line in raw.lines() {

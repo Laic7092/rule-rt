@@ -1498,13 +1498,6 @@ pub fn html_node_get_elements_by_class_contexts(
     })
 }
 
-fn attribute_value<'a>(el: ElementRef<'a>, key: &str) -> Option<&'a str> {
-    el.value()
-        .attrs()
-        .find(|(attr_name, _)| attr_name.eq_ignore_ascii_case(key))
-        .map(|(_, value)| value)
-}
-
 /// Select descendant-or-self elements using Jsoup's `getElementsBy*` family.
 /// Returns full selection contexts so JS mutation and traversal keep working.
 pub fn html_node_select_contexts(
@@ -1524,13 +1517,13 @@ pub fn html_node_select_contexts(
         ),
         "id" => collect_elements_where(
             root,
-            &mut |el| attribute_value(el, "id").is_some_and(|v| v == value),
+            &mut |el| element_attr(&el, "id").is_some_and(|v| v == value),
             &mut matches,
         ),
         "class" => collect_by_jsoup_class(root, value, &mut matches),
         "attr" => collect_elements_where(
             root,
-            &mut |el| attribute_value(el, key).is_some(),
+            &mut |el| element_attr(&el, key).is_some(),
             &mut matches,
         ),
         "attrStarting" => {
@@ -1549,7 +1542,7 @@ pub fn html_node_select_contexts(
             let needle = value.to_lowercase();
             collect_elements_where(
                 root,
-                &mut |el| attribute_value(el, key).is_some_and(|v| v.to_lowercase() == needle),
+                &mut |el| element_attr(&el, key).is_some_and(|v| v.to_lowercase() == needle),
                 &mut matches,
             )
         }
@@ -1557,7 +1550,7 @@ pub fn html_node_select_contexts(
             let needle = value.to_lowercase();
             collect_elements_where(
                 root,
-                &mut |el| attribute_value(el, key).is_none_or(|v| v.to_lowercase() != needle),
+                &mut |el| element_attr(&el, key).is_none_or(|v| v.to_lowercase() != needle),
                 &mut matches,
             )
         }
@@ -1566,7 +1559,7 @@ pub fn html_node_select_contexts(
             collect_elements_where(
                 root,
                 &mut |el| {
-                    attribute_value(el, key).is_some_and(|v| v.to_lowercase().starts_with(&needle))
+                    element_attr(&el, key).is_some_and(|v| v.to_lowercase().starts_with(&needle))
                 },
                 &mut matches,
             )
@@ -1576,7 +1569,7 @@ pub fn html_node_select_contexts(
             collect_elements_where(
                 root,
                 &mut |el| {
-                    attribute_value(el, key).is_some_and(|v| v.to_lowercase().ends_with(&needle))
+                    element_attr(&el, key).is_some_and(|v| v.to_lowercase().ends_with(&needle))
                 },
                 &mut matches,
             )
@@ -1586,7 +1579,7 @@ pub fn html_node_select_contexts(
             collect_elements_where(
                 root,
                 &mut |el| {
-                    attribute_value(el, key).is_some_and(|v| v.to_lowercase().contains(&needle))
+                    element_attr(&el, key).is_some_and(|v| v.to_lowercase().contains(&needle))
                 },
                 &mut matches,
             )
@@ -1598,7 +1591,7 @@ pub fn html_node_select_contexts(
                 &mut |el| {
                     pattern
                         .as_ref()
-                        .is_ok_and(|re| attribute_value(el, key).is_some_and(|v| re.is_match(v)))
+                        .is_ok_and(|re| element_attr(&el, key).is_some_and(|v| re.is_match(v)))
                 },
                 &mut matches,
             )

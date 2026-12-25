@@ -44,7 +44,7 @@ pub struct RulePlan {
     pub transform: Option<RegexReplace>,
     pub issues: Vec<RuleIssue>,
     pub capabilities: BTreeSet<Capability>,
-    pub puts: Vec<(String, String)>,
+    pub puts: Vec<(String, RulePlan)>,
 }
 
 #[derive(Clone, Copy)]
@@ -200,10 +200,13 @@ impl RulePlan {
     }
 
     pub fn compile(input: &str) -> Self {
-        let (stripped, puts) = extract_put_rules(input);
+        let (stripped, raw_puts) = extract_put_rules(input);
         let mut plan = Self::compile_without_puts(&stripped);
         plan.raw = input.trim().to_string();
-        plan.puts = puts;
+        plan.puts = raw_puts
+            .into_iter()
+            .map(|(key, rule)| (key, RulePlan::compile(&rule)))
+            .collect();
         plan
     }
 
