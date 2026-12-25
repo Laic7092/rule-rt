@@ -1734,412 +1734,16 @@ fn write_children(el: ElementRef<'_>, out: &mut String, skip_script_style: bool)
 
 #[derive(Clone, Copy)]
 enum AttrEdit<'a> {
-    None,
     Set(&'a str, &'a str),
     Remove(&'a str),
     AddClass(&'a str),
     RemoveClass(&'a str),
 }
 
-fn edited_attrs(el: ElementRef<'_>, edit: AttrEdit<'_>) -> Vec<(String, String)> {
-    let mut attrs: Vec<(String, String)> = el
-        .value()
-        .attrs()
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect();
-    apply_attr_edit(&mut attrs, edit);
-    attrs.sort_by(|left, right| left.0.cmp(&right.0));
-    attrs
-}
-
-fn apply_attr_edit(attrs: &mut Vec<(String, String)>, edit: AttrEdit<'_>) {
-    match edit {
-        AttrEdit::None => {}
-        AttrEdit::Set(name, value) => {
-            if let Some(existing) = attrs
-                .iter_mut()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            {
-                existing.0 = name.to_string();
-                existing.1 = value.to_string();
-            } else {
-                attrs.push((name.to_string(), value.to_string()));
-            }
-        }
-        AttrEdit::Remove(name) => {
-            attrs.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
-        }
-        AttrEdit::AddClass(classes) => {
-            let current = attrs
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case("class"))
-                .map(|(_, value)| value.trim().to_string())
-                .unwrap_or_default();
-            let addition = classes.trim();
-            if !addition.is_empty() {
-                let combined = if current.is_empty() {
-                    addition.to_string()
-                } else {
-                    let mut tokens: Vec<&str> = current.split_whitespace().collect();
-                    for token in addition.split_whitespace() {
-                        if !tokens.contains(&token) {
-                            tokens.push(token);
-                        }
-                    }
-                    tokens.join(" ")
-                };
-                if let Some(existing) = attrs
-                    .iter_mut()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("class"))
-                {
-                    existing.0 = "class".to_string();
-                    existing.1 = combined;
-                } else {
-                    attrs.push(("class".to_string(), combined));
-                }
-            }
-        }
-        AttrEdit::RemoveClass(classes) => {
-            let remove: Vec<&str> = classes.split_whitespace().collect();
-            if let Some(existing) = attrs
-                .iter_mut()
-                .find(|(key, _)| key.eq_ignore_ascii_case("class"))
-            {
-                let kept: Vec<&str> = existing
-                    .1
-                    .split_whitespace()
-                    .filter(|token| !remove.contains(token))
-                    .collect();
-                existing.0 = "class".to_string();
-                existing.1 = kept.join(" ");
-            }
-        }
-    }
-}
-
-fn write_open_tag(el: ElementRef<'_>, edit: AttrEdit<'_>, out: &mut String) {
-    let name = el.value().name();
-    out.push('<');
-    out.push_str(name);
-    for (key, value) in edited_attrs(el, edit) {
-        out.push(' ');
-        out.push_str(&key);
-        if !should_collapse_attribute(&key, &value) {
-            out.push_str("=\"");
-            escape_html_attr(&value, out);
-            out.push('"');
-        }
-    }
-    out.push('>');
-}
-
-fn write_close_tag(name: &str, out: &mut String) {
-    out.push_str("</");
-    out.push_str(name);
-    out.push('>');
-}
-
-fn write_wrapped(wrapper: ElementRef<'_>, target: ElementRef<'_>, out: &mut String) {
-    let tag = wrapper.value().name();
-    write_open_tag(wrapper, AttrEdit::None, out);
-    if is_void_element(tag) {
-        return;
-    }
-    let first_el = wrapper.children().filter_map(ElementRef::wrap).next();
-    let mut wrote_target = false;
-    if let Some(first_el) = first_el {
-        // Jsoup wraps into the deepest first child of the parsed wrapper while
-        // preserving any text/comments and later children around it.
-        for child in wrapper.children() {
-            match child.value() {
-                Node::Text(text) => escape_html_text(&text.text, out),
-                Node::Comment(comment) => {
-                    out.push_str("<!--");
-                    out.push_str(&comment.comment);
-                    out.push_str("-->");
-                }
-                Node::Element(_) => {
-                    if let Some(child_el) = ElementRef::wrap(child) {
-                        if !wrote_target && child_el == first_el {
-                            write_wrapped(child_el, target, out);
-                            wrote_target = true;
-                        } else {
-                            write_element(child_el, out, false);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    } else {
-        write_children(wrapper, out, false);
-    }
-    if !wrote_target {
-        write_element(target, out, false);
-    }
-    write_close_tag(tag, out);
-}
-
-fn write_element_with_mutation(
-    el: ElementRef<'_>,
-    path: &[usize],
-    op: &str,
-    name: &str,
-    value: &str,
-    out: &mut String,
-    mut target: Option<&mut Option<String>>,
-) -> bool {
-    if !path.is_empty() {
-        let tag = el.value().name();
-        out.push('<');
-        out.push_str(tag);
-        let mut attrs: Vec<(&str, &str)> = el.value().attrs().collect();
-        attrs.sort_by(|left, right| left.0.cmp(right.0));
-        for (key, value) in attrs {
-            out.push(' ');
-            out.push_str(key);
-            if !should_collapse_attribute(key, value) {
-                out.push_str("=\"");
-                escape_html_attr(value, out);
-                out.push('"');
-            }
-        }
-        out.push('>');
-        if is_void_element(tag) {
-            return false;
-        }
-        if tag == "script" || tag == "style" {
-            for child in el.children() {
-                if let Some(text) = child.value().as_text() {
-                    out.push_str(&text.text);
-                }
-            }
-            write_close_tag(tag, out);
-            return false;
-        }
-        let mut found = false;
-        let mut child_element_index = 0usize;
-        for child in el.children() {
-            match child.value() {
-                Node::Text(text) => escape_html_text(&text.text, out),
-                Node::Comment(comment) => {
-                    out.push_str("<!--");
-                    out.push_str(&comment.comment);
-                    out.push_str("-->");
-                }
-                Node::Element(_) => {
-                    if let Some(child_el) = ElementRef::wrap(child) {
-                        if !found && child_element_index == path[0] {
-                            found = write_element_with_mutation(
-                                child_el,
-                                &path[1..],
-                                op,
-                                name,
-                                value,
-                                out,
-                                target.as_deref_mut(),
-                            );
-                        } else {
-                            write_element(child_el, out, false);
-                        }
-                        child_element_index += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        write_close_tag(tag, out);
-        return found;
-    }
-    let tag = el.value().name();
-    let capture_target = target.is_some()
-        && matches!(
-            op,
-            "attr"
-                | "removeAttr"
-                | "remove_attr"
-                | "addClass"
-                | "removeClass"
-                | "text"
-                | "html"
-                | "empty"
-                | "append"
-                | "appendChild"
-                | "appendText"
-                | "prepend"
-                | "prependText"
-        );
-    let target_start = out.len();
-    let found = match op {
-        "remove" => true,
-        "before" => {
-            out.push_str(value);
-            write_element(el, out, false);
-            true
-        }
-        "after" => {
-            write_element(el, out, false);
-            out.push_str(value);
-            true
-        }
-        "replaceWith" | "replace_with" => {
-            out.push_str(value);
-            true
-        }
-        "attr" => {
-            write_open_tag(el, AttrEdit::Set(name, value), out);
-            if !is_void_element(tag) {
-                write_children(el, out, false);
-                write_close_tag(tag, out);
-            }
-            true
-        }
-        "removeAttr" | "remove_attr" => {
-            write_open_tag(el, AttrEdit::Remove(name), out);
-            if !is_void_element(tag) {
-                write_children(el, out, false);
-                write_close_tag(tag, out);
-            }
-            true
-        }
-        "addClass" => {
-            write_open_tag(el, AttrEdit::AddClass(value), out);
-            if !is_void_element(tag) {
-                write_children(el, out, false);
-                write_close_tag(tag, out);
-            }
-            true
-        }
-        "removeClass" => {
-            write_open_tag(el, AttrEdit::RemoveClass(value), out);
-            if !is_void_element(tag) {
-                write_children(el, out, false);
-                write_close_tag(tag, out);
-            }
-            true
-        }
-        "text" => {
-            write_open_tag(el, AttrEdit::None, out);
-            if !is_void_element(tag) {
-                escape_html_text(value, out);
-                write_close_tag(tag, out);
-            }
-            true
-        }
-        "html" => {
-            write_open_tag(el, AttrEdit::None, out);
-            if !is_void_element(tag) {
-                out.push_str(value);
-                write_close_tag(tag, out);
-            }
-            true
-        }
-        "empty" => {
-            write_open_tag(el, AttrEdit::None, out);
-            if !is_void_element(tag) {
-                write_close_tag(tag, out);
-            }
-            true
-        }
-        "append" | "appendChild" => {
-            write_open_tag(el, AttrEdit::None, out);
-            if !is_void_element(tag) {
-                write_children(el, out, false);
-                out.push_str(value);
-                write_close_tag(tag, out);
-            }
-            true
-        }
-        "appendText" => {
-            write_open_tag(el, AttrEdit::None, out);
-            if !is_void_element(tag) {
-                write_children(el, out, false);
-                escape_html_text(value, out);
-                write_close_tag(tag, out);
-            }
-            true
-        }
-        "prepend" => {
-            write_open_tag(el, AttrEdit::None, out);
-            if !is_void_element(tag) {
-                out.push_str(value);
-                write_children(el, out, false);
-                write_close_tag(tag, out);
-            }
-            true
-        }
-        "prependText" => {
-            write_open_tag(el, AttrEdit::None, out);
-            if !is_void_element(tag) {
-                escape_html_text(value, out);
-                write_children(el, out, false);
-                write_close_tag(tag, out);
-            }
-            true
-        }
-        "unwrap" => {
-            write_children(el, out, false);
-            true
-        }
-        "wrap" => {
-            let fragment = parse_fragment(value);
-            let wrapper = fragment
-                .root_element()
-                .children()
-                .filter_map(ElementRef::wrap)
-                .next();
-            match wrapper {
-                Some(wrapper) => {
-                    write_wrapped(wrapper, el, out);
-                    true
-                }
-                None => {
-                    write_element(el, out, false);
-                    true
-                }
-            }
-        }
-        _ => {
-            write_element(el, out, false);
-            true
-        }
-    };
-    if found && capture_target {
-        if let Some(slot) = target {
-            *slot = Some(out[target_start..].to_string());
-        }
-    }
-    found
-}
-
-/// Mutate an element and return both the new root HTML and the serialized
-/// targeted element when the operation keeps it at the same path. Capturing
-/// it during the same serialization pass avoids reparsing the whole document
-/// in the JS DOM shim.
-pub fn mutate_element_html_with_target(
-    root_html: &str,
-    document_mode: bool,
-    path: &[usize],
-    op: &str,
-    name: &str,
-    value: &str,
-) -> Option<(String, Option<String>)> {
-    let doc = cached_document(root_html);
-    let root = if document_mode {
-        doc.root_element()
-    } else {
-        wrapper_element(root_html, &doc)
-    };
-    let mut out = String::new();
-    let mut target = None;
-    let found =
-        write_element_with_mutation(root, path, op, name, value, &mut out, Some(&mut target));
-    found.then_some((out, target))
-}
-
 pub(crate) struct DocumentMutation {
     pub root: String,
     pub target: Option<String>,
+    pub root_id: Option<NodeId>,
 }
 
 fn node_id_at_path(doc: &Html, root_id: NodeId, path: &[usize]) -> Option<NodeId> {
@@ -2203,6 +1807,70 @@ fn edit_node_attrs(doc: &mut Html, node_id: NodeId, edit: AttrEdit<'_>) {
         })
         .collect();
     *node.value() = Node::Element(ScraperElement::new(element_name, attributes));
+}
+
+fn apply_attr_edit(attrs: &mut Vec<(String, String)>, edit: AttrEdit<'_>) {
+    match edit {
+        AttrEdit::Set(name, value) => {
+            if let Some(existing) = attrs
+                .iter_mut()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            {
+                existing.0 = name.to_string();
+                existing.1 = value.to_string();
+            } else {
+                attrs.push((name.to_string(), value.to_string()));
+            }
+        }
+        AttrEdit::Remove(name) => {
+            attrs.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+        }
+        AttrEdit::AddClass(classes) => {
+            let current = attrs
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("class"))
+                .map(|(_, value)| value.trim().to_string())
+                .unwrap_or_default();
+            let addition = classes.trim();
+            if !addition.is_empty() {
+                let combined = if current.is_empty() {
+                    addition.to_string()
+                } else {
+                    let mut tokens: Vec<&str> = current.split_whitespace().collect();
+                    for token in addition.split_whitespace() {
+                        if !tokens.contains(&token) {
+                            tokens.push(token);
+                        }
+                    }
+                    tokens.join(" ")
+                };
+                if let Some(existing) = attrs
+                    .iter_mut()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("class"))
+                {
+                    existing.0 = "class".to_string();
+                    existing.1 = combined;
+                } else {
+                    attrs.push(("class".to_string(), combined));
+                }
+            }
+        }
+        AttrEdit::RemoveClass(classes) => {
+            let remove: Vec<&str> = classes.split_whitespace().collect();
+            if let Some(existing) = attrs
+                .iter_mut()
+                .find(|(key, _)| key.eq_ignore_ascii_case("class"))
+            {
+                let kept: Vec<&str> = existing
+                    .1
+                    .split_whitespace()
+                    .filter(|token| !remove.contains(token))
+                    .collect();
+                existing.0 = "class".to_string();
+                existing.1 = kept.join(" ");
+            }
+        }
+    }
 }
 
 fn clear_node_children(doc: &mut Html, node_id: NodeId) {
@@ -2340,10 +2008,26 @@ pub(crate) fn mutate_document_tree(
             | "prepend"
             | "prependText"
     );
+    let is_root = target_id == root_id;
+    let mut new_root = Some(root_id);
     match op {
-        "remove" => detach_node(doc, target_id),
+        "remove" => {
+            detach_node(doc, target_id);
+            if is_root {
+                new_root = None;
+            }
+        }
         "before" => {
             let nodes = clone_fragment_children(doc, value);
+            if is_root {
+                if let Some(first) = nodes.iter().copied().find(|id| {
+                    doc.tree
+                        .get(*id)
+                        .is_some_and(|node| node.value().is_element())
+                }) {
+                    new_root = Some(first);
+                }
+            }
             insert_nodes_before(doc, target_id, nodes);
         }
         "after" => {
@@ -2352,6 +2036,13 @@ pub(crate) fn mutate_document_tree(
         }
         "replaceWith" | "replace_with" => {
             let nodes = clone_fragment_children(doc, value);
+            if is_root {
+                new_root = nodes.iter().copied().find(|id| {
+                    doc.tree
+                        .get(*id)
+                        .is_some_and(|node| node.value().is_element())
+                });
+            }
             insert_nodes_before(doc, target_id, nodes);
             detach_node(doc, target_id);
         }
@@ -2399,7 +2090,18 @@ pub(crate) fn mutate_document_tree(
                 prepend_nodes(doc, target_id, vec![text]);
             }
         }
-        "unwrap" => unwrap_node(doc, target_id),
+        "unwrap" => {
+            if is_root {
+                new_root = doc
+                    .tree
+                    .get(target_id)?
+                    .children()
+                    .filter(|node| node.value().is_element())
+                    .map(|node| node.id())
+                    .next();
+            }
+            unwrap_node(doc, target_id);
+        }
         "wrap" => {
             let wrapper_id = {
                 let fragment = parse_fragment(value);
@@ -2411,16 +2113,23 @@ pub(crate) fn mutate_document_tree(
                     .and_then(|element| clone_subtree(*element, doc))
             };
             if let Some(wrapper_id) = wrapper_id {
+                if is_root {
+                    new_root = Some(wrapper_id);
+                }
                 wrap_node(doc, target_id, wrapper_id);
             }
         }
         _ => {}
     }
-    let root = doc
-        .tree
-        .get(root_id)
-        .and_then(ElementRef::wrap)
-        .map(|element| outer_html(&element))?;
+    let root = match new_root {
+        Some(id) => doc
+            .tree
+            .get(id)
+            .and_then(ElementRef::wrap)
+            .map(|element| outer_html(&element))
+            .unwrap_or_default(),
+        None => String::new(),
+    };
     let target = if capture_target {
         doc.tree
             .get(target_id)
@@ -2429,7 +2138,11 @@ pub(crate) fn mutate_document_tree(
     } else {
         None
     };
-    Some(DocumentMutation { root, target })
+    Some(DocumentMutation {
+        root,
+        target,
+        root_id: new_root,
+    })
 }
 
 pub(crate) fn context_at_root_in_doc(
@@ -2980,10 +2693,15 @@ mod tests {
         assert_eq!(first[0].html, second[0].html);
         DOCUMENT_CACHE.with(|cache| assert_eq!(cache.borrow().len(), 1));
         let path = first[0].path.clone();
-        let (mutated, target) =
-            mutate_element_html_with_target(html, true, &path, "attr", "data-k", "v").unwrap();
-        assert!(target.unwrap().contains("data-k=\"v\""));
-        assert_eq!(select_outer_htmls(&mutated, "[data-k=\"v\"]").len(), 1);
+        let mut doc = parse_document(html);
+        let root_id = doc.root_element().id();
+        let mutation =
+            mutate_document_tree(&mut doc, root_id, &path, "attr", "data-k", "v").unwrap();
+        assert!(mutation.target.unwrap().contains("data-k=\"v\""));
+        assert_eq!(
+            select_outer_htmls(&mutation.root, "[data-k=\"v\"]").len(),
+            1
+        );
         assert_eq!(select_document_outer_html_contexts(html, "#a").len(), 1);
         clear_query_cache();
         DOCUMENT_CACHE.with(|cache| assert!(cache.borrow().is_empty()));

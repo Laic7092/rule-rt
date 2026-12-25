@@ -267,14 +267,14 @@ thread_local! {
 
 struct RegisteredDoc {
     doc: scraper::Html,
-    document_root_id: NodeId,
-    wrapper_root_id: NodeId,
+    document_root_id: Option<NodeId>,
+    wrapper_root_id: Option<NodeId>,
     #[allow(dead_code)]
     version: u64,
 }
 
 impl RegisteredDoc {
-    fn root_id(&self, document_mode: bool) -> NodeId {
+    fn root_id(&self, document_mode: bool) -> Option<NodeId> {
         if document_mode {
             self.document_root_id
         } else {
@@ -289,8 +289,8 @@ thread_local! {
 
 fn register_document(html: &str) -> u32 {
     let doc = dom::parse_document(html);
-    let document_root_id = doc.root_element().id();
-    let wrapper_root_id = dom::wrapper_root_id(html, &doc);
+    let document_root_id = Some(doc.root_element().id());
+    let wrapper_root_id = Some(dom::wrapper_root_id(html, &doc));
     DOC_REGISTRY.with(|cell| {
         let mut registry = cell.borrow_mut();
         registry.push(RegisteredDoc {
@@ -936,7 +936,9 @@ fn doc_op(
             };
         };
         let root_id = entry.root_id(document_mode);
-        let element = dom::element_at_root_path(&entry.doc, root_id, &path);
+        let element = root_id.and_then(|root_id| {
+            dom::element_at_root_path(&entry.doc, root_id, &path)
+        });
         match op {
             "text" => element
                 .map(|element| dom::element_text(&element))
@@ -986,7 +988,8 @@ fn doc_op(
                     .unwrap_or_default();
                 serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
             }
-            "context" => dom::context_at_root_in_doc(&entry.doc, root_id, &path)
+            "context" => root_id
+                .and_then(|root_id| dom::context_at_root_in_doc(&entry.doc, root_id, &path))
                 .and_then(|context| serde_json::to_string(&context).ok())
                 .unwrap_or_else(|| "null".to_string()),
             "select" => {
@@ -1023,8 +1026,10 @@ fn doc_select_by(
         else {
             return "[]".to_string();
         };
-        let root_id = entry.root_id(document_mode);
-        let Some(root) = dom::element_at_root_path(&entry.doc, root_id, &path) else {
+        let Some(root) = entry
+            .root_id(document_mode)
+            .and_then(|root_id| dom::element_at_root_path(&entry.doc, root_id, &path))
+        else {
             return "[]".to_string();
         };
         let contexts = dom::select_by_in_element(root, op, key, value);
@@ -1051,53 +1056,25 @@ fn mutate_document(
         else {
             return "{\"found\":false}".to_string();
         };
-        let root_id = entry.root_id(document_mode);
-        let structural_root = path.is_empty()
-            && matches!(
-                op,
-                "remove" | "before" | "after" | "replaceWith" | "replace_with" | "wrap" | "unwrap"
-            );
-        if !structural_root {
-            let Some(mutation) = dom::mutate_document_tree(
-                &mut entry.doc,
-                root_id,
-                &path,
-                op,
-                name,
-                value,
-            ) else {
-                return "{\"found\":false}".to_string();
-            };
-            entry.version += 1;
-            return serde_json::json!({
-                "found": true,
-                "root": mutation.root,
-                "target": mutation.target,
-            })
-            .to_string();
-        }
-        let current_root = dom::element_by_id(&entry.doc, root_id)
-            .map(|element| dom::outer_html(&element))
-            .unwrap_or_default();
-        let Some((root, target)) = dom::mutate_element_html_with_target(
-            &current_root,
-            document_mode,
-            &path,
-            op,
-            name,
-            value,
-        ) else {
+        let Some(root_id) = entry.root_id(document_mode) else {
             return "{\"found\":false}".to_string();
         };
-        let new_doc = dom::parse_document(&root);
-        entry.document_root_id = new_doc.root_element().id();
-        entry.wrapper_root_id = dom::wrapper_root_id(&root, &new_doc);
-        entry.doc = new_doc;
+        let Some(mutation) =
+            dom::mutate_document_tree(&mut entry.doc, root_id, &path, op, name, value)
+        else {
+            return "{\"found\":false}".to_string();
+        };
+        if entry.document_root_id == Some(root_id) {
+            entry.document_root_id = mutation.root_id;
+        }
+        if entry.wrapper_root_id == Some(root_id) {
+            entry.wrapper_root_id = mutation.root_id;
+        }
         entry.version += 1;
         serde_json::json!({
             "found": true,
-            "root": root,
-            "target": target,
+            "root": mutation.root,
+            "target": mutation.target,
         })
         .to_string()
     })
