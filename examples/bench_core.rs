@@ -166,4 +166,30 @@ fn main() {
         let books = js_source.search("bench", 1).unwrap();
         assert_eq!(books.len(), 1);
     });
+
+    let dom_js_engine = Engine::new(Config::default().with_host(
+        HostBridge::new().with_transport(Arc::new(FixtureTransport { body: html.clone() })),
+    ))
+    .unwrap();
+    let dom_js_source = Arc::new(
+        dom_js_engine
+            .compile_json(
+                r#"{
+                    "bookSourceName": "bench-js-dom",
+                    "bookSourceUrl": "http://bench.test",
+                    "searchUrl": "/search?q={{key}}&page={{page}}",
+                    "ruleSearch": {
+                        "bookList": "body",
+                        "name": "@js:String(result.select('div.book').size())",
+                        "bookUrl": "a.name@href"
+                    }
+                }"#,
+            )
+            .unwrap(),
+    );
+    assert_eq!(dom_js_source.search("bench", 1).unwrap()[0].name, "80");
+    measure("search_js_dom_query_80_books", iterations / 5 + 1, || {
+        let books = dom_js_source.search("bench", 1).unwrap();
+        assert_eq!(books.len(), 1);
+    });
 }

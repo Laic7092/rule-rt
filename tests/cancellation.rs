@@ -418,3 +418,23 @@ fn cancel_task_clears_only_that_tasks_pending_requests() {
     let books = keep_task.wait().unwrap();
     assert_eq!(books[0].name, "Kept");
 }
+
+#[test]
+fn task_scope_converts_worker_panics_to_host_errors_and_cancels_scope() {
+    let scope = TaskScope::new(2);
+    let token = scope.token();
+    let error = scope
+        .map((0..8).collect::<Vec<_>>(), |item, _| {
+            if item == 2 {
+                panic!("boom");
+            }
+            Ok(item)
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::Host(_)), "{error:?}");
+    assert!(token.is_cancelled());
+    assert!(matches!(
+        scope.map(vec![1], |item, _| Ok(item)),
+        Err(Error::Cancelled)
+    ));
+}

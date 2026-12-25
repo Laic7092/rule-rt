@@ -167,9 +167,12 @@
   function JsElement(html, context) {
     this.__html = String(html == null ? '' : html);
     this.__ctx = context || null;
+    this.__ctxFull = false;
+    this.__ctxVersion = undefined;
     this.__isDocument = false;
     this.__owner = this;
     this.__path = [];
+    this.__version = 0;
   }
   JsElement.prototype.__isElement = true;
   function contextsToElements(contexts, owner, prefix) {
@@ -183,6 +186,33 @@
     }
     return new JsElements(out);
   }
+  JsElement.prototype.__loadContext = function () {
+    var ctx = this.__ctx;
+    if (!ctx) return null;
+    var owner = this.__owner || this;
+    var version = owner.__version || 0;
+    if (this.__ctxFull && this.__ctxVersion === version) return ctx;
+    if (typeof N.contextAtPath === 'function') {
+      var parsed = parseJson(
+        N.contextAtPath(
+          String(owner.__html),
+          !!owner.__isDocument,
+          JSON.stringify(this.__path || [])
+        ),
+        null
+      );
+      if (parsed) {
+        this.__ctx = parsed;
+        if (parsed.html != null) this.__html = String(parsed.html);
+        this.__ctxFull = true;
+        this.__ctxVersion = version;
+        return parsed;
+      }
+    }
+    this.__ctxFull = true;
+    this.__ctxVersion = version;
+    return ctx;
+  };
   JsElement.prototype.select = function (selector) {
     var contexts = parseJson(
       N[this.__isDocument ? 'selectDocumentContext' : 'selectContext'](
@@ -238,6 +268,8 @@
         );
         if (updated != null) this.__html = String(updated);
       }
+      owner.__version = (owner.__version || 0) + 1;
+      this.__ctxFull = false;
       return true;
     }
     if (packed) return false;
@@ -266,6 +298,8 @@
       );
       if (updated != null) this.__html = String(updated);
     }
+    owner.__version = (owner.__version || 0) + 1;
+    this.__ctxFull = false;
     return true;
   };
   JsElement.prototype.text = function (text) {
@@ -396,7 +430,7 @@
     return !!N.hasClass(this.__html, String(cls));
   };
   JsElement.prototype.parent = function () {
-    var ctx = this.__ctx;
+    var ctx = this.__loadContext();
     if (!ctx || !ctx.parent) return null;
     var ancestors = ctx.ancestors || [];
     var parentCtx = {
@@ -416,7 +450,8 @@
   };
   JsElement.prototype.parents = function () {
     var out = [];
-    var ancestors = (this.__ctx && this.__ctx.ancestors) || [];
+    var ctx = this.__loadContext();
+    var ancestors = (ctx && ctx.ancestors) || [];
     var owner = this.__owner || this;
     var basePath = (this.__path || []).slice(0, -1);
     for (var i = 0; i < ancestors.length; i++) {
@@ -432,7 +467,7 @@
     return new JsElements(out);
   };
   JsElement.prototype.__siblingAt = function (i) {
-    var ctx = this.__ctx;
+    var ctx = this.__loadContext();
     if (!ctx || !ctx.siblings || i == null || i < 0 || i >= ctx.siblings.length) return null;
     var el = new JsElement(ctx.siblings[i], {
       html: ctx.siblings[i],
@@ -450,24 +485,24 @@
     return el;
   };
   JsElement.prototype.__sibling = function (offset) {
-    var ctx = this.__ctx;
+    var ctx = this.__loadContext();
     if (!ctx || ctx.index == null) return null;
     return this.__siblingAt(ctx.index + offset);
   };
   JsElement.prototype.previousElementSibling = function () { return this.__sibling(-1); };
   JsElement.prototype.nextElementSibling = function () { return this.__sibling(1); };
   JsElement.prototype.firstElementSibling = function () {
-    var ctx = this.__ctx;
+    var ctx = this.__loadContext();
     if (!ctx || !ctx.siblings || !ctx.siblings.length) return null;
     return this.__siblingAt(0);
   };
   JsElement.prototype.lastElementSibling = function () {
-    var ctx = this.__ctx;
+    var ctx = this.__loadContext();
     if (!ctx || !ctx.siblings || !ctx.siblings.length) return null;
     return this.__siblingAt(ctx.siblings.length - 1);
   };
   JsElement.prototype.siblingElements = function () {
-    var ctx = this.__ctx;
+    var ctx = this.__loadContext();
     var out = [];
     if (!ctx || !ctx.siblings) return new JsElements(out);
     for (var i = 0; i < ctx.siblings.length; i++) {

@@ -848,6 +848,26 @@ fn js_dom_bound_children_siblings_writes_are_visible_to_later_reads() {
 }
 
 #[test]
+fn js_dom_lazy_traversal_refreshes_after_mutation() {
+    let html = r#"<html><body><div id="wrap"><a id="a">A</a><b id="b">B</b></div></body></html>"#;
+    let js = r#"
+        var doc = org.jsoup.Jsoup.parse(result);
+        var b = doc.selectFirst('#b');
+        var before = b.previousElementSibling().attr('data-k');
+        doc.selectFirst('#a').attr('data-k', 'updated');
+        var after = b.previousElementSibling().attr('data-k');
+        var parentChildren = b.parent().children().size();
+        [before, after, parentChildren].join('|');
+    "#;
+    let rule = format!(
+        r#""name": {}"#,
+        serde_json::to_string(&format!("@js:{js}")).expect("js rule")
+    );
+    let book = search(html, &rule);
+    assert_eq!(book.name, "|updated|2");
+}
+
+#[test]
 fn rule_splitting_keeps_balanced_values_templates_and_put_order() {
     let html = r#"<html><body><div id="root"><p data-k="a&&b">one</p><p data-k="x">two</p><span>three</span></div></body></html>"#;
     let rules = r##"

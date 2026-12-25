@@ -1,5 +1,7 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -43,6 +45,35 @@ pub struct RulePlan {
     pub issues: Vec<RuleIssue>,
     pub capabilities: BTreeSet<Capability>,
     pub puts: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy)]
+enum BodyRef<'a> {
+    Html(&'a Html),
+    Json(&'a Value),
+    Text(&'a str),
+}
+
+impl<'a> BodyRef<'a> {
+    fn from_parsed(body: &'a ParsedBody) -> Self {
+        match body {
+            ParsedBody::Html(doc) => Self::Html(doc),
+            ParsedBody::Json(value) => Self::Json(value),
+            ParsedBody::Text(text) => Self::Text(text),
+        }
+    }
+
+    fn is_html(self) -> bool {
+        matches!(self, Self::Html(_))
+    }
+
+    fn item(self) -> Item<'a> {
+        match self {
+            Self::Html(doc) => Item::Element(doc.root_element()),
+            Self::Json(value) => Item::Json(value),
+            Self::Text(text) => Item::Text(Cow::Borrowed(text)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +138,47 @@ pub struct RegexReplace {
     pub compiled: Option<Regex>,
     pub negative_lookahead: Option<Regex>,
     pub last_occurrence: Option<Regex>,
+}
+
+const MAX_COMPILED_RULE_CACHE_ENTRIES: usize = 256;
+const MAX_COMPILED_RULE_CACHE_BYTES: usize = 512 * 1024;
+
+thread_local! {
+    static COMPILED_RULE_CACHE: RefCell<Vec<(String, Rc<RulePlan>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Compile a rule once per evaluation thread and reuse it for repeated JS
+/// helper calls such as `java.getString` / `java.getElements`.
+pub(crate) fn with_compiled_rule<R>(rule: &str, f: impl FnOnce(&RulePlan) -> R) -> R {
+    let cached = COMPILED_RULE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let index = cache.iter().position(|(key, _)| key == rule)?;
+        let item = cache.remove(index);
+        let plan = Rc::clone(&item.1);
+        cache.insert(0, item);
+        Some(plan)
+    });
+    if let Some(plan) = cached {
+        return f(&plan);
+    }
+    let plan = Rc::new(RulePlan::compile(rule));
+    if rule.len() <= MAX_COMPILED_RULE_CACHE_BYTES {
+        COMPILED_RULE_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let mut total_keys: usize = cache.iter().map(|(key, _)| key.len()).sum();
+            while !cache.is_empty()
+                && (cache.len() >= MAX_COMPILED_RULE_CACHE_ENTRIES
+                    || total_keys.saturating_add(rule.len()) > MAX_COMPILED_RULE_CACHE_BYTES)
+            {
+                if let Some((key, _)) = cache.pop() {
+                    total_keys = total_keys.saturating_sub(key.len());
+                }
+            }
+            cache.insert(0, (rule.to_string(), Rc::clone(&plan)));
+        });
+    }
+    f(&plan)
 }
 
 impl RulePlan {
@@ -313,6 +385,42 @@ impl RulePlan {
         base_url: &str,
         vars: &HashMap<String, String>,
     ) -> Result<Vec<Item<'a>>> {
+        self.select_list_body(BodyRef::from_parsed(body), base_url, vars)
+    }
+
+    pub(crate) fn select_list_html<'a>(
+        &self,
+        document: &'a Html,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<Vec<Item<'a>>> {
+        self.select_list_body(BodyRef::Html(document), base_url, vars)
+    }
+
+    pub(crate) fn select_list_json<'a>(
+        &self,
+        value: &'a Value,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<Vec<Item<'a>>> {
+        self.select_list_body(BodyRef::Json(value), base_url, vars)
+    }
+
+    pub(crate) fn select_list_text<'a>(
+        &self,
+        text: &'a str,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<Vec<Item<'a>>> {
+        self.select_list_body(BodyRef::Text(text), base_url, vars)
+    }
+
+    fn select_list_body<'a>(
+        &self,
+        body: BodyRef<'a>,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<Vec<Item<'a>>> {
         match &self.expr {
             Expr::Empty => Ok(Vec::new()),
             Expr::Leaf(leaf) => select_leaf_list(leaf, body, base_url, vars),
@@ -322,7 +430,7 @@ impl RulePlan {
             Expr::Chain { op, parts } => match op {
                 ChainOp::Or => {
                     for part in parts {
-                        let items = part.select_list(body, base_url, vars)?;
+                        let items = part.select_list_body(body, base_url, vars)?;
                         if !items.is_empty() {
                             return Ok(items);
                         }
@@ -332,14 +440,14 @@ impl RulePlan {
                 ChainOp::And => {
                     let mut out = Vec::new();
                     for part in parts {
-                        out.extend(part.select_list(body, base_url, vars)?);
+                        out.extend(part.select_list_body(body, base_url, vars)?);
                     }
                     Ok(out)
                 }
                 ChainOp::Zip => {
                     let mut lists: Vec<Vec<Item<'a>>> = Vec::new();
                     for part in parts {
-                        lists.push(part.select_list(body, base_url, vars)?);
+                        lists.push(part.select_list_body(body, base_url, vars)?);
                     }
                     let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
                     let mut zipped = Vec::new();
@@ -708,7 +816,7 @@ fn list_css_steps(css: &CssRule) -> Vec<CssSelector> {
 
 fn select_leaf_list<'a>(
     leaf: &Leaf,
-    body: &'a ParsedBody,
+    body: BodyRef<'a>,
     _base_url: &str,
     _vars: &HashMap<String, String>,
 ) -> Result<Vec<Item<'a>>> {
@@ -720,9 +828,9 @@ fn select_leaf_list<'a>(
         }),
         Leaf::Regex { pattern } => {
             let source = match body {
-                ParsedBody::Html(doc) => dom::serialize_document(doc),
-                ParsedBody::Json(value) => value.to_string(),
-                ParsedBody::Text(text) => text.clone(),
+                BodyRef::Html(doc) => dom::serialize_document(doc),
+                BodyRef::Json(value) => value.to_string(),
+                BodyRef::Text(text) => text.to_string(),
             };
             let normalized = normalize_regex_pattern(pattern);
             let Ok(regex) = Regex::new(&normalized) else {
@@ -747,7 +855,7 @@ fn select_leaf_list<'a>(
                 .collect())
         }
         Leaf::Css(css) => match body {
-            ParsedBody::Html(doc) => {
+            BodyRef::Html(doc) => {
                 let steps = list_css_steps(css);
                 if steps.is_empty() {
                     return Ok(Vec::new());
@@ -758,8 +866,8 @@ fn select_leaf_list<'a>(
             _ => Ok(Vec::new()),
         },
         Leaf::Flexible { css, json } => match body {
-            ParsedBody::Json(value) => json_rule_list(value, json),
-            ParsedBody::Html(doc) => match css {
+            BodyRef::Json(value) => json_rule_list(value, json),
+            BodyRef::Html(doc) => match css {
                 Ok(css) => {
                     let steps = list_css_steps(css);
                     if steps.is_empty() {
@@ -773,20 +881,20 @@ fn select_leaf_list<'a>(
                     reason: reason.clone(),
                 }),
             },
-            ParsedBody::Text(_) => Ok(Vec::new()),
+            BodyRef::Text(_) => Ok(Vec::new()),
         },
         Leaf::Json { path } => match body {
-            ParsedBody::Json(value) => json_rule_list(value, path),
+            BodyRef::Json(value) => json_rule_list(value, path),
             _ => Ok(Vec::new()),
         },
         Leaf::DirectKey(key) => match body {
-            ParsedBody::Json(Value::Object(map)) => Ok(match map.get(key) {
+            BodyRef::Json(Value::Object(map)) => Ok(match map.get(key) {
                 Some(Value::Array(items)) => items.iter().map(Item::Json).collect(),
                 Some(item) => vec![Item::Json(item)],
                 None => Vec::new(),
             }),
-            ParsedBody::Json(_) => Ok(Vec::new()),
-            ParsedBody::Html(doc) => {
+            BodyRef::Json(_) => Ok(Vec::new()),
+            BodyRef::Html(doc) => {
                 let Ok(css) = parse_css_rule(key) else {
                     return Ok(Vec::new());
                 };
@@ -802,7 +910,7 @@ fn select_leaf_list<'a>(
             _ => Ok(Vec::new()),
         },
         Leaf::XPath { path, extractor } => match body {
-            ParsedBody::Html(doc) => {
+            BodyRef::Html(doc) => {
                 let html = dom::serialize_document(doc);
                 let full = match extractor {
                     Some(ext) if ext.starts_with('@') => format!("{path}{ext}"),
@@ -1079,18 +1187,16 @@ fn plan_is_dom_selector(plan: &RulePlan) -> bool {
 fn eval_js_list<'a>(
     prefix: Option<&RulePlan>,
     script: &str,
-    body: &'a ParsedBody,
+    body: BodyRef<'a>,
     base_url: &str,
     vars: &HashMap<String, String>,
 ) -> Result<Vec<Item<'a>>> {
     let input = if let Some(prefix) = prefix {
-        let items = prefix.select_list(body, base_url, vars)?;
+        let items = prefix.select_list_body(body, base_url, vars)?;
         let has_dom_elements = items
             .iter()
             .any(|item| matches!(item, Item::Element(_) | Item::Markup(_)))
-            || (items.is_empty()
-                && matches!(body, ParsedBody::Html(_))
-                && plan_is_dom_selector(prefix));
+            || (items.is_empty() && body.is_html() && plan_is_dom_selector(prefix));
         let rendered = items
             .iter()
             .map(|item| match item {
@@ -1112,17 +1218,13 @@ fn eval_js_list<'a>(
         }
     } else {
         match body {
-            ParsedBody::Html(doc) => JsInput::Text(dom::outer_html(&doc.root_element())),
-            ParsedBody::Json(value) => JsInput::Json(value.clone()),
-            ParsedBody::Text(text) => JsInput::Text(text.clone()),
+            BodyRef::Html(doc) => JsInput::Text(dom::outer_html(&doc.root_element())),
+            BodyRef::Json(value) => JsInput::Json(value.clone()),
+            BodyRef::Text(text) => JsInput::Text(text.to_string()),
         }
     };
     let rendered_script = if script.contains("{{") || script.contains("@get:") {
-        let template_item = match body {
-            ParsedBody::Html(doc) => Item::Element(doc.root_element()),
-            ParsedBody::Json(value) => Item::Json(value),
-            ParsedBody::Text(text) => Item::Text(Cow::Borrowed(text.as_str())),
-        };
+        let template_item = body.item();
         eval_template(script, &template_item, base_url, vars)?
     } else {
         script.to_string()

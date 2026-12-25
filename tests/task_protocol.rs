@@ -786,3 +786,27 @@ fn concurrent_task_handles_complete_on_shared_broker_without_context_leak() {
     }
     assert!(broker.next_request().is_none());
 }
+
+#[test]
+fn task_wait_cleans_leftover_requests_when_worker_returns_error() {
+    let broker = Arc::new(TaskBroker::new());
+    let broker_for_task = broker.clone();
+    let task = TaskHandle::spawn(broker.clone(), move || {
+        use rule_rt::{BrowserBroker, BrowserHandshakeRequest};
+        broker_for_task.submit(BrowserHandshakeRequest {
+            request_id: "leftover-browser".to_string(),
+            request: rule_rt::BrowserRequest::default(),
+        })?;
+        Err::<(), _>(rule_rt::Error::Host("expected failure".to_string()))
+    })
+    .unwrap();
+    let request = broker.next_request_timeout(Duration::from_secs(1));
+    assert!(matches!(request, Some(TaskRequest::Browser { .. })));
+    assert!(
+        broker.is_active("leftover-browser"),
+        "request must still be tracked until the task finishes"
+    );
+    assert!(task.wait().is_err());
+    assert!(!broker.is_active("leftover-browser"));
+    assert!(broker.next_request().is_none());
+}

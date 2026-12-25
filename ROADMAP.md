@@ -53,8 +53,11 @@ Execution checklist: [`docs/compat-plan.md`](docs/compat-plan.md).
 - Response limits across HTTP, browser, `data:`, compression; cancellable
   chunked reads; total request timeout budgets; bounded rate-limiter registry;
   cookie domain/path/secure matching.
-- JS DOM mutation target capture; per-evaluation DOM read cache; shared
-  content/media pipeline helpers.
+- JS DOM mutation target capture; per-evaluation DOM read cache; lazy element
+  traversal contexts; shared content/media pipeline helpers.
+- Bounded compiled-selector and compiled-rule caches; JS helper body parsing
+  reuses the per-evaluation document cache; `TaskScope` converts worker panics
+  to host errors and `TaskHandle::wait` cleans leftover broker requests.
 - Lazy-loaded `CryptoJS` and Java/Jsoup/OkHttp shim layers: simple rule scripts
   no longer parse the full 60 KB crypto and Java compatibility bundles on every
   evaluation; all globals remain transparently available on first access.

@@ -289,8 +289,15 @@ downloads it:
 - The JS DOM bridge caches parsed read-only documents per evaluation thread
   (bounded by entry count and input bytes, cleared when the evaluation exits),
   and captures the changed element during mutation serialization so repeated
-  selectors/attribute reads do not reparse the whole HTML string. Mutating
-  operations that change tree shape still fall back to path lookup.
+  selectors/attribute reads do not reparse the whole HTML string. Selection
+  results carry only the element HTML and path; parent/ancestor/sibling
+  contexts are materialized on demand via the owning document path, avoiding
+  eager sibling serialization for large result lists. Mutations bump the owner
+  version so cached traversal contexts refresh lazily. Mutating operations that
+  change tree shape still fall back to path lookup.
+- Compiled CSS selectors and rule plans are reused through bounded per-thread
+  caches. `java.getString`/`java.getElements` parse HTML through the evaluation
+  document cache instead of reparsing the same content per helper call.
 - QuickJS loads the bundled `CryptoJS` and the Java/Jsoup/OkHttp compatibility
   layer lazily through global getters on first access. Globals such as `java`,
   `org`, `source`, `book`, `cookie`, `cache` and `CryptoJS` have the same API,

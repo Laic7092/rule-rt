@@ -100,7 +100,11 @@ impl TaskScope {
                     let Some(item) = item else {
                         continue;
                     };
-                    match f(item, &task_token) {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        f(item, &task_token)
+                    }))
+                    .unwrap_or_else(|_| Err(Error::Host("task scope worker panicked".to_string())));
+                    match outcome {
                         Ok(value) => {
                             *results[index]
                                 .lock()
@@ -760,13 +764,14 @@ impl<T: Send + 'static> TaskHandle<T> {
             .join
             .take()
             .ok_or_else(|| Error::Host("task already joined".to_string()))?;
-        match join.join() {
+        let result = match join.join() {
             Ok(result) => result,
-            Err(_) => {
-                self.broker.cancel_task(&self.task_id);
-                Err(Error::Host("task worker panicked".to_string()))
-            }
-        }
+            Err(_) => Err(Error::Host("task worker panicked".to_string())),
+        };
+        // A finished worker can no longer consume pending/active requests;
+        // clean up any leftovers even when it returned an ordinary error.
+        self.broker.cancel_task(&self.task_id);
+        result
     }
 }
 

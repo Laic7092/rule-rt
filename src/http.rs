@@ -14,10 +14,12 @@ use reqwest::redirect::Policy;
 use crate::error::{Error, Result};
 use crate::event::{EngineEvent, SharedEventSink};
 use crate::host::{HostBridge, HttpRequest, HttpTransport};
+#[cfg(feature = "http")]
+use crate::net_core::MAX_REDIRECTS;
 use crate::net_core::{
     body_too_large_message, decode_body, effective_timeout, ensure_xml_declaration,
     exceeds_body_limit, has_header, insert_cookie_if_absent, is_retryable_status,
-    merge_header_layers, remaining_timeout_budget, resolve_retry_count, retry_delay, MAX_REDIRECTS,
+    merge_header_layers, remaining_timeout_budget, resolve_retry_count, retry_delay,
 };
 #[cfg(feature = "http")]
 use crate::net_core::{

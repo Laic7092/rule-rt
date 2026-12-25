@@ -15,12 +15,12 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::cancel::CancelToken;
-use crate::dom::{self, Item, ParsedBody};
+use crate::dom::{self, Item};
 use crate::error::{Error, Result};
 use crate::host::{BrowserRequest, HostBridge};
 use crate::http::HttpSession;
-use crate::pipeline::{body_root_item as body_item, item_to_text};
-use crate::rule::RulePlan;
+use crate::pipeline::item_to_text;
+use crate::rule::{with_compiled_rule, RulePlan};
 use crate::spec::{Book, BookSource, Chapter, RssArticle};
 use crate::store::{SharedCacheStore, SharedVariableStore};
 
@@ -991,6 +991,21 @@ fn install_host(ctx: &Ctx<'_>, state: Option<&RuntimeState>, deadline: JsDeadlin
         .map_err(js_err)?;
     native
         .set(
+            "contextAtPath",
+            Function::new(
+                ctx.clone(),
+                |html: String, document_mode: bool, path: String| -> String {
+                    let path: Vec<usize> = serde_json::from_str(&path).unwrap_or_default();
+                    dom::element_context_at_path(&html, document_mode, &path)
+                        .and_then(|context| serde_json::to_string(&context).ok())
+                        .unwrap_or_else(|| "null".to_string())
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
             "documentHtml",
             Function::new(ctx.clone(), |html: String| -> String {
                 dom::document_outer_html(&html)
@@ -1889,14 +1904,56 @@ fn get_string_from_html(rule: &str, html: &str) -> Option<String> {
     get_string_from_html_in(rule, html, &content)
 }
 
+enum CachedBody {
+    Html(std::rc::Rc<scraper::Html>),
+    Json(serde_json::Value),
+    Text,
+}
+
+impl CachedBody {
+    fn parse(html: &str) -> Self {
+        let trimmed = html.trim_start_matches('\u{feff}').trim();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                return Self::Json(value);
+            }
+            return Self::Text;
+        }
+        Self::Html(dom::cached_document(html))
+    }
+
+    fn item<'a>(&'a self, raw: &'a str) -> Item<'a> {
+        match self {
+            Self::Html(doc) => Item::Element(doc.root_element()),
+            Self::Json(value) => Item::Json(value),
+            Self::Text => Item::Text(std::borrow::Cow::Borrowed(raw)),
+        }
+    }
+
+    fn select_list<'a>(
+        &'a self,
+        plan: &RulePlan,
+        raw: &'a str,
+        base_url: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<Vec<Item<'a>>> {
+        match self {
+            Self::Html(doc) => plan.select_list_html(doc, base_url, vars),
+            Self::Json(value) => plan.select_list_json(value, base_url, vars),
+            Self::Text => plan.select_list_text(raw, base_url, vars),
+        }
+    }
+}
+
 fn get_string_from_html_in(rule: &str, html: &str, content: &ContentScope) -> Option<String> {
-    let body = ParsedBody::parse(html);
-    let item = body_item(&body);
-    let plan = RulePlan::compile(rule);
-    let _scope = content_scope(html, &content.base_url, &content.vars);
-    plan.eval_string(&item, &content.base_url, &content.vars)
-        .ok()
-        .flatten()
+    let body = CachedBody::parse(html);
+    let item = body.item(html);
+    with_compiled_rule(rule, |plan| {
+        let _scope = content_scope(html, &content.base_url, &content.vars);
+        plan.eval_string(&item, &content.base_url, &content.vars)
+            .ok()
+            .flatten()
+    })
 }
 
 fn get_string_list_from_content(rule: &str) -> Result<Vec<String>> {
@@ -1914,23 +1971,25 @@ fn get_string_list_from_html_in(
     html: &str,
     content: &ContentScope,
 ) -> Result<Vec<String>> {
-    let body = ParsedBody::parse(html);
-    let plan = RulePlan::compile(rule);
-    if let Some(value) = plan.eval_string(&body_item(&body), &content.base_url, &content.vars)? {
-        if !value.trim().is_empty() {
-            return Ok(value
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect());
+    let body = CachedBody::parse(html);
+    let item = body.item(html);
+    with_compiled_rule(rule, |plan| {
+        if let Some(value) = plan.eval_string(&item, &content.base_url, &content.vars)? {
+            if !value.trim().is_empty() {
+                return Ok(value
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect());
+            }
         }
-    }
-    let items = plan.select_list(&body, &content.base_url, &content.vars)?;
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(items.iter().filter_map(item_to_text).collect())
+        let items = body.select_list(plan, html, &content.base_url, &content.vars)?;
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(items.iter().filter_map(item_to_text).collect())
+    })
 }
 
 fn get_elements_from_content(rule: &str) -> Result<Vec<String>> {
@@ -1948,19 +2007,20 @@ fn get_elements_from_html_in(
     html: &str,
     content: &ContentScope,
 ) -> Result<Vec<String>> {
-    let body = ParsedBody::parse(html);
-    let plan = RulePlan::compile(rule);
-    let items = plan.select_list(&body, &content.base_url, &content.vars)?;
-    Ok(items
-        .iter()
-        .map(|item| match item {
-            Item::Element(element) => dom::outer_html(element),
-            Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
-            Item::Json(value) => value.to_string(),
-            Item::OwnedJson(value) => value.to_string(),
-        })
-        .filter(|value| !value.trim().is_empty())
-        .collect())
+    let body = CachedBody::parse(html);
+    with_compiled_rule(rule, |plan| {
+        let items = body.select_list(plan, html, &content.base_url, &content.vars)?;
+        Ok(items
+            .iter()
+            .map(|item| match item {
+                Item::Element(element) => dom::outer_html(element),
+                Item::Markup(markup) | Item::Text(markup) => markup.to_string(),
+                Item::Json(value) => value.to_string(),
+                Item::OwnedJson(value) => value.to_string(),
+            })
+            .filter(|value| !value.trim().is_empty())
+            .collect())
+    })
 }
 
 fn hmac_bytes(alg: &str, key: &[u8], message: &[u8]) -> Vec<u8> {

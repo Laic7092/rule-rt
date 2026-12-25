@@ -33,9 +33,14 @@ pub(crate) fn parse_fragment(input: &str) -> Html {
 
 const MAX_CACHE_ENTRIES: usize = 8;
 const MAX_CACHE_KEY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SELECTOR_CACHE_ENTRIES: usize = 256;
+const MAX_SELECTOR_KEY_BYTES: usize = 256 * 1024;
+
+type CachedSelector = Result<Arc<Selector>, String>;
 
 thread_local! {
     static DOCUMENT_CACHE: RefCell<Vec<(String, Rc<Html>)>> = const { RefCell::new(Vec::new()) };
+    static SELECTOR_CACHE: RefCell<Vec<(String, CachedSelector)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Run a reader against a parsed document cached for the current evaluation
@@ -43,7 +48,7 @@ thread_local! {
 /// and key bytes. Mutation/serialization paths still parse their own document
 /// copies, but repeated selector and element reads on the same `__html` value
 /// avoid reparsing it with html5ever.
-fn cached_document(input: &str) -> Rc<Html> {
+pub(crate) fn cached_document(input: &str) -> Rc<Html> {
     let cached = DOCUMENT_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         let index = cache.iter().position(|(key, _)| key == input)?;
@@ -81,6 +86,39 @@ fn with_document<R>(input: &str, f: impl FnOnce(&Html) -> R) -> R {
 
 pub(crate) fn clear_query_cache() {
     DOCUMENT_CACHE.with(|cell| cell.borrow_mut().clear());
+}
+
+fn cached_selector(input: &str) -> Result<Arc<Selector>, String> {
+    let cached = SELECTOR_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let index = cache.iter().position(|(key, _)| key == input)?;
+        let item = cache.remove(index);
+        let result = item.1.clone();
+        cache.insert(0, item);
+        Some(result)
+    });
+    if let Some(result) = cached {
+        return result;
+    }
+    let result = Selector::parse(input)
+        .map(Arc::new)
+        .map_err(|error| format!("{error:?}"));
+    if input.len() <= MAX_SELECTOR_KEY_BYTES {
+        SELECTOR_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let mut total_keys: usize = cache.iter().map(|(key, _)| key.len()).sum();
+            while !cache.is_empty()
+                && (cache.len() >= MAX_SELECTOR_CACHE_ENTRIES
+                    || total_keys.saturating_add(input.len()) > MAX_SELECTOR_KEY_BYTES)
+            {
+                if let Some((key, _)) = cache.pop() {
+                    total_keys = total_keys.saturating_sub(key.len());
+                }
+            }
+            cache.insert(0, (input.to_string(), result.clone()));
+        });
+    }
+    result
 }
 
 impl ParsedBody {
@@ -277,9 +315,10 @@ impl CssSelector {
             None
         } else {
             let rewritten = rewrite_attribute_selectors(&rewrite_class_selectors(trimmed));
-            Some(Arc::new(Selector::parse(&rewritten).map_err(|error| {
-                format!("invalid CSS selector `{trimmed}`: {error:?}")
-            })?))
+            Some(
+                cached_selector(&rewritten)
+                    .map_err(|error| format!("invalid CSS selector `{trimmed}`: {error}"))?,
+            )
         };
 
         Ok(Self {
@@ -480,9 +519,10 @@ fn extract_inline_filters(input: &str) -> Result<(String, Vec<InlineFilter>), St
         let selector = if prefix.is_empty() {
             None
         } else {
-            Some(Arc::new(Selector::parse(&prefix).map_err(|error| {
-                format!("invalid CSS selector `{prefix}`: {error:?}")
-            })?))
+            Some(
+                cached_selector(&prefix)
+                    .map_err(|error| format!("invalid CSS selector `{prefix}`: {error}"))?,
+            )
         };
         let filter = match found.kind {
             InlineFilterKind::Contains(text) => Filter::Contains(text),
@@ -1095,11 +1135,17 @@ pub fn select_outer_htmls(html: &str, selector: &str) -> Vec<String> {
 #[derive(Debug, Clone, Serialize)]
 pub struct SelectedContext {
     pub html: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ancestors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prev: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub siblings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     pub path: Vec<usize>,
 }
@@ -1130,6 +1176,19 @@ fn is_descendant_or_self(el: ElementRef<'_>, root: ElementRef<'_>) -> bool {
             Some(parent) => current = parent,
             None => return false,
         }
+    }
+}
+
+fn light_context_for_element(el: ElementRef<'_>, root: ElementRef<'_>) -> SelectedContext {
+    SelectedContext {
+        html: outer_html(&el),
+        parent: None,
+        ancestors: Vec::new(),
+        prev: None,
+        next: None,
+        siblings: Vec::new(),
+        index: None,
+        path: path_from_root(el, root).unwrap_or_default(),
     }
 }
 
@@ -1194,7 +1253,7 @@ pub fn select_outer_html_contexts(html: &str, selector: &str) -> Vec<SelectedCon
         selected_elements(doc, &css)
             .into_iter()
             .filter(|el| is_descendant_or_self(*el, root))
-            .map(|el| context_for_element(el, root))
+            .map(|el| light_context_for_element(el, root))
             .collect()
     })
 }
@@ -1207,7 +1266,7 @@ pub fn select_document_outer_html_contexts(html: &str, selector: &str) -> Vec<Se
         let root = doc.root_element();
         selected_elements(doc, &css)
             .into_iter()
-            .map(|el| context_for_element(el, root))
+            .map(|el| light_context_for_element(el, root))
             .collect()
     })
 }
@@ -1371,7 +1430,7 @@ pub fn html_node_children_contexts(html: &str) -> Vec<SelectedContext> {
         let root = wrapper_element(html, doc);
         root.children()
             .filter_map(ElementRef::wrap)
-            .map(|child| context_for_element(child, root))
+            .map(|child| light_context_for_element(child, root))
             .collect()
     })
 }
@@ -1379,7 +1438,7 @@ pub fn html_node_children_contexts(html: &str) -> Vec<SelectedContext> {
 fn matching_contexts<'a>(root: ElementRef<'a>, matches: &[ElementRef<'a>]) -> Vec<SelectedContext> {
     matches
         .iter()
-        .map(|element| context_for_element(*element, root))
+        .map(|element| light_context_for_element(*element, root))
         .collect()
 }
 
@@ -2169,6 +2228,29 @@ pub fn outer_html_at_path(root_html: &str, document_mode: bool, path: &[usize]) 
     })
 }
 
+/// Load the parent/ancestor/sibling context for one element path on demand.
+pub fn element_context_at_path(
+    root_html: &str,
+    document_mode: bool,
+    path: &[usize],
+) -> Option<SelectedContext> {
+    with_document(root_html, |doc| {
+        let root = if document_mode {
+            doc.root_element()
+        } else {
+            wrapper_element(root_html, doc)
+        };
+        let mut current = root;
+        for index in path {
+            current = current
+                .children()
+                .filter_map(ElementRef::wrap)
+                .nth(*index)?;
+        }
+        Some(context_for_element(current, root))
+    })
+}
+
 pub fn extract_element(el: &ElementRef<'_>, extractor: &str) -> Option<String> {
     let extractor = extractor.trim();
     if extractor.is_empty() {
@@ -2600,6 +2682,30 @@ pub fn value_to_string(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_contexts_load_full_traversal_only_on_demand() {
+        let html = r#"<html><body><p id="row"><span id="a">A</span><span id="b">B</span></p></body></html>"#;
+        let selected = select_document_outer_html_contexts(html, "#b");
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].parent.is_none());
+        assert!(selected[0].siblings.is_empty());
+        let full = element_context_at_path(html, true, &selected[0].path).unwrap();
+        assert_eq!(
+            full.parent.as_deref(),
+            Some("<p id=\"row\"><span id=\"a\">A</span><span id=\"b\">B</span></p>")
+        );
+        assert_eq!(full.prev.as_deref(), Some("<span id=\"a\">A</span>"));
+        assert_eq!(full.index, Some(1));
+        assert_eq!(full.siblings.len(), 2);
+    }
+
+    #[test]
+    fn selector_cache_returns_identical_compiled_selector() {
+        let first = cached_selector("#cached-selector-test").unwrap();
+        let second = cached_selector("#cached-selector-test").unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
 
     #[test]
     fn query_cache_reuses_parsed_documents_and_clears_after_evaluation() {
