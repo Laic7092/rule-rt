@@ -165,11 +165,12 @@
   SymmetricCrypto.prototype.setIv = function (iv) { this.__iv = iv; return this; };
 
   function JsElement(html, context, docId) {
-    this.__html = String(html == null ? '' : html);
+    this.__htmlRaw = (html === null || html === undefined) ? null : String(html);
+    this.__htmlVersion = this.__htmlRaw === null ? undefined : 0;
     this.__docId = (docId === undefined || docId === null) ? null : Number(docId);
-    if (this.__docId === null && typeof N.registerDoc === 'function') {
+    if (this.__docId === null && this.__htmlRaw !== null && typeof N.registerDoc === 'function') {
       try {
-        var registered = Number(N.registerDoc(this.__html));
+        var registered = Number(N.registerDoc(this.__htmlRaw));
         if (registered > 0) this.__docId = registered;
       } catch (e) {}
     }
@@ -181,6 +182,27 @@
     this.__path = [];
     this.__version = 0;
   }
+  Object.defineProperty(JsElement.prototype, '__html', {
+    configurable: true,
+    get: function () {
+      var owner = this.__owner || this;
+      var version = owner.__version || 0;
+      if (this.__htmlRaw === null || this.__htmlVersion !== version) {
+        if (this.__hasDoc()) {
+          var value = this.__docOp(this.__isDocument ? 'documentHtml' : 'outerHtml');
+          this.__htmlRaw = value == null ? '' : String(value);
+          this.__htmlVersion = version;
+        } else if (this.__htmlRaw === null) {
+          this.__htmlRaw = '';
+        }
+      }
+      return this.__htmlRaw;
+    },
+    set: function (value) {
+      this.__htmlRaw = String(value == null ? '' : value);
+      this.__htmlVersion = (this.__owner && this.__owner.__version) || 0;
+    }
+  });
   JsElement.prototype.__isElement = true;
   JsElement.prototype.__hasDoc = function () {
     var owner = this.__owner || this;
@@ -210,12 +232,19 @@
       String(value == null ? '' : value)
     );
   };
+  JsElement.prototype.__atPath = function (path) {
+    var owner = this.__owner || this;
+    var el = new JsElement(null, null, owner.__docId);
+    el.__owner = owner;
+    el.__path = path;
+    return el;
+  };
   function contextsToElements(contexts, owner, prefix) {
     var out = [];
     var ownerDoc = owner && owner.__docId != null ? owner.__docId : undefined;
     for (var i = 0; i < contexts.length; i++) {
       var item = contexts[i];
-      var el = new JsElement(item.html, item, ownerDoc);
+      var el = new JsElement(null, item, ownerDoc);
       el.__owner = owner;
       el.__path = (prefix || []).concat(item.path || []);
       out.push(el);
@@ -439,6 +468,8 @@
     return this.__docOp('hasClass', String(cls)) === '1';
   };
   JsElement.prototype.parent = function () {
+    var path = this.__path || [];
+    if (path.length > 0) return this.__atPath(path.slice(0, -1));
     var ctx = this.__loadContext();
     if (!ctx || !ctx.parent) return null;
     var ancestors = ctx.ancestors || [];
@@ -448,21 +479,27 @@
       ancestors: ancestors.slice(1)
     };
     var el = new JsElement(ctx.parent, parentCtx);
-    var path = (this.__path || []).slice(0, -1);
     el.__owner = this.__owner || this;
-    if ((this.__path || []).length === 0) {
-      el.__path = [];
-      return el;
-    }
-    el.__path = path;
+    el.__path = [];
     return el;
   };
   JsElement.prototype.parents = function () {
+    var path = this.__path || [];
+    var owner = this.__owner || this;
+    if (path.length > 0) {
+      var out = [];
+      var parentPath = path.slice(0, -1);
+      while (true) {
+        out.push(this.__atPath(parentPath));
+        if (parentPath.length === 0) break;
+        parentPath = parentPath.slice(0, -1);
+      }
+      return new JsElements(out);
+    }
     var out = [];
     var ctx = this.__loadContext();
     var ancestors = (ctx && ctx.ancestors) || [];
-    var owner = this.__owner || this;
-    var basePath = (this.__path || []).slice(0, -1);
+    var basePath = path.slice(0, -1);
     for (var i = 0; i < ancestors.length; i++) {
       var item = new JsElement(ancestors[i], {
         html: ancestors[i],
@@ -475,7 +512,24 @@
     }
     return new JsElements(out);
   };
+  JsElement.prototype.__siblingPaths = function () {
+    var path = this.__path || [];
+    if (path.length === 0) return null;
+    var parentPath = path.slice(0, -1);
+    var parent = this.__atPath(parentPath);
+    var contexts = parseJson(parent.__docOp('childrenContext'), []);
+    var paths = [];
+    for (var i = 0; i < contexts.length; i++) {
+      paths.push(parentPath.concat([i]));
+    }
+    return { index: path[path.length - 1], paths: paths };
+  };
   JsElement.prototype.__siblingAt = function (i) {
+    var info = this.__siblingPaths();
+    if (info) {
+      if (i == null || i < 0 || i >= info.paths.length) return null;
+      return this.__atPath(info.paths[i]);
+    }
     var ctx = this.__loadContext();
     if (!ctx || !ctx.siblings || i == null || i < 0 || i >= ctx.siblings.length) return null;
     var el = new JsElement(ctx.siblings[i], {
@@ -494,6 +548,8 @@
     return el;
   };
   JsElement.prototype.__sibling = function (offset) {
+    var info = this.__siblingPaths();
+    if (info) return this.__siblingAt(info.index + offset);
     var ctx = this.__loadContext();
     if (!ctx || ctx.index == null) return null;
     return this.__siblingAt(ctx.index + offset);
@@ -501,18 +557,36 @@
   JsElement.prototype.previousElementSibling = function () { return this.__sibling(-1); };
   JsElement.prototype.nextElementSibling = function () { return this.__sibling(1); };
   JsElement.prototype.firstElementSibling = function () {
+    var info = this.__siblingPaths();
+    if (info) {
+      if (!info.paths.length) return null;
+      return this.__siblingAt(0);
+    }
     var ctx = this.__loadContext();
     if (!ctx || !ctx.siblings || !ctx.siblings.length) return null;
     return this.__siblingAt(0);
   };
   JsElement.prototype.lastElementSibling = function () {
+    var info = this.__siblingPaths();
+    if (info) {
+      if (!info.paths.length) return null;
+      return this.__siblingAt(info.paths.length - 1);
+    }
     var ctx = this.__loadContext();
     if (!ctx || !ctx.siblings || !ctx.siblings.length) return null;
     return this.__siblingAt(ctx.siblings.length - 1);
   };
   JsElement.prototype.siblingElements = function () {
-    var ctx = this.__loadContext();
+    var info = this.__siblingPaths();
     var out = [];
+    if (info) {
+      for (var i = 0; i < info.paths.length; i++) {
+        if (i === info.index) continue;
+        out.push(this.__atPath(info.paths[i]));
+      }
+      return new JsElements(out);
+    }
+    var ctx = this.__loadContext();
     if (!ctx || !ctx.siblings) return new JsElements(out);
     for (var i = 0; i < ctx.siblings.length; i++) {
       if (i === ctx.index) continue;

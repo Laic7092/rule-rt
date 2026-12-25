@@ -1132,6 +1132,7 @@ pub fn serialize_document(doc: &Html) -> String {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SelectedContext {
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub html: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
@@ -1179,7 +1180,7 @@ fn is_descendant_or_self(el: ElementRef<'_>, root: ElementRef<'_>) -> bool {
 
 fn light_context_for_element(el: ElementRef<'_>, root: ElementRef<'_>) -> SelectedContext {
     SelectedContext {
-        html: outer_html(&el),
+        html: String::new(),
         parent: None,
         ancestors: Vec::new(),
         prev: None,
