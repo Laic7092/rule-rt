@@ -228,16 +228,7 @@
     var owner = this.__owner || this;
     var version = owner.__version || 0;
     if (this.__ctxFull && this.__ctxVersion === version) return ctx;
-    var raw = null;
-    if (this.__hasDoc()) {
-      raw = this.__docOp('context');
-    } else if (typeof N.contextAtPath === 'function') {
-      raw = N.contextAtPath(
-        String(owner.__html),
-        !!owner.__isDocument,
-        JSON.stringify(this.__path || [])
-      );
-    }
+    var raw = this.__docOp('context');
     if (raw != null) {
       var parsed = parseJson(raw, null);
       if (parsed) {
@@ -253,14 +244,7 @@
     return ctx;
   };
   JsElement.prototype.select = function (selector) {
-    var raw;
-    if (this.__hasDoc()) {
-      raw = this.__docOp('select', String(selector), this.__isDocument ? 'document' : 'wrapper');
-    } else {
-      raw = N[this.__isDocument ? 'selectDocumentContext' : 'selectContext'](
-        this.__html, String(selector)
-      );
-    }
+    var raw = this.__docOp('select', String(selector), this.__isDocument ? 'document' : 'wrapper');
     var contexts = parseJson(raw, []);
     var owner = this.__isDocument ? this : (this.__owner || this);
     var prefix = this.__isDocument ? [] : (this.__path || []);
@@ -268,9 +252,6 @@
   };
   JsElement.prototype.__getBy = function (op, key, value) {
     var raw = this.__docSelectBy(op, key, value);
-    if (raw == null) {
-      raw = N.selectBy(this.__html, String(op), String(key == null ? '' : key), String(value == null ? '' : value));
-    }
     var contexts = parseJson(raw, []);
     return contextsToElements(contexts, this.__owner || this, this.__path || []);
   };
@@ -280,81 +261,30 @@
   JsElement.prototype.__mutate = function (op, name, value) {
     var owner = this.__owner || this;
     var pathJson = JSON.stringify(this.__path || []);
-    var packed = null;
-    if (this.__hasDoc() && typeof N.mutateAt === 'function') {
-      packed = parseJson(
-        N.mutateAt(
-          Number(owner.__docId),
-          !!owner.__isDocument,
-          pathJson,
-          String(op),
-          name == null ? '' : String(name),
-          value == null ? '' : String(value)
-        ),
-        null
-      );
-    } else if (N.mutateWithTarget) {
-      packed = parseJson(
-        N.mutateWithTarget(
-          owner.__html,
-          !!owner.__isDocument,
-          pathJson,
-          String(op),
-          name == null ? '' : String(name),
-          value == null ? '' : String(value)
-        ),
-        null
-      );
-    }
-    if (packed && packed.found) {
-      owner.__html = String(packed.root);
-      if (packed.target != null) {
-        this.__html = String(packed.target);
-      } else if (owner === this) {
-        this.__html = owner.__html;
-      } else if (op === 'remove') {
-        this.__html = '';
-      } else {
-        if (op === 'before' && this.__path && this.__path.length > 0) {
-          this.__path[this.__path.length - 1] += 1;
-        }
-        var updated = this.__hasDoc()
-          ? this.__docOp('outerHtml')
-          : N.elementHtmlAt(
-              owner.__html,
-              !!owner.__isDocument,
-              JSON.stringify(this.__path || [])
-            );
-        if (updated != null) this.__html = String(updated);
-      }
-      owner.__version = (owner.__version || 0) + 1;
-      this.__ctxFull = false;
-      return true;
-    }
-    if (packed) return false;
-    var result = N.mutate(
-      owner.__html,
-      !!owner.__isDocument,
-      pathJson,
-      String(op),
-      name == null ? '' : String(name),
-      value == null ? '' : String(value)
+    var packed = parseJson(
+      N.mutateAt(
+        Number(owner.__docId),
+        !!owner.__isDocument,
+        pathJson,
+        String(op),
+        name == null ? '' : String(name),
+        value == null ? '' : String(value)
+      ),
+      null
     );
-    if (result == null) return false;
-    owner.__html = String(result);
-    if (owner === this) {
-      this.__html = String(result);
+    if (!packed || !packed.found) return false;
+    if (packed.root != null) owner.__html = String(packed.root);
+    if (packed.target != null) {
+      this.__html = String(packed.target);
+    } else if (owner === this) {
+      this.__html = owner.__html;
     } else if (op === 'remove') {
       this.__html = '';
     } else {
       if (op === 'before' && this.__path && this.__path.length > 0) {
         this.__path[this.__path.length - 1] += 1;
       }
-      var updated = N.elementHtmlAt(
-        owner.__html,
-        !!owner.__isDocument,
-        JSON.stringify(this.__path || [])
-      );
+      var updated = this.__docOp('outerHtml');
       if (updated != null) this.__html = String(updated);
     }
     owner.__version = (owner.__version || 0) + 1;
@@ -367,11 +297,11 @@
       return this;
     }
     var result = this.__docOp('text');
-    return result !== null ? result : N.text(this.__html);
+    return result == null ? '' : result;
   };
   JsElement.prototype.ownText = function () {
     var result = this.__docOp('ownText');
-    return result !== null ? result : N.ownText(this.__html);
+    return result == null ? '' : result;
   };
   JsElement.prototype.html = function (html) {
     if (arguments.length > 0) {
@@ -379,17 +309,16 @@
       return this;
     }
     var result = this.__docOp(this.__isDocument ? 'documentHtml' : 'innerHtml');
-    if (result !== null) return result;
-    return this.__isDocument ? N.documentHtml(this.__html) : N.innerHtml(this.__html);
+    return result == null ? '' : result;
   };
   JsElement.prototype.outerHtml = function () {
     if (this.__isDocument) {
       var docResult = this.__docOp('documentHtml');
-      return docResult !== null ? docResult : N.documentHtml(this.__html);
+      return docResult == null ? '' : docResult;
     }
     if ((this.__path || []).length === 0) return this.__html;
     var result = this.__docOp('outerHtml');
-    return result !== null ? result : this.__html;
+    return result == null ? '' : result;
   };
   JsElement.prototype.body = function () {
     var body = this.select('body').first();
@@ -403,15 +332,14 @@
   };
   JsElement.prototype.data = function () {
     var result = this.__docOp('data');
-    return result !== null ? result : N.data(this.__html);
+    return result == null ? '' : result;
   };
   JsElement.prototype.attr = function (name, value) {
     if (arguments.length > 1) {
       this.__mutate('attr', String(name), value);
       return this;
     }
-    var docResult = this.__docOp('attr', String(name));
-    var result = docResult !== null ? docResult : N.attr(this.__html, String(name));
+    var result = this.__docOp('attr', String(name));
     return result == null ? '' : String(result);
   };
   JsElement.prototype.removeAttr = function (name) {
@@ -491,25 +419,24 @@
     return copy;
   };
   JsElement.prototype.hasAttr = function (name) {
-    var docResult = this.__docOp('hasAttr', String(name));
-    return docResult !== null ? docResult === '1' : !!N.hasAttr(this.__html, String(name));
+    return this.__docOp('hasAttr', String(name)) === '1';
   };
   JsElement.prototype.id = function () { return this.attr('id'); };
   JsElement.prototype.className = function () { return this.attr('class'); };
   JsElement.prototype.tagName = function () {
     var result = this.__docOp('tagName');
-    return result !== null ? result : N.tagName(this.__html);
+    return result == null ? '' : result;
   };
-  JsElement.prototype.title = function () { return N.title(this.__html); };
+  JsElement.prototype.title = function () {
+    var result = this.__docOp('title');
+    return result == null ? '' : result;
+  };
   JsElement.prototype.children = function () {
-    var raw = this.__docOp('childrenContext');
-    if (raw === null) raw = N.childrenContext(this.__html);
-    var contexts = parseJson(raw, []);
+    var contexts = parseJson(this.__docOp('childrenContext'), []);
     return contextsToElements(contexts, this.__owner || this, this.__path || []);
   };
   JsElement.prototype.hasClass = function (cls) {
-    var docResult = this.__docOp('hasClass', String(cls));
-    return docResult !== null ? docResult === '1' : !!N.hasClass(this.__html, String(cls));
+    return this.__docOp('hasClass', String(cls)) === '1';
   };
   JsElement.prototype.parent = function () {
     var ctx = this.__loadContext();

@@ -52,7 +52,7 @@ pub struct CompileReport {
 
 pub struct SourceRuntime {
     pub(crate) source_base: url::Url,
-    pub(crate) http: HttpSession,
+    pub(crate) http: std::sync::Arc<HttpSession>,
     pub(crate) host: HostBridge,
     pub(crate) variables: SharedVariableStore,
     pub(crate) cache: SharedCacheStore,
@@ -657,7 +657,7 @@ pub(crate) fn compile_source(
         source: std::sync::Arc::new(source),
         runtime: SourceRuntime {
             source_base,
-            http,
+            http: std::sync::Arc::new(http),
             host,
             variables,
             cache,
@@ -954,7 +954,7 @@ pub(crate) fn compile_rss_source(
         source_projection,
         runtime: SourceRuntime {
             source_base,
-            http,
+            http: std::sync::Arc::new(http),
             host,
             variables,
             cache,

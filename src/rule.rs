@@ -283,7 +283,10 @@ pub enum Leaf {
     Json {
         path: JsonPath,
     },
-    DirectKey(String),
+    DirectKey {
+        key: String,
+        css: std::result::Result<CssRule, String>,
+    },
     Flexible {
         css: std::result::Result<CssRule, String>,
         json: JsonPath,
@@ -303,8 +306,24 @@ pub enum Leaf {
 #[derive(Debug, Clone)]
 pub struct CssRule {
     pub steps: Vec<CssSelector>,
+    pub list_steps: Vec<CssSelector>,
     pub extractor: String,
-    pub explicit_extractor: bool,
+}
+
+impl CssRule {
+    fn new(steps: Vec<CssSelector>, extractor: String, explicit_extractor: bool) -> Self {
+        let mut list_steps = steps.clone();
+        if explicit_extractor && !extractor.trim().is_empty() {
+            if let Ok(step) = CssSelector::parse(&extractor) {
+                list_steps.push(step);
+            }
+        }
+        Self {
+            steps,
+            list_steps,
+            extractor,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -979,11 +998,11 @@ fn eval_leaf_string(
             Item::OwnedJson(value) => Ok(json_value_string(value, path)),
             _ => Ok(None),
         },
-        Leaf::DirectKey(key) => match item {
+        Leaf::DirectKey { key, css } => match item {
             Item::Json(value) => Ok(direct_json_key(value, key)),
             Item::OwnedJson(value) => Ok(direct_json_key(value, key)),
-            _ => match parse_css_rule(key) {
-                Ok(css) => Ok(eval_css_string(&css, item, base_url)),
+            _ => match css {
+                Ok(css) => Ok(eval_css_string(css, item, base_url)),
                 Err(_) => Ok(None),
             },
         },
@@ -1114,14 +1133,8 @@ fn eval_xpath_string(
     }
 }
 
-fn list_css_steps(css: &CssRule) -> Vec<CssSelector> {
-    let mut steps = css.steps.clone();
-    if css.explicit_extractor && !css.extractor.trim().is_empty() {
-        if let Ok(step) = CssSelector::parse(&css.extractor) {
-            steps.push(step);
-        }
-    }
-    steps
+fn list_css_steps(css: &CssRule) -> &[CssSelector] {
+    &css.list_steps
 }
 
 fn select_leaf_list<'a>(
@@ -1173,7 +1186,7 @@ fn select_leaf_list<'a>(
                 if steps.is_empty() {
                     return Ok(Vec::new());
                 }
-                let elements = select_from_document(doc, &steps);
+                let elements = select_from_document(doc, steps);
                 Ok(elements.into_iter().map(Item::Element).collect())
             }
             _ => Ok(Vec::new()),
@@ -1186,7 +1199,7 @@ fn select_leaf_list<'a>(
                     if steps.is_empty() {
                         return Ok(Vec::new());
                     }
-                    let elements = select_from_document(doc, &steps);
+                    let elements = select_from_document(doc, steps);
                     Ok(elements.into_iter().map(Item::Element).collect())
                 }
                 Err(reason) => Err(Error::InvalidRule {
@@ -1200,7 +1213,7 @@ fn select_leaf_list<'a>(
             BodyRef::Json(value) => json_rule_list(value, path),
             _ => Ok(Vec::new()),
         },
-        Leaf::DirectKey(key) => match body {
+        Leaf::DirectKey { key, css } => match body {
             BodyRef::Json(Value::Object(map)) => Ok(match map.get(key) {
                 Some(Value::Array(items)) => items.iter().map(Item::Json).collect(),
                 Some(item) => vec![Item::Json(item)],
@@ -1208,14 +1221,14 @@ fn select_leaf_list<'a>(
             }),
             BodyRef::Json(_) => Ok(Vec::new()),
             BodyRef::Html(doc) => {
-                let Ok(css) = parse_css_rule(key) else {
+                let Ok(css) = css else {
                     return Ok(Vec::new());
                 };
-                let steps = list_css_steps(&css);
+                let steps = list_css_steps(css);
                 if steps.is_empty() {
                     return Ok(Vec::new());
                 }
-                Ok(select_from_document(doc, &steps)
+                Ok(select_from_document(doc, steps)
                     .into_iter()
                     .map(Item::Element)
                     .collect())
@@ -2163,7 +2176,9 @@ fn parse_leaf(
 
     if let Some(rest) = raw.strip_prefix("@@") {
         capabilities.insert(Capability::JsonPath);
-        return Leaf::DirectKey(rest.to_string());
+        let key = rest.to_string();
+        let css = parse_css_rule(&key);
+        return Leaf::DirectKey { key, css };
     }
 
     if let Some(rest) = strip_prefix_ci(raw, "@css:") {
@@ -2276,20 +2291,16 @@ fn parse_css_rule(raw: &str) -> std::result::Result<CssRule, String> {
     if parts.len() == 1 {
         let part = &parts[0];
         if is_bare_extractor(part) {
-            return Ok(CssRule {
-                steps: Vec::new(),
-                extractor: normalize_extractor(part),
-                explicit_extractor: true,
-            });
+            return Ok(CssRule::new(Vec::new(), normalize_extractor(part), true));
         }
         if part.is_empty() {
             return Err("empty selector".to_string());
         }
-        return Ok(CssRule {
-            steps: vec![CssSelector::parse(part)?],
-            extractor: "text".to_string(),
-            explicit_extractor: false,
-        });
+        return Ok(CssRule::new(
+            vec![CssSelector::parse(part)?],
+            "text".to_string(),
+            false,
+        ));
     }
 
     let mut parts = parts;
@@ -2318,17 +2329,9 @@ fn parse_css_rule(raw: &str) -> std::result::Result<CssRule, String> {
             return Err("empty extractor".to_string());
         }
         steps.push(CssSelector::parse(&last)?);
-        Ok(CssRule {
-            steps,
-            extractor: "text".to_string(),
-            explicit_extractor: false,
-        })
+        Ok(CssRule::new(steps, "text".to_string(), false))
     } else {
-        Ok(CssRule {
-            steps,
-            extractor: normalize_extractor(&last),
-            explicit_extractor: true,
-        })
+        Ok(CssRule::new(steps, normalize_extractor(&last), true))
     }
 }
 

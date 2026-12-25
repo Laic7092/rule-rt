@@ -634,9 +634,14 @@ fn multi_url_next_toc_fetches_concurrently_and_preserves_order() {
     assert!(toc.warnings.is_empty(), "{:?}", toc.warnings);
     let requests = transport.requests.lock().unwrap().clone();
     assert_eq!(
-        requests,
+        requests.first().map(String::as_str),
+        Some("http://toc.test/toc/1")
+    );
+    let mut concurrent = requests[1..].to_vec();
+    concurrent.sort();
+    assert_eq!(
+        concurrent,
         vec![
-            "http://toc.test/toc/1",
             "http://toc.test/toc/2",
             "http://toc.test/toc/3",
             "http://toc.test/toc/4"

@@ -1126,23 +1126,6 @@ pub fn serialize_document(doc: &Html) -> String {
     outer_html(&doc.root_element())
 }
 
-pub fn select_outer_htmls(html: &str, selector: &str) -> Vec<String> {
-    let Ok(css) = CssSelector::parse(selector) else {
-        return Vec::new();
-    };
-    with_document(html, |doc| {
-        let elements = if css.is_current() {
-            doc.root_element()
-                .children()
-                .filter_map(ElementRef::wrap)
-                .collect()
-        } else {
-            css.select_document(doc)
-        };
-        elements.into_iter().map(|el| outer_html(&el)).collect()
-    })
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct SelectedContext {
     pub html: String,
@@ -1269,6 +1252,46 @@ pub fn select_outer_html_contexts(html: &str, selector: &str) -> Vec<SelectedCon
     })
 }
 
+#[cfg(test)]
+pub fn select_outer_htmls(html: &str, selector: &str) -> Vec<String> {
+    select_document_outer_html_contexts(html, selector)
+        .into_iter()
+        .map(|context| context.html)
+        .collect()
+}
+
+#[cfg(test)]
+pub fn element_context_at_path(
+    root_html: &str,
+    document_mode: bool,
+    path: &[usize],
+) -> Option<SelectedContext> {
+    with_document(root_html, |doc| {
+        context_at_path_in_doc(root_html, doc, document_mode, path)
+    })
+}
+
+pub(crate) fn select_contexts_in_document(
+    html: &str,
+    doc: &Html,
+    document_mode: bool,
+    selector: &str,
+) -> Vec<SelectedContext> {
+    let Ok(css) = CssSelector::parse(selector) else {
+        return Vec::new();
+    };
+    let root = if document_mode {
+        doc.root_element()
+    } else {
+        wrapper_element(html, doc)
+    };
+    selected_elements(doc, &css)
+        .into_iter()
+        .filter(|element| is_descendant_or_self(*element, root))
+        .map(|element| light_context_for_element(element, root))
+        .collect()
+}
+
 pub fn select_document_outer_html_contexts(html: &str, selector: &str) -> Vec<SelectedContext> {
     let Ok(css) = CssSelector::parse(selector) else {
         return Vec::new();
@@ -1280,10 +1303,6 @@ pub fn select_document_outer_html_contexts(html: &str, selector: &str) -> Vec<Se
             .map(|el| light_context_for_element(el, root))
             .collect()
     })
-}
-
-pub fn document_outer_html(html: &str) -> String {
-    with_document(html, serialize_document)
 }
 
 pub fn html_node_body(html: &str) -> String {
@@ -1305,13 +1324,6 @@ pub fn html_node_head(html: &str) -> String {
             .find(|el| el.value().name() == "head")
             .map(|el| outer_html(&el))
             .unwrap_or_default()
-    })
-}
-
-pub fn html_node_has_class(html: &str, class_name: &str) -> bool {
-    with_document(html, |doc| {
-        let first = wrapper_element(html, doc);
-        jsoup_has_class(first, class_name)
     })
 }
 
@@ -1355,13 +1367,6 @@ pub fn decode_html_entity(entity: &str) -> Option<String> {
     (decoded != entity).then_some(decoded)
 }
 
-pub fn html_node_text(html: &str) -> String {
-    with_document(html, |doc| {
-        let root = content_root(doc);
-        element_text(&root)
-    })
-}
-
 fn wrapper_element<'a>(html: &str, doc: &'a Html) -> ElementRef<'a> {
     let lower = html.trim_start().to_ascii_lowercase();
     if lower.starts_with("<html") || lower.starts_with("<!doctype") {
@@ -1387,63 +1392,11 @@ fn wrapper_element<'a>(html: &str, doc: &'a Html) -> ElementRef<'a> {
     root.children().find_map(ElementRef::wrap).unwrap_or(root)
 }
 
-pub fn html_node_own_text(html: &str) -> String {
-    with_document(html, |doc| {
-        let first = wrapper_element(html, doc);
-        own_text(&first)
-    })
-}
-
-pub fn html_node_inner(html: &str) -> String {
-    with_document(html, |doc| {
-        let first = wrapper_element(html, doc);
-        inner_html(&first)
-    })
-}
-
 fn element_attr<'a>(el: &ElementRef<'a>, name: &str) -> Option<&'a str> {
     el.value()
         .attrs()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value)
-}
-
-pub fn html_node_attr(html: &str, name: &str) -> String {
-    with_document(html, |doc| {
-        let first = wrapper_element(html, doc);
-        if let Some(abs_attr) = name.strip_prefix("abs:") {
-            return resolve_abs_attribute(&first, abs_attr).unwrap_or_default();
-        }
-        element_attr(&first, name).unwrap_or_default().to_string()
-    })
-}
-
-pub fn html_node_has_attr(html: &str, name: &str) -> bool {
-    with_document(html, |doc| {
-        let first = wrapper_element(html, doc);
-        element_attr(&first, name).is_some()
-    })
-}
-
-pub fn html_node_children(html: &str) -> Vec<String> {
-    with_document(html, |doc| {
-        let first = wrapper_element(html, doc);
-        first
-            .children()
-            .filter_map(ElementRef::wrap)
-            .map(|child| outer_html(&child))
-            .collect()
-    })
-}
-
-pub fn html_node_children_contexts(html: &str) -> Vec<SelectedContext> {
-    with_document(html, |doc| {
-        let root = wrapper_element(html, doc);
-        root.children()
-            .filter_map(ElementRef::wrap)
-            .map(|child| light_context_for_element(child, root))
-            .collect()
-    })
 }
 
 fn matching_contexts<'a>(root: ElementRef<'a>, matches: &[ElementRef<'a>]) -> Vec<SelectedContext> {
@@ -1484,18 +1437,6 @@ pub fn html_node_wrapper_depth(html: &str) -> usize {
         current = child;
     }
     depth
-}
-
-pub fn html_node_get_elements_by_class_contexts(
-    html: &str,
-    class_name: &str,
-) -> Vec<SelectedContext> {
-    with_document(html, |doc| {
-        let root = wrapper_element(html, doc);
-        let mut matches = Vec::new();
-        collect_by_jsoup_class(root, class_name, &mut matches);
-        matching_contexts(root, &matches)
-    })
 }
 
 /// Select descendant-or-self elements using Jsoup's `getElementsBy*` family.
@@ -1601,19 +1542,6 @@ pub fn html_node_select_contexts(
     matching_contexts(root, &matches)
 }
 
-pub fn html_node_get_elements_by_class(html: &str, class_name: &str) -> Vec<String> {
-    html_node_get_elements_by_class_contexts(html, class_name)
-        .into_iter()
-        .map(|context| context.html)
-        .collect()
-}
-
-pub fn html_node_tag(html: &str) -> String {
-    let doc = cached_document(html);
-    let first = wrapper_element(html, &doc);
-    first.value().name().to_string()
-}
-
 fn content_root(doc: &Html) -> ElementRef<'_> {
     let selector = Selector::parse("body").expect("valid body selector");
     doc.select(&selector)
@@ -1642,26 +1570,6 @@ fn collect_element_data(el: ElementRef<'_>, out: &mut String) {
             _ => {}
         }
     }
-}
-
-pub fn html_node_data(html: &str) -> String {
-    with_document(html, |doc| {
-        let first = wrapper_element(html, doc);
-        let mut out = String::new();
-        collect_element_data(first, &mut out);
-        out
-    })
-}
-
-pub fn html_node_title(html: &str) -> String {
-    with_document(html, |doc| {
-        doc.select(&Selector::parse("title").expect("valid title selector"))
-            .next()
-            .map(|el| el.text().collect::<String>())
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-    })
 }
 
 fn append_element_text(el: ElementRef<'_>, out: &mut String) {
@@ -2176,18 +2084,6 @@ fn write_element_with_mutation(
     found
 }
 
-pub fn mutate_element_html(
-    root_html: &str,
-    document_mode: bool,
-    path: &[usize],
-    op: &str,
-    name: &str,
-    value: &str,
-) -> Option<String> {
-    mutate_element_html_with_target(root_html, document_mode, path, op, name, value)
-        .map(|(root, _)| root)
-}
-
 /// Mutate an element and return both the new root HTML and the serialized
 /// targeted element when the operation keeps it at the same path. Capturing
 /// it during the same serialization pass avoids reparsing the whole document
@@ -2283,53 +2179,30 @@ pub(crate) fn element_has_class_value(el: &ElementRef<'_>, class_name: &str) -> 
     jsoup_has_class(*el, class_name)
 }
 
+pub(crate) fn element_title_value(el: &ElementRef<'_>) -> String {
+    fn find_title(el: ElementRef<'_>) -> Option<String> {
+        if el.value().name().eq_ignore_ascii_case("title") {
+            return Some(el.text().collect::<String>());
+        }
+        for child in el.children() {
+            if let Some(child_el) = ElementRef::wrap(child) {
+                if let Some(title) = find_title(child_el) {
+                    return Some(title);
+                }
+            }
+        }
+        None
+    }
+    find_title(*el).unwrap_or_default().trim().to_string()
+}
+
 pub(crate) fn element_data_value(el: &ElementRef<'_>) -> String {
     let mut out = String::new();
     collect_element_data(*el, &mut out);
     out
 }
 
-pub fn outer_html_at_path(root_html: &str, document_mode: bool, path: &[usize]) -> Option<String> {
-    with_document(root_html, |doc| {
-        let root = if document_mode {
-            doc.root_element()
-        } else {
-            wrapper_element(root_html, doc)
-        };
-        let mut current = root;
-        for index in path {
-            current = current
-                .children()
-                .filter_map(ElementRef::wrap)
-                .nth(*index)?;
-        }
-        Some(outer_html(&current))
-    })
-}
-
 /// Load the parent/ancestor/sibling context for one element path on demand.
-pub fn element_context_at_path(
-    root_html: &str,
-    document_mode: bool,
-    path: &[usize],
-) -> Option<SelectedContext> {
-    with_document(root_html, |doc| {
-        let root = if document_mode {
-            doc.root_element()
-        } else {
-            wrapper_element(root_html, doc)
-        };
-        let mut current = root;
-        for index in path {
-            current = current
-                .children()
-                .filter_map(ElementRef::wrap)
-                .nth(*index)?;
-        }
-        Some(context_for_element(current, root))
-    })
-}
-
 pub fn extract_element(el: &ElementRef<'_>, extractor: &str) -> Option<String> {
     let extractor = extractor.trim();
     if extractor.is_empty() {

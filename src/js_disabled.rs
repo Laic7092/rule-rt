@@ -45,7 +45,7 @@ pub struct RuntimeGuard {
 
 #[derive(Clone)]
 pub struct RuntimeState {
-    pub http: HttpSession,
+    pub http: Arc<HttpSession>,
     pub host: HostBridge,
     pub source: std::sync::Arc<BookSource>,
     pub source_base: url::Url,

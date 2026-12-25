@@ -28,7 +28,7 @@ use crate::store::{SharedCacheStore, SharedVariableStore};
 
 #[derive(Clone)]
 pub struct RuntimeState {
-    pub http: HttpSession,
+    pub http: Arc<HttpSession>,
     pub host: HostBridge,
     pub source: std::sync::Arc<BookSource>,
     pub source_base: url::Url,
@@ -957,6 +957,9 @@ fn doc_op(
             "tagName" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
                 .map(|element| element.value().name().to_string())
                 .unwrap_or_default(),
+            "title" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                .map(|element| dom::element_title_value(&element))
+                .unwrap_or_default(),
             "hasClass" => {
                 if dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
                     .is_some_and(|element| dom::element_has_class_value(&element, arg1))
@@ -977,10 +980,15 @@ fn doc_op(
                 .and_then(|context| serde_json::to_string(&context).ok())
                 .unwrap_or_else(|| "null".to_string()),
             "select" => {
-                let html = if path.is_empty() {
-                    entry.html.clone()
+                let contexts = if path.is_empty() {
+                    dom::select_contexts_in_document(
+                        &entry.html,
+                        &entry.doc,
+                        arg2 == "document",
+                        arg1,
+                    )
                 } else {
-                    match dom::outer_html_at_path_in_doc(
+                    let html = match dom::outer_html_at_path_in_doc(
                         &entry.html,
                         &entry.doc,
                         document_mode,
@@ -988,12 +996,12 @@ fn doc_op(
                     ) {
                         Some(html) => html,
                         None => return "[]".to_string(),
+                    };
+                    if arg2 == "document" {
+                        dom::select_document_outer_html_contexts(&html, arg1)
+                    } else {
+                        dom::select_outer_html_contexts(&html, arg1)
                     }
-                };
-                let contexts = if arg2 == "document" {
-                    dom::select_document_outer_html_contexts(&html, arg1)
-                } else {
-                    dom::select_outer_html_contexts(&html, arg1)
                 };
                 serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
             }
@@ -1440,118 +1448,6 @@ fn install_host_functions<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<
 
     native
         .set(
-            "selectContext",
-            Function::new(ctx.clone(), |html: String, selector: String| -> String {
-                let contexts = dom::select_outer_html_contexts(&html, &selector);
-                serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "selectDocumentContext",
-            Function::new(ctx.clone(), |html: String, selector: String| -> String {
-                let contexts = dom::select_document_outer_html_contexts(&html, &selector);
-                serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "mutateWithTarget",
-            Function::new(
-                ctx.clone(),
-                |html: String,
-                 document_mode: bool,
-                 path: String,
-                 op: String,
-                 name: String,
-                 value: String|
-                 -> String {
-                    let Some(path) = serde_json::from_str::<Vec<usize>>(&path).ok() else {
-                        return "{\"found\":false}".to_string();
-                    };
-                    match dom::mutate_element_html_with_target(
-                        &html,
-                        document_mode,
-                        &path,
-                        &op,
-                        &name,
-                        &value,
-                    ) {
-                        Some((root, target)) => serde_json::json!({
-                            "found": true,
-                            "root": root,
-                            "target": target,
-                        })
-                        .to_string(),
-                        None => "{\"found\":false}".to_string(),
-                    }
-                },
-            )
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "mutate",
-            Function::new(
-                ctx.clone(),
-                |html: String,
-                 document_mode: bool,
-                 path: String,
-                 op: String,
-                 name: String,
-                 value: String|
-                 -> Option<String> {
-                    let path: Vec<usize> = serde_json::from_str(&path).ok()?;
-                    dom::mutate_element_html(&html, document_mode, &path, &op, &name, &value)
-                },
-            )
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "elementHtmlAt",
-            Function::new(
-                ctx.clone(),
-                |html: String, document_mode: bool, path: String| -> Option<String> {
-                    let path: Vec<usize> = serde_json::from_str(&path).ok()?;
-                    dom::outer_html_at_path(&html, document_mode, &path)
-                },
-            )
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "contextAtPath",
-            Function::new(
-                ctx.clone(),
-                |html: String, document_mode: bool, path: String| -> String {
-                    let path: Vec<usize> = serde_json::from_str(&path).unwrap_or_default();
-                    dom::element_context_at_path(&html, document_mode, &path)
-                        .and_then(|context| serde_json::to_string(&context).ok())
-                        .unwrap_or_else(|| "null".to_string())
-                },
-            )
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "documentHtml",
-            Function::new(ctx.clone(), |html: String| -> String {
-                dom::document_outer_html(&html)
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
             "body",
             Function::new(ctx.clone(), |html: String| -> String {
                 dom::html_node_body(&html)
@@ -1570,143 +1466,9 @@ fn install_host_functions<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<
         .map_err(js_err)?;
     native
         .set(
-            "hasClass",
-            Function::new(ctx.clone(), |html: String, class_name: String| -> bool {
-                dom::html_node_has_class(&html, &class_name)
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "select",
-            Function::new(ctx.clone(), |html: String, selector: String| -> String {
-                let values = dom::select_outer_htmls(&html, &selector);
-                serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "text",
-            Function::new(ctx.clone(), |html: String| -> String {
-                dom::html_node_text(&html)
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "ownText",
-            Function::new(ctx.clone(), |html: String| -> String {
-                dom::html_node_own_text(&html)
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "innerHtml",
-            Function::new(ctx.clone(), |html: String| -> String {
-                dom::html_node_inner(&html)
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "attr",
-            Function::new(ctx.clone(), |html: String, name: String| -> String {
-                dom::html_node_attr(&html, &name)
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "hasAttr",
-            Function::new(ctx.clone(), |html: String, name: String| -> bool {
-                dom::html_node_has_attr(&html, &name)
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "data",
-            Function::new(ctx.clone(), |html: String| -> String {
-                dom::html_node_data(&html)
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "children",
-            Function::new(ctx.clone(), |html: String| -> String {
-                let values = dom::html_node_children(&html);
-                serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "childrenContext",
-            Function::new(ctx.clone(), |html: String| -> String {
-                let contexts = dom::html_node_children_contexts(&html);
-                serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "getElementsByClass",
-            Function::new(ctx.clone(), |html: String, class_name: String| -> String {
-                let values = dom::html_node_get_elements_by_class(&html, &class_name);
-                serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
             "wrapDepth",
             Function::new(ctx.clone(), |html: String| -> usize {
                 dom::html_node_wrapper_depth(&html)
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "selectBy",
-            Function::new(
-                ctx.clone(),
-                |html: String, op: String, key: String, value: String| -> String {
-                    let contexts = dom::html_node_select_contexts(&html, &op, &key, &value);
-                    serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
-                },
-            )
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "tagName",
-            Function::new(ctx.clone(), |html: String| -> String {
-                dom::html_node_tag(&html)
-            })
-            .map_err(js_err)?,
-        )
-        .map_err(js_err)?;
-    native
-        .set(
-            "title",
-            Function::new(ctx.clone(), |html: String| -> String {
-                dom::html_node_title(&html)
             })
             .map_err(js_err)?,
         )
