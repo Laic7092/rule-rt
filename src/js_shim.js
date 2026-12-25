@@ -867,13 +867,12 @@
     }
   })(JsElements.prototype);
 
-  function __wrapDom(html, docId) { return new JsElement(html, null, docId); }
+  function __wrapDom(docId) { return new JsElement(null, null, docId); }
   globalThis.__wrapDom = __wrapDom;
-  globalThis.__wrapDomElements = function (htmls, docIds) {
-    var arr = Array.isArray(htmls) ? htmls : parseJson(String(htmls || '[]'), []);
+  globalThis.__wrapDomElements = function (docIds) {
     var ids = Array.isArray(docIds) ? docIds : parseJson(String(docIds || '[]'), []);
     var items = [];
-    for (var i = 0; i < arr.length; i++) items.push(new JsElement(String(arr[i]), null, ids[i]));
+    for (var i = 0; i < ids.length; i++) items.push(new JsElement(null, null, ids[i]));
     return new JsElements(items);
   };
   globalThis.JsElement = JsElement;

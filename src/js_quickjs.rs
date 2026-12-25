@@ -1,3 +1,4 @@
+use ego_tree::NodeId;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -265,10 +266,21 @@ thread_local! {
 }
 
 struct RegisteredDoc {
-    html: String,
     doc: scraper::Html,
+    document_root_id: NodeId,
+    wrapper_root_id: NodeId,
     #[allow(dead_code)]
     version: u64,
+}
+
+impl RegisteredDoc {
+    fn root_id(&self, document_mode: bool) -> NodeId {
+        if document_mode {
+            self.document_root_id
+        } else {
+            self.wrapper_root_id
+        }
+    }
 }
 
 thread_local! {
@@ -277,11 +289,14 @@ thread_local! {
 
 fn register_document(html: &str) -> u32 {
     let doc = dom::parse_document(html);
+    let document_root_id = doc.root_element().id();
+    let wrapper_root_id = dom::wrapper_root_id(html, &doc);
     DOC_REGISTRY.with(|cell| {
         let mut registry = cell.borrow_mut();
         registry.push(RegisteredDoc {
-            html: html.to_string(),
             doc,
+            document_root_id,
+            wrapper_root_id,
             version: 0,
         });
         registry.len() as u32
@@ -920,29 +935,27 @@ fn doc_op(
                 _ => String::new(),
             };
         };
+        let root_id = entry.root_id(document_mode);
+        let element = dom::element_at_root_path(&entry.doc, root_id, &path);
         match op {
-            "text" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+            "text" => element
                 .map(|element| dom::element_text(&element))
                 .unwrap_or_default(),
-            "ownText" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+            "ownText" => element
                 .map(|element| dom::own_text(&element))
                 .unwrap_or_default(),
-            "innerHtml" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+            "innerHtml" => element
                 .map(|element| dom::inner_html(&element))
                 .unwrap_or_default(),
-            "outerHtml" => dom::outer_html_at_path_in_doc(
-                &entry.html,
-                &entry.doc,
-                document_mode,
-                &path,
-            )
-            .unwrap_or_default(),
+            "outerHtml" => element
+                .map(|element| dom::outer_html(&element))
+                .unwrap_or_default(),
             "documentHtml" => dom::serialize_document(&entry.doc),
-            "attr" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+            "attr" => element
                 .and_then(|element| dom::element_attr_value(&element, arg1))
                 .unwrap_or_default(),
             "hasAttr" => {
-                if dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+                if element
                     .and_then(|element| dom::element_attr_value(&element, arg1))
                     .is_some()
                 {
@@ -951,50 +964,40 @@ fn doc_op(
                     String::new()
                 }
             }
-            "data" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+            "data" => element
                 .map(|element| dom::element_data_value(&element))
                 .unwrap_or_default(),
-            "tagName" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+            "tagName" => element
                 .map(|element| element.value().name().to_string())
                 .unwrap_or_default(),
-            "title" => dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
+            "title" => element
                 .map(|element| dom::element_title_value(&element))
                 .unwrap_or_default(),
             "hasClass" => {
-                if dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
-                    .is_some_and(|element| dom::element_has_class_value(&element, arg1))
-                {
+                if element.is_some_and(|element| dom::element_has_class_value(&element, arg1)) {
                     "1".to_string()
                 } else {
                     String::new()
                 }
             }
             "childrenContext" => {
-                let contexts =
-                    dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
-                        .map(dom::element_children_contexts)
-                        .unwrap_or_default();
+                let contexts = element
+                    .map(dom::element_children_contexts)
+                    .unwrap_or_default();
                 serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
             }
-            "context" => dom::context_at_path_in_doc(&entry.html, &entry.doc, document_mode, &path)
+            "context" => dom::context_at_root_in_doc(&entry.doc, root_id, &path)
                 .and_then(|context| serde_json::to_string(&context).ok())
                 .unwrap_or_else(|| "null".to_string()),
             "select" => {
-                let contexts = if arg2 == "document" {
-                    dom::select_contexts_in_element(
-                        &entry.doc,
-                        entry.doc.root_element(),
-                        arg1,
-                    )
-                } else if path.is_empty() {
-                    dom::select_contexts_in_document(&entry.html, &entry.doc, false, arg1)
+                let root = if arg2 == "document" {
+                    Some(entry.doc.root_element())
                 } else {
-                    let Some(root) =
-                        dom::element_at_path(&entry.html, &entry.doc, document_mode, &path)
-                    else {
-                        return "[]".to_string();
-                    };
-                    dom::select_contexts_in_element(&entry.doc, root, arg1)
+                    element
+                };
+                let contexts = match root {
+                    Some(root) => dom::select_contexts_in_element(&entry.doc, root, arg1),
+                    None => return "[]".to_string(),
                 };
                 serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
             }
@@ -1020,15 +1023,11 @@ fn doc_select_by(
         else {
             return "[]".to_string();
         };
-        let contexts = dom::select_by_in_document(
-            &entry.doc,
-            &entry.html,
-            document_mode,
-            &path,
-            op,
-            key,
-            value,
-        );
+        let root_id = entry.root_id(document_mode);
+        let Some(root) = dom::element_at_root_path(&entry.doc, root_id, &path) else {
+            return "[]".to_string();
+        };
+        let contexts = dom::select_by_in_element(root, op, key, value);
         serde_json::to_string(&contexts).unwrap_or_else(|_| "[]".to_string())
     })
 }
@@ -1052,6 +1051,7 @@ fn mutate_document(
         else {
             return "{\"found\":false}".to_string();
         };
+        let root_id = entry.root_id(document_mode);
         let structural_root = path.is_empty()
             && matches!(
                 op,
@@ -1060,8 +1060,7 @@ fn mutate_document(
         if !structural_root {
             let Some(mutation) = dom::mutate_document_tree(
                 &mut entry.doc,
-                &entry.html,
-                document_mode,
+                root_id,
                 &path,
                 op,
                 name,
@@ -1069,7 +1068,6 @@ fn mutate_document(
             ) else {
                 return "{\"found\":false}".to_string();
             };
-            entry.html = mutation.root.clone();
             entry.version += 1;
             return serde_json::json!({
                 "found": true,
@@ -1078,8 +1076,11 @@ fn mutate_document(
             })
             .to_string();
         }
+        let current_root = dom::element_by_id(&entry.doc, root_id)
+            .map(|element| dom::outer_html(&element))
+            .unwrap_or_default();
         let Some((root, target)) = dom::mutate_element_html_with_target(
-            &entry.html,
+            &current_root,
             document_mode,
             &path,
             op,
@@ -1088,8 +1089,10 @@ fn mutate_document(
         ) else {
             return "{\"found\":false}".to_string();
         };
-        entry.doc = dom::parse_document(&root);
-        entry.html = root.clone();
+        let new_doc = dom::parse_document(&root);
+        entry.document_root_id = new_doc.root_element().id();
+        entry.wrapper_root_id = dom::wrapper_root_id(&root, &new_doc);
+        entry.doc = new_doc;
         entry.version += 1;
         serde_json::json!({
             "found": true,
@@ -1099,7 +1102,6 @@ fn mutate_document(
         .to_string()
     })
 }
-
 fn install_host(ctx: &Ctx<'_>, state: Option<&Arc<RuntimeState>>, _deadline: JsDeadline) -> Result<()> {
     let globals = ctx.globals();
     let host_ready: bool = globals.get("__engineHostReady").unwrap_or(false);
@@ -2045,17 +2047,12 @@ fn set_input(
             .map_err(js_err)?,
         JsInput::Html(html) => {
             let doc_id = register_document(html);
-            globals
-                .set("__initialDomHtml", html.clone())
-                .map_err(js_err)?;
             globals.set("__initialDocId", doc_id).map_err(js_err)?;
             // `__wrapDom` is installed by the JS shim and creates a Jsoup-like
-            // element wrapper whose String() is the HTML itself.
-            eval_raw(ctx, "(__wrapDom(__initialDomHtml, __initialDocId))").map_err(Error::Js)?
+            // element wrapper backed by the registered document handle.
+            eval_raw(ctx, "(__wrapDom(__initialDocId))").map_err(Error::Js)?
         }
         JsInput::Elements(items) => {
-            let html = items.join("\n");
-            globals.set("__initialDomHtml", html).map_err(js_err)?;
             let doc_ids: Vec<u32> = items
                 .iter()
                 .map(|item| register_document(item))
@@ -2066,16 +2063,7 @@ fn set_input(
                     serde_json::to_string(&doc_ids).unwrap_or_else(|_| "[]".into()),
                 )
                 .map_err(js_err)?;
-            let items_json =
-                serde_json::to_string(items).map_err(|error| Error::Js(error.to_string()))?;
-            globals
-                .set("__initialDomElements", items_json)
-                .map_err(js_err)?;
-            eval_raw(
-                ctx,
-                "(__wrapDomElements(__initialDomElements, __initialDocIds))",
-            )
-            .map_err(Error::Js)?
+            eval_raw(ctx, "(__wrapDomElements(__initialDocIds))").map_err(Error::Js)?
         }
         JsInput::Json(value) => ctx
             .json_parse(value.to_string())

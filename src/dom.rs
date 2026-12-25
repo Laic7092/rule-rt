@@ -1258,29 +1258,13 @@ pub fn element_context_at_path(
     path: &[usize],
 ) -> Option<SelectedContext> {
     with_document(root_html, |doc| {
-        context_at_path_in_doc(root_html, doc, document_mode, path)
+        let root_id = if document_mode {
+            doc.root_element().id()
+        } else {
+            wrapper_element(root_html, doc).id()
+        };
+        context_at_root_in_doc(doc, root_id, path)
     })
-}
-
-pub(crate) fn select_contexts_in_document(
-    html: &str,
-    doc: &Html,
-    document_mode: bool,
-    selector: &str,
-) -> Vec<SelectedContext> {
-    let Ok(css) = CssSelector::parse(selector) else {
-        return Vec::new();
-    };
-    let root = if document_mode {
-        doc.root_element()
-    } else {
-        wrapper_element(html, doc)
-    };
-    selected_elements(doc, &css)
-        .into_iter()
-        .filter(|element| is_descendant_or_self(*element, root))
-        .map(|element| light_context_for_element(element, root))
-        .collect()
 }
 
 pub(crate) fn select_contexts_in_element(
@@ -1397,6 +1381,29 @@ fn wrapper_element<'a>(html: &str, doc: &'a Html) -> ElementRef<'a> {
     }
     let root = content_root(doc);
     root.children().find_map(ElementRef::wrap).unwrap_or(root)
+}
+
+pub(crate) fn wrapper_root_id(html: &str, doc: &Html) -> NodeId {
+    wrapper_element(html, doc).id()
+}
+
+pub(crate) fn element_at_root_path<'a>(
+    doc: &'a Html,
+    root_id: NodeId,
+    path: &[usize],
+) -> Option<ElementRef<'a>> {
+    let mut current = ElementRef::wrap(doc.tree.get(root_id)?)?;
+    for index in path {
+        current = current
+            .children()
+            .filter_map(ElementRef::wrap)
+            .nth(*index)?;
+    }
+    Some(current)
+}
+
+pub(crate) fn element_by_id(doc: &Html, node_id: NodeId) -> Option<ElementRef<'_>> {
+    ElementRef::wrap(doc.tree.get(node_id)?)
 }
 
 fn element_attr<'a>(el: &ElementRef<'a>, name: &str) -> Option<&'a str> {
@@ -1549,18 +1556,12 @@ fn collect_matching_elements<'a>(
 
 /// Select descendant-or-self elements using Jsoup's `getElementsBy*` family
 /// directly on an already parsed document subtree.
-pub(crate) fn select_by_in_document(
-    doc: &Html,
-    html: &str,
-    document_mode: bool,
-    path: &[usize],
+pub(crate) fn select_by_in_element(
+    root: ElementRef<'_>,
     op: &str,
     key: &str,
     value: &str,
 ) -> Vec<SelectedContext> {
-    let Some(root) = element_at_path(html, doc, document_mode, path) else {
-        return Vec::new();
-    };
     let matches = collect_matching_elements(root, op, key, value);
     matching_contexts(root, &matches)
 }
@@ -2308,18 +2309,12 @@ fn unwrap_node(doc: &mut Html, node_id: NodeId) {
 /// Apply a JS DOM mutation directly to the registered document tree.
 pub(crate) fn mutate_document_tree(
     doc: &mut Html,
-    html: &str,
-    document_mode: bool,
+    root_id: NodeId,
     path: &[usize],
     op: &str,
     name: &str,
     value: &str,
 ) -> Option<DocumentMutation> {
-    let root_id = if document_mode {
-        doc.root_element().id()
-    } else {
-        wrapper_element(html, doc).id()
-    };
     let target_id = node_id_at_path(doc, root_id, path)?;
     let tag = doc
         .tree
@@ -2437,54 +2432,13 @@ pub(crate) fn mutate_document_tree(
     Some(DocumentMutation { root, target })
 }
 
-/// Return the current outer HTML at an element path, if it still exists.
-pub(crate) fn element_at_path<'a>(
-    html: &str,
-    doc: &'a Html,
-    document_mode: bool,
-    path: &[usize],
-) -> Option<ElementRef<'a>> {
-    let mut current = if document_mode {
-        doc.root_element()
-    } else {
-        wrapper_element(html, doc)
-    };
-    for index in path {
-        current = current
-            .children()
-            .filter_map(ElementRef::wrap)
-            .nth(*index)?;
-    }
-    Some(current)
-}
-
-pub(crate) fn outer_html_at_path_in_doc(
-    html: &str,
+pub(crate) fn context_at_root_in_doc(
     doc: &Html,
-    document_mode: bool,
-    path: &[usize],
-) -> Option<String> {
-    element_at_path(html, doc, document_mode, path).map(|element| outer_html(&element))
-}
-
-pub(crate) fn context_at_path_in_doc(
-    html: &str,
-    doc: &Html,
-    document_mode: bool,
+    root_id: NodeId,
     path: &[usize],
 ) -> Option<SelectedContext> {
-    let root = if document_mode {
-        doc.root_element()
-    } else {
-        wrapper_element(html, doc)
-    };
-    let mut current = root;
-    for index in path {
-        current = current
-            .children()
-            .filter_map(ElementRef::wrap)
-            .nth(*index)?;
-    }
+    let root = element_by_id(doc, root_id)?;
+    let current = element_at_root_path(doc, root_id, path)?;
     Some(context_for_element(current, root))
 }
 
