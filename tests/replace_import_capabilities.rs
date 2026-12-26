@@ -26,14 +26,20 @@ impl StaticTransport {
 }
 
 impl HttpTransport for StaticTransport {
-    fn send(&self, request: HttpRequest) -> rule_rt::Result<HttpResponse> {
-        self.requests.lock().unwrap().push(request.clone());
-        Ok(HttpResponse {
-            status: self.status,
-            final_url: request.url,
-            headers: HashMap::from([("content-type".to_string(), self.content_type.to_string())]),
-            body: self.body.as_bytes().to_vec(),
-        })
+    #[allow(clippy::redundant_closure_call)]
+    fn send(&self, request: HttpRequest, done: rule_rt::HttpCompletion) {
+        done((|| -> rule_rt::Result<HttpResponse> {
+            self.requests.lock().unwrap().push(request.clone());
+            Ok(HttpResponse {
+                status: self.status,
+                final_url: request.url,
+                headers: HashMap::from([(
+                    "content-type".to_string(),
+                    self.content_type.to_string(),
+                )]),
+                body: self.body.as_bytes().to_vec(),
+            })
+        })());
     }
 }
 

@@ -11,27 +11,26 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use rule_rt::{
-    Config, Engine, HostBridge, HttpRequest, HttpResponse, HttpTransport, ParsedBody, Result,
-};
+use rule_rt::{Config, Engine, HostBridge, HttpRequest, HttpResponse, HttpTransport, ParsedBody};
 
 struct FixtureTransport {
     body: String,
 }
 
 impl HttpTransport for FixtureTransport {
-    fn send(&self, _request: HttpRequest) -> Result<HttpResponse> {
+    #[allow(clippy::redundant_closure_call)]
+    fn send(&self, _request: HttpRequest, done: rule_rt::HttpCompletion) {
         let mut headers = HashMap::new();
         headers.insert(
             "content-type".to_string(),
             "text/html; charset=utf-8".to_string(),
         );
-        Ok(HttpResponse {
+        done(Ok(HttpResponse {
             status: 200,
             final_url: "http://bench.test/search".to_string(),
             headers,
             body: self.body.as_bytes().to_vec(),
-        })
+        }));
     }
 }
 

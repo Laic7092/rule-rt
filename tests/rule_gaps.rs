@@ -24,25 +24,28 @@ impl PathTransport {
 }
 
 impl HttpTransport for PathTransport {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
-        let path = url::Url::parse(&request.url)
-            .map(|url| url.path().to_string())
-            .unwrap_or_else(|_| request.url.clone());
-        let body = self
-            .routes
-            .get(&path)
-            .or_else(|| self.routes.get("*"))
-            .cloned()
-            .unwrap_or_else(|| "missing".to_string());
-        Ok(HttpResponse {
-            status: 200,
-            final_url: request.url,
-            headers: HashMap::from([(
-                "Content-Type".to_string(),
-                "text/html; charset=utf-8".to_string(),
-            )]),
-            body: body.into_bytes(),
-        })
+    #[allow(clippy::redundant_closure_call)]
+    fn send(&self, request: HttpRequest, done: rule_rt::HttpCompletion) {
+        done((|| -> Result<HttpResponse> {
+            let path = url::Url::parse(&request.url)
+                .map(|url| url.path().to_string())
+                .unwrap_or_else(|_| request.url.clone());
+            let body = self
+                .routes
+                .get(&path)
+                .or_else(|| self.routes.get("*"))
+                .cloned()
+                .unwrap_or_else(|| "missing".to_string());
+            Ok(HttpResponse {
+                status: 200,
+                final_url: request.url,
+                headers: HashMap::from([(
+                    "Content-Type".to_string(),
+                    "text/html; charset=utf-8".to_string(),
+                )]),
+                body: body.into_bytes(),
+            })
+        })());
     }
 }
 
@@ -304,14 +307,17 @@ struct CaptureBrowser {
 }
 
 impl BrowserCapability for CaptureBrowser {
-    fn render(&self, request: BrowserRequest) -> Result<BrowserResponse> {
-        self.seen.lock().unwrap().push(request.clone());
-        Ok(BrowserResponse {
-            final_url: request.url,
-            html: "<div id='c'>hello</div>".to_string(),
-            status: 200,
-            ..Default::default()
-        })
+    #[allow(clippy::redundant_closure_call)]
+    fn render(&self, request: BrowserRequest, done: rule_rt::BrowserCompletion) {
+        done((|| -> Result<BrowserResponse> {
+            self.seen.lock().unwrap().push(request.clone());
+            Ok(BrowserResponse {
+                final_url: request.url,
+                html: "<div id='c'>hello</div>".to_string(),
+                status: 200,
+                ..Default::default()
+            })
+        })());
     }
 }
 

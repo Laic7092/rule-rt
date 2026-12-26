@@ -4,6 +4,18 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+/// A host-renderable variable declaration from a native JavaScript source.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SourceVariable {
+    pub name: String,
+    pub label: String,
+    pub description: String,
+    pub required: bool,
+    pub secret: bool,
+    pub default_value: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BookSource {
@@ -55,6 +67,9 @@ pub struct BookSource {
     pub respond_time: Option<i64>,
     pub book_source_comment: Option<String>,
     pub variable_comment: Option<String>,
+    /// Native JavaScript source script (non-Legado input format).
+    #[serde(skip)]
+    pub native_js: Option<String>,
 }
 
 impl BookSource {

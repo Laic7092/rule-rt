@@ -43,7 +43,10 @@ pub struct Imported {
     pub declared_kind: Option<String>,
     pub url: Option<String>,
     pub origin: Origin,
+    /// Legacy raw book source objects, kept for callers that inspect fields.
     pub book_sources: Vec<Value>,
+    /// Native JavaScript versions of `book_sources` (and raw `.js` imports).
+    pub book_scripts: Vec<String>,
     pub rss_sources: Vec<Value>,
     pub replace_rules: Vec<Value>,
     pub unknown: usize,
@@ -51,7 +54,10 @@ pub struct Imported {
 
 impl Imported {
     fn total(&self) -> usize {
-        self.book_sources.len() + self.rss_sources.len() + self.replace_rules.len()
+        self.book_sources.len()
+            + self.book_scripts.len()
+            + self.rss_sources.len()
+            + self.replace_rules.len()
     }
 }
 
@@ -187,6 +193,9 @@ pub fn import_text(text: &str) -> Result<Imported> {
     if text.is_empty() {
         return Err(import_error("the import text is empty"));
     }
+    if crate::native_js::is_native_js_text(text) {
+        return import_inline(text);
+    }
     match parse_share_text(text) {
         Some(link) if is_remote(&link.src) => Err(import_error(format!(
             "this share link points at {}; opening it needs the host to fetch and decode it",
@@ -207,6 +216,9 @@ pub fn decode_payload(src: &str) -> Result<(String, Origin)> {
         return Err(import_error("the import link has no src"));
     }
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return Ok((trimmed.to_string(), Origin::Inline));
+    }
+    if crate::native_js::is_native_js_text(trimmed) {
         return Ok((trimmed.to_string(), Origin::Inline));
     }
     let encoded = trimmed
@@ -294,6 +306,12 @@ fn decode_charset(bytes: &[u8], content_type: Option<&str>) -> String {
 
 pub fn split_sources(body: &str) -> Result<Imported> {
     let body = body.trim().trim_start_matches('\u{feff}').trim();
+    if crate::native_js::is_native_js_text(body) {
+        return Ok(Imported {
+            book_scripts: vec![body.to_string()],
+            ..Imported::default()
+        });
+    }
     if body.starts_with('<') {
         return Err(import_error(
             "the import payload is a web page, not JSON; use the raw file URL \
@@ -325,7 +343,12 @@ fn collect(value: &Value, out: &mut Imported, depth: usize) {
         Value::Object(map) => {
             if let Some(kind) = classify(map) {
                 match kind {
-                    Kind::BookSource => out.book_sources.push(value.clone()),
+                    Kind::BookSource => {
+                        out.book_sources.push(value.clone());
+                        if let Ok(script) = crate::convert::legacy_book_source_to_native_js(value) {
+                            out.book_scripts.push(script);
+                        }
+                    }
                     Kind::RssSource => out.rss_sources.push(value.clone()),
                     Kind::ReplaceRule => out.replace_rules.push(value.clone()),
                 }

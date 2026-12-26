@@ -536,21 +536,23 @@ struct TocConcurrencyTransport {
 }
 
 impl rule_rt::HttpTransport for TocConcurrencyTransport {
-    fn send(&self, request: rule_rt::HttpRequest) -> rule_rt::Result<rule_rt::HttpResponse> {
-        use std::sync::atomic::Ordering;
-        self.requests.lock().unwrap().push(request.url.clone());
-        let path = request
-            .url
-            .strip_prefix(&self.base)
-            .unwrap_or(&request.url)
-            .to_string();
-        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.max_active.fetch_max(now, Ordering::SeqCst);
-        thread::sleep(std::time::Duration::from_millis(60));
-        self.active.fetch_sub(1, Ordering::SeqCst);
-        let body = match path.as_str() {
-            "/toc/1" => {
-                r#"<html><body>
+    #[allow(clippy::redundant_closure_call)]
+    fn send(&self, request: rule_rt::HttpRequest, done: rule_rt::HttpCompletion) {
+        done((|| -> rule_rt::Result<rule_rt::HttpResponse> {
+            use std::sync::atomic::Ordering;
+            self.requests.lock().unwrap().push(request.url.clone());
+            let path = request
+                .url
+                .strip_prefix(&self.base)
+                .unwrap_or(&request.url)
+                .to_string();
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(now, Ordering::SeqCst);
+            thread::sleep(std::time::Duration::from_millis(60));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let body = match path.as_str() {
+                "/toc/1" => {
+                    r#"<html><body>
                 <ul id="list"><li><a href="/content/1">Chapter 1</a></li></ul>
                 <a class="next" href="/toc/2">2</a>
                 <a class="next" href="/toc/3">3</a>
@@ -558,34 +560,35 @@ impl rule_rt::HttpTransport for TocConcurrencyTransport {
                 <a class="next" href="/toc/1">self</a>
                 <a class="next" href="/toc/2">dup</a>
             </body></html>"#
-            }
-            "/toc/2" => {
-                r#"<html><body>
+                }
+                "/toc/2" => {
+                    r#"<html><body>
                 <ul id="list"><li><a href="/content/2">Chapter 2</a></li></ul>
                 <a class="next" href="/toc/99">ignored</a>
             </body></html>"#
-            }
-            "/toc/3" => {
-                r#"<html><body>
+                }
+                "/toc/3" => {
+                    r#"<html><body>
                 <ul id="list"><li><a href="/content/3">Chapter 3</a></li></ul>
             </body></html>"#
-            }
-            "/toc/4" => {
-                r#"<html><body>
+                }
+                "/toc/4" => {
+                    r#"<html><body>
                 <ul id="list"><li><a href="/content/4">Chapter 4</a></li></ul>
             </body></html>"#
-            }
-            _ => "<html><body>missing</body></html>",
-        };
-        Ok(rule_rt::HttpResponse {
-            status: 200,
-            final_url: request.url,
-            headers: std::collections::HashMap::from([(
-                "content-type".to_string(),
-                "text/html; charset=utf-8".to_string(),
-            )]),
-            body: body.as_bytes().to_vec(),
-        })
+                }
+                _ => "<html><body>missing</body></html>",
+            };
+            Ok(rule_rt::HttpResponse {
+                status: 200,
+                final_url: request.url,
+                headers: std::collections::HashMap::from([(
+                    "content-type".to_string(),
+                    "text/html; charset=utf-8".to_string(),
+                )]),
+                body: body.as_bytes().to_vec(),
+            })
+        })());
     }
 }
 
@@ -969,14 +972,17 @@ fn timeout_is_a_total_budget_shared_by_attempts_and_retry_waits() {
     }
 
     impl rule_rt::HttpTransport for AlwaysBusy {
-        fn send(&self, request: rule_rt::HttpRequest) -> rule_rt::Result<rule_rt::HttpResponse> {
-            self.attempts.fetch_add(1, Ordering::SeqCst);
-            Ok(rule_rt::HttpResponse {
-                status: 503,
-                final_url: request.url,
-                headers: HashMap::new(),
-                body: Vec::new(),
-            })
+        #[allow(clippy::redundant_closure_call)]
+        fn send(&self, request: rule_rt::HttpRequest, done: rule_rt::HttpCompletion) {
+            done((|| -> rule_rt::Result<rule_rt::HttpResponse> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(rule_rt::HttpResponse {
+                    status: 503,
+                    final_url: request.url,
+                    headers: HashMap::new(),
+                    body: Vec::new(),
+                })
+            })());
         }
     }
 

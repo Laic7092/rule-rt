@@ -1,7 +1,7 @@
 # Host capability bridge
 
-`rule-rt` is a library, not an application. Host-owned concerns are
-plugged in through `HostBridge`, attached to `Config`:
+`rule-rt` is a library, not an application. Host-owned concerns are plugged in
+through `HostBridge`, attached to `Config`:
 
 ```rust
 let config = Config::default()
@@ -11,8 +11,8 @@ let config = Config::default()
         memory_limit: 64 * 1024 * 1024,
         max_stack_size: 1024 * 1024,
     })
-    .with_transport(Arc::new(MyTransport))
-    .with_browser(Arc::new(MyBrowser))
+    .with_transport(Arc::new(MyAsyncTransport))
+    .with_browser(Arc::new(MyAsyncBrowser))
     .with_variable_store(Arc::new(MyVariableStore))
     .with_cache_store(Arc::new(MyCacheStore))
     .with_cookie_store(Arc::new(MyCookieStore))
@@ -20,29 +20,97 @@ let config = Config::default()
 let engine = Engine::new(config)?;
 ```
 
-## HTTP transport
+## Async HTTP transport
 
-`HttpTransport::send(HttpRequest) -> Result<HttpResponse>` replaces the
-built-in `reqwest` transport. The request contains method, URL, merged headers,
-optional body bytes, timeout, and redirect policy. `HttpResponse` returns raw
-body bytes, status, final URL, and headers.
+`HttpTransport::send` is callback-based and must return immediately:
 
-The engine still performs source header rules, retries, charset decoding,
-URL-option handling, and JS HTTP helpers through the active transport. Without
-an injected `CookieStore`, custom transports own network cookie handling;
-implement `cookie_header` / `set_cookie` so JS `cookie.getCookie` / `setCookie`
-see the same session. With a `CookieStore`, the engine handles HTTP cookie
-injection and `Set-Cookie` persistence itself.
+```rust
+pub trait HttpTransport: Send + Sync {
+    fn send(&self, request: HttpRequest, done: HttpCompletion);
+    // optional cookie helpers: cookie_header / set_cookie / clear_cookies
+}
+```
 
-The effective request timeout is one total budget shared by all retry attempts
-and retry waits for that request. When it expires the engine returns
-`Error::Timeout` (`code = "timeout"`). The default blocking transport checks
-cancellation before sending, after headers, and between response chunks; hosts
-can honor `HttpRequest.cancel` for in-flight aborts. `HttpRequest.timeout` is
-the remaining part of that budget at the moment the request is sent.
+`HttpCompletion = Box<dyn FnOnce(Result<HttpResponse>) + Send + 'static>`.
+The host starts/enqueues the request and invokes `done` later from its async
+runtime or event loop. It must not block inside `send`. `HttpRequest` contains
+method, URL, merged headers, optional body bytes, timeout, redirect policy,
+cancellation token, and an optional `maxResponseBytes` streaming hint.
 
-The default path keeps using `reqwest` (rustls, cookie jar, gzip/brotli/deflate).
-No `reqwest` type appears in the host bridge API.
+The engine performs source header rules, retries, charset decoding, URL-option
+handling, and JS HTTP helpers through the active transport. Without an injected
+`CookieStore`, custom transports own network cookie handling; implement
+`cookie_header` / `set_cookie` so JS `cookie.getCookie` / `setCookie` see the
+same session. With a `CookieStore`, the engine handles HTTP cookie injection
+and `Set-Cookie` persistence itself.
+
+The effective request timeout is a total budget shared by all retry attempts and
+retry waits. When it expires the engine returns `Error::Timeout`
+(`code = "timeout"`). `HttpRequest.cancel` is the active cancellation token;
+hosts can honor it for in-flight aborts. `HttpRequest.timeout` is the remaining
+part of that budget when the request is sent.
+
+The default path uses asynchronous `reqwest` (rustls, async cookie jar,
+gzip/brotli/deflate decoded by the engine) and callback completion. No `reqwest`
+type appears in the host bridge API.
+
+## Browser capability
+
+`BrowserCapability` is the asynchronous counterpart for WebView/login flows:
+
+```rust
+pub trait BrowserCapability: Send + Sync {
+    fn render(&self, request: BrowserRequest, done: BrowserCompletion);
+    fn open(&self, request: BrowserRequest, done: BrowserCompletion) {
+        self.render(request, done);
+    }
+    fn verification_code(&self, image_url: &str, done: VerificationCompletion) {
+        done(Err(Error::UnsupportedRule { /* ... */ }));
+    }
+}
+```
+
+- `render` handles `webView` URL options and `java.webView*`
+- `open` handles `java.startBrowser*` flows that may wait for user interaction
+- `verification_code` supplies `java.getVerificationCode`
+
+Each method returns immediately and completes later through its callback. There
+is no polling broker. Requests include URL, optional inline HTML, method,
+headers, body, optional JS snippet, title, timeout, `wait_for_user`, and a
+cancellation token. Responses provide rendered HTML, final URL, status, headers,
+and cookies. Browser responses go through the same `max_response_bytes` limit as
+HTTP bodies. Without a configured `BrowserCapability`, browser-dependent
+operations return a typed `UnsupportedRule` error.
+
+## Async sessions and callbacks
+
+`SourceSession` and `RssSession` launch typed engine operations without blocking
+the host:
+
+```rust
+let session = SourceSession::new(compiled);
+let (tx, rx) = std::sync::mpsc::sync_channel(1);
+let handle = session.search("rust", 1, move |result| {
+    // Completion callback, called from an engine worker thread. Bridge it to
+    // your event loop / Promise / Future with a channel or callback adapter.
+    let _ = tx.send(result);
+})?;
+// `search` returns immediately; the host event loop stays free.
+// Optional cancellation:
+handle.cancel();
+let books = rx.recv_timeout(Duration::from_secs(15))??;
+```
+
+Operations run on the source's bounded worker pool (`Config::thread_count`).
+`SourceSession` covers `explore_entries`, `explore`, `search`, `info`, `toc`,
+`toc_outcome`, `content`, `content_outcome`, `decode_cover_url`, `fetch_bytes`,
+`download_resources`, and `spawn` for custom operations. `RssSession` has the
+RSS equivalents. `OperationHandle` is cloneable and exposes `cancel`, `token`,
+and `is_cancelled`; dropping it does not cancel the operation.
+
+The synchronous `CompiledSource` / `CompiledRssSource` methods and CLI commands
+remain available for tools and tests; they internally wait on the same
+callback-based I/O and therefore never require host polling.
 
 ## Persistence stores
 
@@ -58,14 +126,14 @@ When omitted, the engine uses per-compiled-source in-memory defaults.
   `MemoryCacheStore` supports capacity-bounded LRU eviction, default/explicit
   TTL, and clear. `CompiledSource` / `CompiledRssSource` also expose
   `cache_get`, `cache_set(key, value, ttl)`, and `cache_remove`.
-- `CookieStore`: `cookie_header`, `set_cookie`, `clear_cookies`. When
-  supplied, it replaces transport-local cookie helpers for engine HTTP and
-  browser responses, injects cookies into outgoing requests, records
-  `Set-Cookie` response headers, and persists sessions across compiled source
-  instances. `MemoryCookieStore` is available for host use and enforces basic
-  RFC 6265 `Domain`, `Path`, `Secure`, replacement, and deletion semantics.
+- `CookieStore`: `cookie_header`, `set_cookie`, `clear_cookies`. When supplied,
+  it replaces transport-local cookie helpers for engine HTTP and browser
+  responses, injects cookies into outgoing requests, records `Set-Cookie`
+  response headers, and persists sessions across compiled source instances.
+  `MemoryCookieStore` is available for host use and enforces basic RFC 6265
+  `Domain`, `Path`, `Secure`, replacement, and deletion semantics.
 
-`CompiledSource` exposes the stable host-facing APIs for these stores:
+`CompiledSource` exposes stable host-facing APIs for these stores:
 
 - `source_variable` / `set_source_variable` (`source.getVariable/setVariable`)
 - `source_get` / `source_put` / `source_remove` (`source.get/put`)
@@ -97,123 +165,8 @@ can serve cached/offline responses or combine with the engine cache.
 
 Events derive `Serialize` with a tagged `type` field, so hosts can forward them
 to logs, progress UI, or task orchestration. Emission is synchronous on the
-calling thread and optional; an unconsumed event sink adds no queue.
-
-## Browser capability
-
-`BrowserCapability` covers capabilities the engine must not bundle:
-
-- `render(BrowserRequest) -> Result<BrowserResponse>` for `webView` URL
-  options and `java.webView*`
-- `open(BrowserRequest)` for `java.startBrowser*` flows that may wait for user
-  interaction (login/verification)
-- `verification_code(image_url)` for `java.getVerificationCode`
-
-Requests include URL, optional inline HTML, method, headers, body, optional JS
-snippet, title, timeout, and `wait_for_user`. Responses provide rendered HTML,
-final URL, status, headers, and cookies to apply to the source session. Browser
-responses go through the same `max_response_bytes` limit as HTTP bodies.
-
-Without a configured `BrowserCapability`, browser-dependent operations return a
-typed `UnsupportedRule` error instead of silently degrading.
-
-## Asynchronous WebView handshake
-
-For UI/WebView event loops that cannot block inside `render`/`open`, configure
-a `BrowserBroker` with `HostBridge::with_browser_broker` or use the built-in
-`BrowserHandshakeQueue` via `with_browser_queue`. The engine generates a stable
-`request_id`, submits a `BrowserHandshakeRequest`, and polls for completion
-while honoring cancellation and optional `timeout_ms`.
-
-```rust
-let queue = Arc::new(BrowserHandshakeQueue::new());
-let config = Config::default().with_browser_queue(queue.clone());
-// Host side, on a UI thread or async bridge:
-if let Some(pending) = queue.next_request_timeout(Duration::from_millis(100)) {
-    queue.complete(&pending.request_id, Ok(response));
-}
-```
-
-- `BrowserBroker::submit/poll/cancel` is the low-level protocol; implement it
-  directly to plug into an existing async WebView framework.
-- `BrowserHandshakeQueue` provides `next_request` /
-  `next_request_timeout` / `complete` / `cancel` for thread-based bridges.
-- `BrowserStarted` and `BrowserFinished` events include the `request_id`.
-- `BrowserBroker::verification_code` can provide `java.getVerificationCode`
-  results; otherwise the sync `BrowserCapability` hook is used.
-
-## Deferred task protocol
-
-`TaskBroker` + `TaskHandle` expose the same suspension model as a serializable,
-FFI-friendly task protocol. The engine runs one operation on a task worker
-with its own cancel token. Browser and verification requests become normal
-`TaskRequest` values; the worker suspends in place and resumes when the host
-answers with `TaskResponse`, without replaying the operation or encoding
-control flow into error strings.
-
-`TaskBroker` implements both `HttpTransport` and `BrowserBroker`, so a host
-without a blocking network stack can defer HTTP and browser work through the
-same event loop:
-
-```rust
-let broker = Arc::new(TaskBroker::new());
-let engine = Engine::new(Config::default().with_host(broker.host_bridge()))?;
-let source = engine.compile_json(raw)?;
-let session = SourceSession::new(source, broker.clone());
-let task = session.search("key", 1)?;
-
-// Host loop: any thread or event loop can pump requests.
-if let Some(request) = task.next_request_timeout(Duration::from_millis(100)) {
-    let json = serde_json::to_string(&request)?;
-    // ...load WebView / ask user / decode image, then respond...
-    let response: TaskResponse = serde_json::from_str(&reply)?;
-    task.complete(request.request_id(), response);
-}
-let result = task.wait()?;
-```
-
-- `TaskBroker::host_bridge()` wires the broker as HTTP transport, browser
-  broker, and event sink at once; add stores or other capabilities on the
-  returned `HostBridge`.
-- `SourceSession` / `RssSession` own a compiled source handle and spawn typed
-  operations (`search`, `explore`, `info`, `toc`, `content`, RSS equivalents)
-  on a broker. `spawn(|compiled| ...)` covers custom operations.
-
-- `TaskRequest` variants are `browser`, `verification_code`, and `http` (JSON
-  tagged by `type`, with `taskId` and `requestId`); `TaskResponse` carries the
-  matching response/error (`browser`/`browser_error`,
-  `verification_code`/`verification_error`, `http`/`http_error`).
-- One `TaskBroker` can be shared by concurrent tasks. `TaskHandle`
-  requests/cancellation are isolated by `task_id`; `TaskBroker::next_request`
-  is a shared pump over all tasks, while `next_request_for(task_id, ...)`
-  filters one task.
-- `HttpRequest.timeout` serializes as `timeoutMs` in protocol JSON. Cookie
-  helpers on the deferred transport are empty; inject a `CookieStore` when the
-  engine should manage cookies for deferred requests.
-- Requests are active until completed, cancelled, or failed. Completing twice,
-  using an unknown id, or mismatching the request kind returns `false`.
-- `TaskHandle::cancel` cancels the task token and clears pending requests;
-  dropping a handle also cancels its worker. `TaskHandle::wait` joins the
-  worker and maps a panic to `Error::Host`.
-- `HttpRequest`, `HttpResponse`, `BrowserRequest`, `BrowserResponse`,
-  `TaskRequest`, and `TaskResponse` derive `Serialize`/`Deserialize` with
-  camelCase fields; cancellation tokens are not serialized.
-- `TaskBroker` also implements `EventSink`. When attached via
-  `host_bridge()` or `with_event_sink`, emitted `EngineEvent`s are queued as
-  `TaskEvent { task_id, event }` and can be drained with `next_event` /
-  `next_event_timeout` (or per-task `next_event_for`), keeping logs,
-  progress, and warnings correlated with their task on the host loop. The
-  backlog is bounded (default 4096, oldest dropped first; configurable with
-  `with_event_capacity`).
-- `Error::code()` returns stable machine-readable codes (`cancelled`,
-  `timeout`, `host`, `http`, `js`, ...), `Error::Timeout` distinguishes
-  deadline failures from transport errors, and `Error` serializes as
-  `{ code, message }` (`ErrorInfo`) for FFI replies.
-- See `examples/task_host.rs` for a minimal host loop with deferred HTTP and
-  correlated events.
-- FFI hosts can keep `CompiledSource`/`TaskBroker` handles on the native side
-  and pass only request/response JSON across the boundary, instead of
-  resending source JSON or replaying the whole pipeline.
+worker thread that produced the event and optional; an unconsumed event sink
+adds no queue.
 
 ## Cancellation and concurrency control
 
@@ -221,19 +174,17 @@ let result = task.wait()?;
   cancellation-aware `sleep`. `CompiledSource::cancellation()` and
   `CompiledRssSource::cancellation()` expose source-scoped tokens;
   `with_cancel(&token, |source| ...)` adds a call-scoped token.
+- `OperationHandle::cancel` cancels a `SourceSession`/`RssSession` operation.
 - Cancellation is checked before and between retries, rate-limit waits,
-  pagination pages, rule-list items, and by the QuickJS interrupt handler, so
-  cancelled operations return `Error::Cancelled` instead of continuing.
+  pagination pages, rule-list items, async HTTP waits, and by the QuickJS
+  interrupt handler, so cancelled operations return `Error::Cancelled`.
 - `HttpRequest.cancel` and `BrowserRequest.cancel` carry the active token to
-  host capabilities. The default blocking transport is stopped between
-  attempts, before/after headers, and between response chunks; a read that is
-  already blocked in the socket stack wakes at the next chunk or the request
-  deadline. Hosts that need immediate in-flight abort can honor
-  `HttpRequest.cancel` directly, or use `TaskBroker` whose deferred waits poll
-  cancellation every few milliseconds.
-- Built-in `reqwest` redirects are capped at
-  `net_core::MAX_REDIRECTS` (10). Host transports receive `follow_redirects`
-  and own redirect-loop handling for their own network stack.
+  host capabilities. Built-in async `reqwest` checks cancellation between body
+  chunks; host transports can honor `HttpRequest.cancel` directly.
+- Native JS `legado.fetch` / `legado.http.*` are genuinely concurrent: each call
+  starts an independent engine worker HTTP job and returns a Promise. Engine
+  worker threads wait on host callbacks, while the host never blocks or polls.
+- Built-in `reqwest` redirects are capped at `net_core::MAX_REDIRECTS` (10).
 - `concurrentRate` follows upstream window semantics and is shared per source
   URL across compiled instances. `TaskScope::map` runs work with bounded
   parallelism, preserves input order, fails fast on the first error, and
@@ -269,8 +220,10 @@ downloads it:
 - `Engine::import_text` / `parse_share_text` / `decode_bytes` /
   `split_sources`: side-effect-free parsing of share links, base64/data URLs,
   gzip payloads, and mixed JSON into book sources, RSS sources, and replace
-  rules. The engine never fetches remote import URLs or writes a source
-  registry; the host fetches bytes through its transport if needed.
+  rules. Legacy book sources are also converted into native JS in
+  `Imported.book_scripts`. The engine never fetches remote import URLs or
+  writes a source registry; the host fetches bytes through its transport if
+  needed.
 
 ## Pagination and JavaScript governance
 
@@ -279,7 +232,8 @@ downloads it:
   hitting a cap still sets `truncated` and returns a warning.
 - `Config::with_js_config(JsConfig)` sets the per-evaluation wall-clock
   timeout, QuickJS memory limit, and native stack size. Cancellation remains
-  an independent interrupt source.
+  an independent interrupt source. Waiting for async host I/O does not consume
+  the JS execution timeout.
 - `Config::with_max_response_bytes(n)` overrides the default 64 MiB decoded
   HTTP/browser response body limit; `Config::without_max_response_bytes()`
   disables it. Oversized responses return an `http` error before parsing.
@@ -299,9 +253,7 @@ downloads it:
   caches. `java.getString`/`java.getElements` parse HTML through the evaluation
   document cache instead of reparsing the same content per helper call.
 - QuickJS loads the bundled `CryptoJS` and the Java/Jsoup/OkHttp compatibility
-  layer lazily through global getters on first access. Globals such as `java`,
-  `org`, `source`, `book`, `cookie`, `cache` and `CryptoJS` have the same API,
-  but evaluations that do not touch them avoid parsing those bundles.
+  layer lazily through global getters on first access.
 - `ruleToc.formatJs` runs per chapter after TOC parsing with upstream
   bindings (`index` 1-based, `title`, `chapter`, `gInt`); returned strings
   replace chapter titles, while failures become `toc` warnings without
@@ -309,8 +261,8 @@ downloads it:
 
 ## Cargo features
 
-- `http` (default): built-in `reqwest` transport. Disable it for hosts that
-  always inject an `HttpTransport`; requests without one return an explicit
+- `http` (default): built-in async `reqwest` transport. Disable it for hosts
+  that always inject an `HttpTransport`; requests without one return an explicit
   unsupported error.
 - `js` (default): embedded QuickJS sandbox. Disable it for native-only builds;
   JavaScript-dependent rules return an explicit unsupported error.

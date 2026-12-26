@@ -42,6 +42,7 @@ pub struct RuntimeState {
     pub rss_article: Option<Arc<RssArticle>>,
     pub cancel: CancelToken,
     pub js: JsConfig,
+    pub workers: std::sync::Arc<crate::async_runtime::WorkerPool>,
 }
 
 /// Resource governance for the embedded JavaScript runtime.
@@ -189,6 +190,7 @@ const MAX_SESSION_EVALS: u64 = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct JsSessionKey {
     js_lib: String,
+    native_js: String,
     source_info: String,
     book_info: String,
     chapter_info: String,
@@ -264,6 +266,58 @@ thread_local! {
     static ACTIVE_CONTENT: RefCell<Option<Rc<ContentScope>>> = const { RefCell::new(None) };
     static ACTIVE_CONTENT_CACHE: RefCell<ContentScopeCache> =
         RefCell::new(ContentScopeCache::default());
+    static ACTIVE_ASYNC_HTTP: RefCell<Option<Rc<AsyncHttpHub>>> = const { RefCell::new(None) };
+}
+
+struct AsyncHttpCompletion {
+    id: u64,
+    result: std::result::Result<String, String>,
+}
+
+struct AsyncHttpHub {
+    sender: std::sync::mpsc::Sender<AsyncHttpCompletion>,
+    receiver: RefCell<std::sync::mpsc::Receiver<AsyncHttpCompletion>>,
+    next_id: Cell<u64>,
+    pending: Cell<usize>,
+    cancel: CancelToken,
+}
+
+impl AsyncHttpHub {
+    fn new(cancel: CancelToken) -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        Self {
+            sender,
+            receiver: RefCell::new(receiver),
+            next_id: Cell::new(0),
+            pending: Cell::new(0),
+            cancel,
+        }
+    }
+}
+
+struct AsyncHttpHubGuard {
+    previous: Option<Rc<AsyncHttpHub>>,
+    hub: Rc<AsyncHttpHub>,
+}
+
+impl Drop for AsyncHttpHubGuard {
+    fn drop(&mut self) {
+        self.hub.cancel.cancel();
+        ACTIVE_ASYNC_HTTP.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+fn install_async_http_hub() -> AsyncHttpHubGuard {
+    let cancel = crate::cancel::current()
+        .map(|token| token.child())
+        .unwrap_or_default();
+    let hub = Rc::new(AsyncHttpHub::new(cancel));
+    let previous = ACTIVE_ASYNC_HTTP.with(|slot| slot.borrow_mut().replace(hub.clone()));
+    AsyncHttpHubGuard { previous, hub }
+}
+
+fn active_async_http() -> Option<Rc<AsyncHttpHub>> {
+    ACTIVE_ASYNC_HTTP.with(|slot| slot.borrow().clone())
 }
 
 struct RegisteredDoc {
@@ -739,6 +793,7 @@ pub fn eval_url_script(
 
 fn install_runtime_libraries(ctx: &Ctx<'_>) -> Result<()> {
     eval_raw(ctx, include_str!("js_shim.js")).map_err(Error::Js)?;
+    eval_raw(ctx, include_str!("js_shim_native.js")).map_err(Error::Js)?;
     Ok(())
 }
 
@@ -746,18 +801,27 @@ fn eval_source_lib(ctx: &Ctx<'_>, state: Option<&RuntimeState>) -> Result<()> {
     let Some(source) = state else {
         return Ok(());
     };
-    let Some(lib) = source
+    if let Some(lib) = source
         .source
         .js_lib
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    else {
-        return Ok(());
-    };
-    eval_raw(ctx, lib)
-        .map(|_| ())
-        .map_err(|error| Error::Js(format!("jsLib failed: {error}")))
+    {
+        eval_raw(ctx, lib)
+            .map_err(|error| Error::Js(format!("jsLib failed: {error}")))?;
+    }
+    if let Some(native) = source
+        .source
+        .native_js
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        eval_raw(ctx, native)
+            .map_err(|error| Error::Js(format!("native JS source failed to load: {error}")))?;
+    }
+    Ok(())
 }
 
 fn source_info_value(source: &BookSource) -> serde_json::Value {
@@ -854,6 +918,9 @@ fn session_key(state: Option<&RuntimeState>) -> JsSessionKey {
         .to_string();
     JsSessionKey {
         js_lib,
+        native_js: state
+            .and_then(|state| state.source.native_js.clone())
+            .unwrap_or_default(),
         source_info: state
             .map(|state| source_info_value(&state.source).to_string())
             .unwrap_or_default(),
@@ -964,6 +1031,7 @@ fn with_js_context<R>(
     let _deadline_guard = install_active_deadline(deadline.clone());
     let nested = JS_SESSION_ACTIVE.with(|active| active.replace(true));
     let _active_guard = SessionActiveGuard { previous: nested };
+    let _async_http_guard = install_async_http_hub();
     let result = if nested {
         // Re-entrant evaluation (for example a JS rule calling a Java helper
         // that evaluates another rule) cannot share the locked session runtime.
@@ -2064,6 +2132,116 @@ fn install_host_functions<'js>(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<
 
     native
         .set(
+            "ruleString",
+            Function::new(
+                ctx.clone(),
+                |rule: String, html: String, base_url: String| -> String {
+                    rule_string_with_base(&rule, &html, &base_url)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "ruleList",
+            Function::new(
+                ctx.clone(),
+                |rule: String, html: String, base_url: String| -> String {
+                    rule_list_with_base(&rule, &html, &base_url)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "ruleElements",
+            Function::new(
+                ctx.clone(),
+                |rule: String, html: String, base_url: String| -> String {
+                    rule_elements_with_base(&rule, &html, &base_url)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "renderRule",
+            Function::new(ctx.clone(), |template: String, base_url: String| -> String {
+                render_rule_with_base(&template, &base_url)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "fetchRuleAsync",
+            Function::new(ctx.clone(), |template: String, base_url: String| -> String {
+                start_async_fetch_rule(&template, &base_url)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "httpAsync",
+            Function::new(
+                ctx.clone(),
+                |method: String,
+                 url: String,
+                 body: String,
+                 headers_json: String,
+                 _base_url: String|
+                 -> String {
+                    let extra_headers: HashMap<String, String> =
+                        serde_json::from_str(&headers_json).unwrap_or_default();
+                    let method_upper = method.trim().to_ascii_uppercase();
+                    let default_method = Some(method_upper.clone());
+                    let default_body =
+                        (!body.is_empty() || method_upper == "POST").then_some(body);
+                    start_async_http_job(url, extra_headers, default_method, default_body)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "resolveUrl",
+            Function::new(ctx.clone(), |value: String, base_url: String| -> String {
+                resolve_url_with_base(&value, &base_url)
+            })
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "replaceRegex",
+            Function::new(
+                ctx.clone(),
+                |text: String, raw: String, base_url: String| -> String {
+                    replace_regex_text(&text, &raw, &base_url)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
+            "evalScriptIn",
+            Function::new(
+                ctx.clone(),
+                |script: String, html: String, base_url: String| -> String {
+                    eval_script_in(&script, &html, &base_url)
+                },
+            )
+            .map_err(js_err)?,
+        )
+        .map_err(js_err)?;
+    native
+        .set(
             "jsonPath",
             Function::new(ctx.clone(), |json: String, path: String| -> String {
                 let value: serde_json::Value =
@@ -2245,6 +2423,115 @@ fn run_script(ctx: &Ctx<'_>, script: &str) -> Result<String> {
     run_script_mode(ctx, script, false)
 }
 
+fn wait_async_http_completion() -> Result<Option<AsyncHttpCompletion>> {
+    let Some(hub) = active_async_http() else {
+        return Ok(None);
+    };
+    if hub.pending.get() == 0 {
+        return Ok(None);
+    }
+    // Waiting for network I/O is not JavaScript execution time.
+    let _deadline_guard = active_deadline().map(|deadline| deadline.guard());
+    loop {
+        crate::cancel::check()?;
+        let receiver = hub.receiver.borrow();
+        match receiver.try_recv() {
+            Ok(completion) => {
+                drop(receiver);
+                hub.pending.set(hub.pending.get().saturating_sub(1));
+                return Ok(Some(completion));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(Error::Host(
+                    "async HTTP completion channel disconnected".to_string(),
+                ));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        match receiver.recv_timeout(Duration::from_millis(10)) {
+            Ok(completion) => {
+                drop(receiver);
+                hub.pending.set(hub.pending.get().saturating_sub(1));
+                return Ok(Some(completion));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Error::Host(
+                    "async HTTP completion channel disconnected".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+fn settle_async_http_completion(ctx: &Ctx<'_>, completion: AsyncHttpCompletion) -> Result<()> {
+    let settle: Function = ctx
+        .globals()
+        .get("__nativeSettleAsync")
+        .map_err(js_err)?;
+    let id = completion.id.to_string();
+    let call_result = match completion.result {
+        Ok(payload) => settle.call::<_, ()>((id, true, payload)),
+        Err(error) => settle.call::<_, ()>((id, false, error)),
+    };
+    call_result.map_err(|error| {
+        let caught = ctx.catch();
+        if let Some(exception) = caught.as_exception() {
+            let message = exception.message().unwrap_or_default();
+            return Error::Js(format!("async HTTP settle failed: {message}"));
+        }
+        Error::Js(format!("async HTTP settle failed: {error}"))
+    })
+}
+
+fn resolve_script_value<'js>(ctx: &Ctx<'js>, value: JsValue<'js>) -> Result<JsValue<'js>> {
+    let mut current = value;
+    loop {
+        let Some(promise) = current.as_promise() else {
+            return Ok(current);
+        };
+        let resolved = loop {
+            crate::cancel::check()?;
+            if active_deadline().is_some_and(|deadline| deadline.expired()) {
+                return Err(Error::Timeout {
+                    operation: "javascript promise".to_string(),
+                    after_ms: js_config(active_runtime().as_deref()).timeout.as_millis() as u64,
+                });
+            }
+            match promise.result::<JsValue>() {
+                Some(Ok(value)) => break value,
+                Some(Err(_)) => {
+                    let caught = ctx.catch();
+                    let message = if let Some(exception) = caught.as_exception() {
+                        let message = exception.message().unwrap_or_default();
+                        let stack = exception.stack().unwrap_or_default();
+                        format!("{message}\n{stack}").trim().to_string()
+                    } else if let Some(string) = caught.as_string() {
+                        string.to_string().unwrap_or_default()
+                    } else {
+                        "promise rejected".to_string()
+                    };
+                    return Err(Error::Js(message));
+                }
+                None => {
+                    if ctx.execute_pending_job() {
+                        continue;
+                    }
+                    if let Some(completion) = wait_async_http_completion()? {
+                        settle_async_http_completion(ctx, completion)?;
+                        continue;
+                    }
+                    return Err(Error::Js(
+                        "Promise is still pending after all queued jobs and host requests completed"
+                            .to_string(),
+                    ));
+                }
+            }
+        };
+        current = resolved;
+    }
+}
+
 fn run_script_mode(ctx: &Ctx<'_>, script: &str, scalar: bool) -> Result<String> {
     let mut value = match eval_raw(ctx, script) {
         Ok(value) => value,
@@ -2269,6 +2556,7 @@ fn run_script_mode(ctx: &Ctx<'_>, script: &str, scalar: bool) -> Result<String> 
             }
         }
     }
+    value = resolve_script_value(ctx, value)?;
     let scalar_array = scalar && value.is_array();
     ctx.globals()
         .set("__resultForOutput", value)
@@ -2529,6 +2817,203 @@ fn get_elements_from_html_in(
             .filter(|value| !value.trim().is_empty())
             .collect())
     })
+}
+
+fn current_operation_vars() -> HashMap<String, String> {
+    if let Some(state) = active_runtime() {
+        return build_operation_vars(
+            &state.source,
+            &state.variables,
+            state.key.as_deref(),
+            state.page,
+            state.book.as_deref(),
+            state.chapter.as_deref(),
+        );
+    }
+    active_content()
+        .map(|content| content.vars.as_ref().clone())
+        .unwrap_or_default()
+}
+
+fn current_base_url(fallback: &str) -> String {
+    if !fallback.trim().is_empty() {
+        return fallback.trim().to_string();
+    }
+    if let Some(content) = active_content() {
+        if !content.base_url.trim().is_empty() {
+            return content.base_url.to_string();
+        }
+    }
+    active_runtime()
+        .map(|state| state.source_base.to_string())
+        .unwrap_or_default()
+}
+
+fn content_scope_with_base(html: &str, base_url: &str) -> ContentScope {
+    let base = current_base_url(base_url);
+    ContentScope {
+        body: ContentBody::Html(Rc::from(html)),
+        base_url: Rc::from(base.as_str()),
+        vars: Rc::new(current_operation_vars()),
+    }
+}
+
+fn rule_string_with_base(rule: &str, html: &str, base_url: &str) -> String {
+    let content = content_scope_with_base(html, base_url);
+    get_string_from_html_in(rule, html, &content).unwrap_or_default()
+}
+
+fn rule_list_with_base(rule: &str, html: &str, base_url: &str) -> String {
+    let content = content_scope_with_base(html, base_url);
+    get_string_list_from_html_in(rule, html, &content)
+        .map(|values| serde_json::to_string(&values).unwrap_or_else(|_| "[]".into()))
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
+fn rule_elements_with_base(rule: &str, html: &str, base_url: &str) -> String {
+    let content = content_scope_with_base(html, base_url);
+    get_elements_from_html_in(rule, html, &content)
+        .map(|values| serde_json::to_string(&values).unwrap_or_else(|_| "[]".into()))
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
+fn render_rule_with_base(template: &str, base_url: &str) -> String {
+    let base = current_base_url(base_url);
+    let base = if base.is_empty() {
+        active_runtime()
+            .map(|state| state.source.book_source_url.clone())
+            .unwrap_or_default()
+    } else {
+        base
+    };
+    let vars = current_operation_vars();
+    crate::rule::render_url_rule(template, &base, &vars).unwrap_or_else(|_| template.to_string())
+}
+
+fn resolve_url_with_base(value: &str, base_url: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    let base = current_base_url(base_url);
+    let parsed = url::Url::parse(&base)
+        .ok()
+        .or_else(|| active_runtime().map(|state| state.source_base.clone()));
+    match parsed {
+        Some(base) => crate::engine::resolve_url_string(&base, value),
+        None => value.to_string(),
+    }
+}
+
+fn start_async_fetch_rule(template: &str, base_url: &str) -> String {
+    let Some(state) = active_runtime() else {
+        return json!({"ok": false, "error": "no active http session"}).to_string();
+    };
+    let base = current_base_url(base_url);
+    let base = if base.is_empty() {
+        state.source.book_source_url.trim().to_string()
+    } else {
+        base
+    };
+    let vars = current_operation_vars();
+    match crate::rule::render_url_rule(template, &base, &vars) {
+        Ok(rendered) => start_async_http_job(rendered, HashMap::new(), None, None),
+        Err(error) => json!({"ok": false, "error": error.to_string()}).to_string(),
+    }
+}
+
+fn start_async_http_job(
+    rendered: String,
+    extra_headers: HashMap<String, String>,
+    default_method: Option<String>,
+    default_body: Option<String>,
+) -> String {
+    let Some(state) = active_runtime() else {
+        return json!({"ok": false, "error": "no active http session"}).to_string();
+    };
+    let Some(hub) = active_async_http() else {
+        return json!({"ok": false, "error": "no active async HTTP context"}).to_string();
+    };
+    let id = hub.next_id.get().saturating_add(1);
+    hub.next_id.set(id);
+    let vars = current_operation_vars();
+    let sender = hub.sender.clone();
+    let worker_cancel = hub.cancel.child();
+    let worker_state = state.as_ref().clone();
+    hub.pending.set(hub.pending.get().saturating_add(1));
+    let spawned = state.workers.spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut worker_state = worker_state;
+            worker_state.cancel = worker_cancel.clone();
+            let http = worker_state.http.clone();
+            let host = worker_state.host.clone();
+            let source = worker_state.source.clone();
+            let source_base = worker_state.source_base.clone();
+            let _runtime_guard = worker_state.enter();
+            if crate::cancel::is_cancelled() {
+                return Err("operation cancelled".to_string());
+            }
+            let spec = crate::request::UrlSpec::parse(rendered.trim());
+            match fetch_url_with_context(
+                &http,
+                &host,
+                &source,
+                &source_base,
+                FetchInput {
+                    spec: &spec,
+                    extra_headers: &extra_headers,
+                    default_method: default_method.as_deref(),
+                    default_body: default_body.as_deref(),
+                    source_regex: None,
+                },
+                &vars,
+            ) {
+                Ok(fetched) => Ok(json!({
+                    "body": fetched.body,
+                    "url": fetched.final_url,
+                    "code": fetched.status,
+                    "headers": fetched.headers,
+                })
+                .to_string()),
+                Err(error) => Err(error.to_string()),
+            }
+        }))
+        .unwrap_or_else(|_| Err("async HTTP worker panicked".to_string()));
+        let _ = sender.send(AsyncHttpCompletion { id, result });
+    });
+    if let Err(error) = spawned {
+        hub.pending.set(hub.pending.get().saturating_sub(1));
+        return json!({"ok": false, "error": error.to_string()}).to_string();
+    }
+    json!({"ok": true, "id": id}).to_string()
+}
+
+fn replace_regex_text(text: &str, raw: &str, base_url: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return text.to_string();
+    }
+    let rule = if raw.starts_with("##") {
+        format!("content{raw}")
+    } else {
+        format!("content##{raw}")
+    };
+    let plan = RulePlan::compile(&rule);
+    let Some(transform) = plan.transform.as_ref() else {
+        return text.to_string();
+    };
+    let item = Item::Json(&serde_json::Value::String(text.to_string()));
+    let base = current_base_url(base_url);
+    let vars = current_operation_vars();
+    transform
+        .apply_in(text, &item, &base, &vars)
+        .unwrap_or_else(|_| text.to_string())
+}
+
+fn eval_script_in(script: &str, html: &str, base_url: &str) -> String {
+    let base = current_base_url(base_url);
+    let vars = current_operation_vars();
+    crate::js::eval_url_script(script, &base, &vars, html).unwrap_or_default()
 }
 
 fn hmac_bytes(alg: &str, key: &[u8], message: &[u8]) -> Vec<u8> {

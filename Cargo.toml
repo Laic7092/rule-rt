@@ -18,7 +18,7 @@ path = "src/bin/rule-rt.rs"
 default = ["http", "js"]
 # Built-in reqwest HTTP transport (rustls, cookies, compression).
 # Without it, hosts must inject an HttpTransport via HostBridge.
-http = ["dep:reqwest"]
+http = ["dep:reqwest", "dep:tokio"]
 # Embedded QuickJS JavaScript rule runtime.
 # Without it, JavaScript rules return an explicit unsupported error.
 js = [
@@ -43,7 +43,8 @@ regex = "1"
 scraper = "0.20"
 ego-tree = "0.6"
 html5ever = "0.27"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "cookies"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util"], optional = true }
 brotli = "9"
 encoding_rs = "0.8"
 url = "2"

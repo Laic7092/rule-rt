@@ -15,17 +15,20 @@ use rule_rt::{
 struct MockTransport;
 
 impl HttpTransport for MockTransport {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
-        assert!(request.url.starts_with("https://minimal.test/search"));
-        let body = r#"<html><body>
+    #[allow(clippy::redundant_closure_call)]
+    fn send(&self, request: HttpRequest, done: rule_rt::HttpCompletion) {
+        done((|| -> Result<HttpResponse> {
+            assert!(request.url.starts_with("https://minimal.test/search"));
+            let body = r#"<html><body>
             <div class="book"><a class="name" href="/book/1">Mock Book</a></div>
         </body></html>"#;
-        Ok(HttpResponse {
-            status: 200,
-            final_url: request.url,
-            headers: HashMap::from([("content-type".to_string(), "text/html".to_string())]),
-            body: body.as_bytes().to_vec(),
-        })
+            Ok(HttpResponse {
+                status: 200,
+                final_url: request.url,
+                headers: HashMap::from([("content-type".to_string(), "text/html".to_string())]),
+                body: body.as_bytes().to_vec(),
+            })
+        })());
     }
 
     fn cookie_header(&self, _url: &str) -> String {

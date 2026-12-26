@@ -26,12 +26,16 @@ fn run() -> rule_rt::Result<()> {
         usage();
         return Err(rule_rt::Error::InvalidRule {
             rule: String::new(),
-            reason: "missing source JSON path".to_string(),
+            reason: "missing source path (.js or legacy .json)".to_string(),
         });
     };
     let raw = std::fs::read_to_string(path)?;
     let engine = Engine::new(Config::default())?;
-    let source = engine.compile_json(&raw)?;
+    if command == "convert" {
+        println!("{}", engine.convert_book_source(&raw)?);
+        return Ok(());
+    }
+    let source = engine.compile_source(&raw)?;
 
     match command {
         "inspect" => {
@@ -115,11 +119,12 @@ fn usage() {
     eprintln!(
         "rule-rt {}\n\n\
          usage:\n  \
-         rule-rt inspect <source.json>\n  \
-         rule-rt search <source.json> [key] [page]\n  \
-         rule-rt info <source.json> <bookUrl>\n  \
-         rule-rt toc <source.json> <bookUrl>\n  \
-         rule-rt content <source.json> <bookUrl> <chapterUrl>",
+         rule-rt inspect <source.js|source.json>\n  \
+         rule-rt search <source.js|source.json> [key] [page]\n  \
+         rule-rt info <source.js|source.json> <bookUrl>\n  \
+         rule-rt toc <source.js|source.json> <bookUrl>\n  \
+         rule-rt content <source.js|source.json> <bookUrl> <chapterUrl>\n  \
+         rule-rt convert <legacy.json>",
         env!("CARGO_PKG_VERSION")
     );
 }

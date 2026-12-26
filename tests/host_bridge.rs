@@ -29,70 +29,75 @@ impl MockTransport {
 }
 
 impl HttpTransport for MockTransport {
-    fn send(&self, request: HttpRequest) -> rule_rt::Result<HttpResponse> {
-        self.requests.lock().unwrap().push(request.clone());
-        let url = request.url.clone();
-        let path = url
-            .split("://")
-            .nth(1)
-            .and_then(|rest| rest.find('/').map(|idx| &rest[idx..]))
-            .unwrap_or("/");
-        let (status, content_type, body): (u16, &str, Vec<u8>) = if path.starts_with("/search") {
-            (
+    #[allow(clippy::redundant_closure_call)]
+    fn send(&self, request: HttpRequest, done: rule_rt::HttpCompletion) {
+        done((|| -> rule_rt::Result<HttpResponse> {
+            self.requests.lock().unwrap().push(request.clone());
+            let url = request.url.clone();
+            let path = url
+                .split("://")
+                .nth(1)
+                .and_then(|rest| rest.find('/').map(|idx| &rest[idx..]))
+                .unwrap_or("/");
+            let (status, content_type, body): (u16, &str, Vec<u8>) = if path.starts_with("/search")
+            {
+                (
                 200,
                 "text/html; charset=utf-8",
                 br#"<html><body><div class="book"><a class="name" href="/book/1">Mock Book</a><span class="author">Mock Author</span></div></body></html>"#.to_vec(),
             )
-        } else if path.starts_with("/book/1") {
-            (
-                200,
-                "text/html; charset=utf-8",
-                br#"<html><body><a class="toc" href="/toc/1">Toc</a></body></html>"#.to_vec(),
-            )
-        } else if path.starts_with("/toc/1") {
-            (
-                200,
-                "text/html; charset=utf-8",
-                br#"<html><body><a class="ch" href="/chap/1">Chapter 1</a></body></html>"#.to_vec(),
-            )
-        } else if path.starts_with("/chap/1") {
-            (
-                200,
-                "text/html; charset=utf-8",
-                br#"<html><body><audio src="/a.mp3"></audio></body></html>"#.to_vec(),
-            )
-        } else if path.starts_with("/comic/1") {
-            (
-                200,
-                "text/html; charset=utf-8",
-                br#"<html><body><img src="/img/1.jpg" data-src="/img/2.jpg"></body></html>"#
-                    .to_vec(),
-            )
-        } else if path.starts_with("/video/1") {
-            (
+            } else if path.starts_with("/book/1") {
+                (
+                    200,
+                    "text/html; charset=utf-8",
+                    br#"<html><body><a class="toc" href="/toc/1">Toc</a></body></html>"#.to_vec(),
+                )
+            } else if path.starts_with("/toc/1") {
+                (
+                    200,
+                    "text/html; charset=utf-8",
+                    br#"<html><body><a class="ch" href="/chap/1">Chapter 1</a></body></html>"#
+                        .to_vec(),
+                )
+            } else if path.starts_with("/chap/1") {
+                (
+                    200,
+                    "text/html; charset=utf-8",
+                    br#"<html><body><audio src="/a.mp3"></audio></body></html>"#.to_vec(),
+                )
+            } else if path.starts_with("/comic/1") {
+                (
+                    200,
+                    "text/html; charset=utf-8",
+                    br#"<html><body><img src="/img/1.jpg" data-src="/img/2.jpg"></body></html>"#
+                        .to_vec(),
+                )
+            } else if path.starts_with("/video/1") {
+                (
                 200,
                 "text/html; charset=utf-8",
                 br#"<html><body><div id="video">https://cdn.example.test/v.m3u8</div></body></html>"#.to_vec(),
             )
-        } else if path.starts_with("/explore/") {
-            (
+            } else if path.starts_with("/explore/") {
+                (
                 200,
                 "text/html; charset=utf-8",
                 br#"<html><body><div class="book"><a class="name" href="/book/2">Explore Book</a></div></body></html>"#.to_vec(),
             )
-        } else if path.starts_with("/bytes") {
-            (200, "application/octet-stream", self.raw_bytes.clone())
-        } else {
-            (404, "text/plain", b"not found".to_vec())
-        };
-        let mut headers = HashMap::new();
-        headers.insert("content-type".to_string(), content_type.to_string());
-        Ok(HttpResponse {
-            status,
-            final_url: url,
-            headers,
-            body,
-        })
+            } else if path.starts_with("/bytes") {
+                (200, "application/octet-stream", self.raw_bytes.clone())
+            } else {
+                (404, "text/plain", b"not found".to_vec())
+            };
+            let mut headers = HashMap::new();
+            headers.insert("content-type".to_string(), content_type.to_string());
+            Ok(HttpResponse {
+                status,
+                final_url: url,
+                headers,
+                body,
+            })
+        })());
     }
 
     fn cookie_header(&self, _url: &str) -> String {
@@ -134,23 +139,28 @@ impl MockBrowser {
 }
 
 impl BrowserCapability for MockBrowser {
-    fn render(&self, request: BrowserRequest) -> rule_rt::Result<BrowserResponse> {
-        self.requests.lock().unwrap().push(request.clone());
-        Ok(BrowserResponse {
+    #[allow(clippy::redundant_closure_call)]
+    fn render(&self, request: BrowserRequest, done: rule_rt::BrowserCompletion) {
+        done((|| -> rule_rt::Result<BrowserResponse> {
+            self.requests.lock().unwrap().push(request.clone());
+            Ok(BrowserResponse {
             final_url: request.url.clone(),
             html: r#"<html><body><div class="book"><a class="name" href="/web/1">Web Book</a></div></body></html>"#.to_string(),
             status: 200,
             headers: HashMap::from([("content-type".to_string(), "text/html".to_string())]),
             cookies: vec!["sid=abc".to_string()],
         })
+        })());
     }
-
-    fn verification_code(&self, image_url: &str) -> rule_rt::Result<String> {
-        Ok(if image_url.is_empty() {
-            String::new()
-        } else {
-            "1234".to_string()
-        })
+    #[allow(clippy::redundant_closure_call)]
+    fn verification_code(&self, image_url: &str, done: rule_rt::VerificationCompletion) {
+        done((|| -> rule_rt::Result<String> {
+            Ok(if image_url.is_empty() {
+                String::new()
+            } else {
+                "1234".to_string()
+            })
+        })());
     }
 }
 
@@ -629,14 +639,17 @@ fn oversized_browser_response_respects_response_byte_limit() {
     struct HugeBrowser;
 
     impl BrowserCapability for HugeBrowser {
-        fn render(&self, request: BrowserRequest) -> rule_rt::Result<BrowserResponse> {
-            Ok(BrowserResponse {
-                final_url: request.url,
-                html: format!("<html><body>{}</body></html>", "x".repeat(2048)),
-                status: 200,
-                headers: HashMap::new(),
-                cookies: Vec::new(),
-            })
+        #[allow(clippy::redundant_closure_call)]
+        fn render(&self, request: BrowserRequest, done: rule_rt::BrowserCompletion) {
+            done((|| -> rule_rt::Result<BrowserResponse> {
+                Ok(BrowserResponse {
+                    final_url: request.url,
+                    html: format!("<html><body>{}</body></html>", "x".repeat(2048)),
+                    status: 200,
+                    headers: HashMap::new(),
+                    cookies: Vec::new(),
+                })
+            })());
         }
     }
 

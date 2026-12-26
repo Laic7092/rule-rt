@@ -735,7 +735,16 @@ function itemKind(item) {
   return null;
 }
 
+function isJsSource(raw) {
+  const trimmed = String(raw || '').trim();
+  return trimmed.startsWith('defineSource') ||
+    trimmed.startsWith('export default') ||
+    trimmed.startsWith('module.exports') ||
+    trimmed.startsWith('//');
+}
+
 function detectKind(raw) {
+  if (isJsSource(raw)) return 'book';
   const value = JSON.parse(raw);
   if (Array.isArray(value)) {
     const kinds = value.map(itemKind).filter(Boolean);
@@ -767,20 +776,23 @@ function resetRssSteps() {
 async function loadSource(fromEditor = false) {
   const raw = $('source').value.trim();
   if (!raw) return;
-  let json;
-  try {
-    let detected = detectKind(raw);
-    json = JSON.parse(raw);
-    if (Array.isArray(json)) {
-      if (detected !== 'replace') json = json.find((item) => itemKind(item) === detected) || json[0];
+  let json = null;
+  let k = 'book';
+  if (!isJsSource(raw)) {
+    try {
+      let detected = detectKind(raw);
+      json = JSON.parse(raw);
+      if (Array.isArray(json)) {
+        if (detected !== 'replace') json = json.find((item) => itemKind(item) === detected) || json[0];
+      }
+    } catch (err) {
+      if (fromEditor) $('editHint').textContent = '识别失败：' + err.message;
+      else { setSourceBar('解析失败', '', '', '', null); setStatus('JSON 解析失败：' + err.message); }
+      return;
     }
-  } catch (err) {
-    if (fromEditor) $('editHint').textContent = '识别失败：' + err.message;
-    else { setSourceBar('解析失败', '', '', '', null); setStatus('JSON 解析失败：' + err.message); }
-    return;
+    k = detectKind(JSON.stringify(json));
   }
-  const k = detectKind(JSON.stringify(json));
-  const rawOne = JSON.stringify(json);
+  const rawOne = isJsSource(raw) ? raw : JSON.stringify(json);
   rawSource = rawOne;
   setKind(k);
   if (k === 'replace') {
@@ -828,15 +840,18 @@ $('importBtn').addEventListener('click', async () => {
   try {
     const { data, elapsed } = await api('/api/import', { text });
     const books = data.bookSources || [];
+    const scripts = data.bookScripts || [];
     const rss = data.rssSources || [];
     const replaces = data.replaceRules || [];
-    if (books.length) {
-      $('source').value = JSON.stringify(books[0], null, 2);
+    if (books.length || scripts.length) {
+      $('source').value = scripts.length
+        ? scripts[0]
+        : JSON.stringify(books[0], null, 2);
       $('importInput').value = '';
       await loadSource();
-      if (books.length > 1) setStatus(`识别为书源，共 ${books.length} 个，已载入第 1 个`);
+      if (books.length > 1 || scripts.length > 1) setStatus(`识别为书源，共 ${books.length || scripts.length} 个，已载入第 1 个`);
       else setStatus(`已导入书源 · ${elapsed} ms`);
-      toast(`已导入书源：${books[0].bookSourceName || '未命名'}` + (books.length > 1 ? `（共 ${books.length} 个）` : ''), 'ok');
+      toast(`已导入书源：${(books[0] && books[0].bookSourceName) || '已转换为 JS'}` + ((books.length || scripts.length) > 1 ? `（共 ${books.length || scripts.length} 个）` : ''), 'ok');
     } else if (rss.length) {
       $('source').value = JSON.stringify(rss[0], null, 2);
       $('importInput').value = '';

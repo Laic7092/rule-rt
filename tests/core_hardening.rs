@@ -62,23 +62,26 @@ struct RecordingTransport {
 }
 
 impl HttpTransport for RecordingTransport {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
-        self.requests.lock().unwrap().push(request.clone());
-        let body = if request.url.ends_with("/search") {
-            "<html><body><div class=\"book\"><a class=\"name\">book</a></div></body></html>"
-                .to_string()
-        } else {
-            self.response.clone()
-        };
-        Ok(HttpResponse {
-            status: 200,
-            final_url: request.url,
-            headers: HashMap::from([(
-                "content-type".to_string(),
-                "text/plain; charset=utf-8".to_string(),
-            )]),
-            body: body.into_bytes(),
-        })
+    #[allow(clippy::redundant_closure_call)]
+    fn send(&self, request: HttpRequest, done: rule_rt::HttpCompletion) {
+        done((|| -> Result<HttpResponse> {
+            self.requests.lock().unwrap().push(request.clone());
+            let body = if request.url.ends_with("/search") {
+                "<html><body><div class=\"book\"><a class=\"name\">book</a></div></body></html>"
+                    .to_string()
+            } else {
+                self.response.clone()
+            };
+            Ok(HttpResponse {
+                status: 200,
+                final_url: request.url,
+                headers: HashMap::from([(
+                    "content-type".to_string(),
+                    "text/plain; charset=utf-8".to_string(),
+                )]),
+                body: body.into_bytes(),
+            })
+        })());
     }
 }
 
@@ -87,15 +90,18 @@ struct RecordingBrowser {
 }
 
 impl BrowserCapability for RecordingBrowser {
-    fn render(&self, request: BrowserRequest) -> Result<BrowserResponse> {
-        self.calls.lock().unwrap().push(request.clone());
-        Ok(BrowserResponse {
-            final_url: request.url,
-            html: "rendered".to_string(),
-            status: 200,
-            headers: HashMap::new(),
-            cookies: Vec::new(),
-        })
+    #[allow(clippy::redundant_closure_call)]
+    fn render(&self, request: BrowserRequest, done: rule_rt::BrowserCompletion) {
+        done((|| -> Result<BrowserResponse> {
+            self.calls.lock().unwrap().push(request.clone());
+            Ok(BrowserResponse {
+                final_url: request.url,
+                html: "rendered".to_string(),
+                status: 200,
+                headers: HashMap::new(),
+                cookies: Vec::new(),
+            })
+        })());
     }
 }
 

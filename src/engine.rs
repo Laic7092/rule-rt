@@ -114,22 +114,6 @@ impl Config {
         self
     }
 
-    pub fn with_browser_broker(
-        mut self,
-        broker: std::sync::Arc<dyn crate::browser::BrowserBroker>,
-    ) -> Self {
-        self.host = self.host.with_browser_broker(broker);
-        self
-    }
-
-    pub fn with_browser_queue(
-        mut self,
-        queue: std::sync::Arc<crate::browser::BrowserHandshakeQueue>,
-    ) -> Self {
-        self.host = self.host.with_browser_queue(queue);
-        self
-    }
-
     pub fn with_variable_store(
         mut self,
         store: std::sync::Arc<dyn crate::store::VariableStore>,
@@ -180,6 +164,19 @@ impl Engine {
     }
 
     pub fn compile_json(&self, raw: &str) -> Result<CompiledSource> {
+        self.compile_source(raw)
+    }
+
+    /// Compile either a native JavaScript source (`defineSource({...})` or
+    /// `export default {...}`) or a legacy Legado book-source JSON document.
+    pub fn compile_source(&self, raw: &str) -> Result<CompiledSource> {
+        if crate::native_js::is_native_js_text(raw) {
+            let source = crate::spec::BookSource {
+                native_js: Some(raw.to_string()),
+                ..Default::default()
+            };
+            return self.compile(source);
+        }
         let source = serde_json::from_value(first_source_value(raw, "book source")?)?;
         self.compile(source)
     }
@@ -213,6 +210,7 @@ impl Engine {
             self.config.proxy.as_deref(),
             self.config.host.clone(),
             self.config.max_content_pages,
+            self.config.thread_count,
             self.config.max_response_bytes,
             self.config.js.clone(),
         )
@@ -224,6 +222,16 @@ impl Engine {
     /// [`crate::decode_bytes`] / [`crate::split_sources`] instead.
     pub fn import_text(&self, text: &str) -> Result<crate::import::Imported> {
         crate::import::import_text(text)
+    }
+
+    /// Convert a legacy Legado book-source JSON object (or single-element
+    /// array) into a native JavaScript source string.
+    pub fn convert_book_source(&self, raw: &str) -> Result<String> {
+        if crate::native_js::is_native_js_text(raw) {
+            return Ok(raw.to_string());
+        }
+        let value: serde_json::Value = serde_json::from_str(raw)?;
+        crate::convert::legacy_book_source_to_native_js(&value)
     }
 
     /// Evaluate Legado replace/purification rules against text.
@@ -379,6 +387,28 @@ impl CompiledSource {
     pub fn explore(&self, entry: &ExploreEntry, page: i32) -> Result<Vec<SearchBook>> {
         let _runtime = self.runtime(None, page, None, None);
         crate::cancel::check()?;
+        if self.source.native_js.is_some() {
+            let vars = self.operation_vars(None, page, None, None);
+            let category = entry
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(entry.title.as_str());
+            let raw = crate::native_js::run(
+                &self.source,
+                "explore",
+                &[serde_json::json!(page), serde_json::json!(category)],
+                &vars,
+            )?;
+            crate::event::progress(
+                &self.host,
+                "explore",
+                &self.source.book_source_url,
+                Some(page),
+            );
+            return crate::native_js::parse_search_books(&raw);
+        }
         let plan = self
             .explore
             .as_ref()
@@ -409,6 +439,22 @@ impl CompiledSource {
     pub fn search(&self, key: &str, page: i32) -> Result<Vec<SearchBook>> {
         let _runtime = self.runtime(Some(key), page, None, None);
         crate::cancel::check()?;
+        if self.source.native_js.is_some() {
+            let vars = self.operation_vars(Some(key), page, None, None);
+            let raw = crate::native_js::run(
+                &self.source,
+                "search",
+                &[serde_json::json!(key), serde_json::json!(page)],
+                &vars,
+            )?;
+            crate::event::progress(
+                &self.host,
+                "search",
+                &self.source.book_source_url,
+                Some(page),
+            );
+            return crate::native_js::parse_search_books(&raw);
+        }
         let plan = self
             .search
             .as_ref()
@@ -438,6 +484,15 @@ impl CompiledSource {
     pub fn info(&self, book_url: &str) -> Result<Book> {
         let _runtime = self.runtime(None, 1, None, None);
         crate::cancel::check()?;
+        if self.source.native_js.is_some() {
+            let mut vars = self.operation_vars(None, 1, None, None);
+            vars.insert("bookUrl".to_string(), book_url.to_string());
+            vars.insert("url".to_string(), book_url.to_string());
+            let raw =
+                crate::native_js::run(&self.source, "info", &[serde_json::json!(book_url)], &vars)?;
+            crate::event::progress(&self.host, "info", &self.source.book_source_url, Some(1));
+            return crate::native_js::parse_book(book_url, &raw);
+        }
         let book_spec = UrlSpec::parse(book_url.trim());
         let target = self.resolve_url_string(&self.source_base, &book_spec.url);
         if target.is_empty() {
@@ -541,6 +596,26 @@ impl CompiledSource {
     pub fn toc_outcome(&self, book: &Book) -> Result<TocOutcome> {
         let book_arc = Arc::new(book.clone());
         let _runtime = self.runtime_arcs(None, 1, Some(Arc::clone(&book_arc)), None);
+        if self.source.native_js.is_some() && self.source.source_type() != 3 {
+            let start = if book.toc_url.trim().is_empty() {
+                book.book_url.trim()
+            } else {
+                book.toc_url.trim()
+            };
+            let vars = self.operation_vars(None, 1, Some(book), None);
+            let raw =
+                crate::native_js::run(&self.source, "toc", &[serde_json::json!(start)], &vars)?;
+            let chapters = crate::native_js::parse_chapters(&raw)?;
+            if chapters.is_empty() {
+                return Err(Error::MissingRule("ruleToc.chapterList"));
+            }
+            crate::event::progress(&self.host, "toc", &self.source.book_source_url, Some(1));
+            return Ok(TocOutcome {
+                chapters,
+                truncated: false,
+                warnings: Vec::new(),
+            });
+        }
         if self.source.source_type() == 3
             && self
                 .toc
@@ -834,7 +909,7 @@ impl CompiledSource {
         let parent_cancel = crate::cancel::current().unwrap_or_else(|| self.cancel.clone());
         let snapshot = vars.clone();
         let book = Arc::new(book.clone());
-        let scope = crate::task::TaskScope::new(self.thread_count);
+        let scope = crate::async_runtime::TaskScope::new(self.thread_count);
         scope.map(jobs, move |(page_no, url), _| {
             let _parent = crate::cancel::enter(parent_cancel.clone());
             let _runtime = self.runtime_arcs(None, 1, Some(Arc::clone(&book)), None);
@@ -860,6 +935,24 @@ impl CompiledSource {
 
     pub fn content_outcome(&self, book: &Book, chapter: &Chapter) -> Result<ContentOutcome> {
         let _runtime = self.runtime(None, 1, Some(book), Some(chapter));
+        if self.source.native_js.is_some() {
+            crate::cancel::check()?;
+            let vars = self.operation_vars(None, 1, Some(book), Some(chapter));
+            let raw = crate::native_js::run(
+                &self.source,
+                "content",
+                &[serde_json::json!(chapter.url.trim())],
+                &vars,
+            )?;
+            if raw.trim().is_empty() {
+                return Err(Error::MissingRule("ruleContent.content"));
+            }
+            crate::event::progress(&self.host, "content", &self.source.book_source_url, Some(1));
+            return Ok(ContentOutcome {
+                text: raw,
+                ..Default::default()
+            });
+        }
         if chapter.is_volume && chapter.url.starts_with(&chapter.title) {
             return Ok(ContentOutcome::default());
         }
@@ -1209,8 +1302,7 @@ impl CompiledSource {
             if !self.host.has_browser() {
                 return Err(Error::UnsupportedRule {
                     rule: "webView".to_string(),
-                    reason: "webView requests require a host BrowserCapability or BrowserBroker"
-                        .to_string(),
+                    reason: "webView requests require a host BrowserCapability".to_string(),
                 });
             }
             crate::cancel::check()?;
@@ -1717,8 +1809,7 @@ pub(crate) fn fetch_url_with_context(
         if !host.has_browser() {
             return Err(Error::UnsupportedRule {
                 rule: "webView".to_string(),
-                reason: "webView requests require a host BrowserCapability or BrowserBroker"
-                    .to_string(),
+                reason: "webView requests require a host BrowserCapability".to_string(),
             });
         }
         crate::cancel::check()?;

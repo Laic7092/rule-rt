@@ -58,6 +58,7 @@ pub struct RuntimeState {
     pub rss_article: Option<Arc<RssArticle>>,
     pub cancel: CancelToken,
     pub js: JsConfig,
+    pub workers: Arc<crate::async_runtime::WorkerPool>,
 }
 
 impl RuntimeState {

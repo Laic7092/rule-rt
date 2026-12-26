@@ -48,6 +48,10 @@ pub struct CompileReport {
     pub mode: RunMode,
     pub capabilities: Vec<Capability>,
     pub issues: Vec<Issue>,
+    /// Machine-readable variable declarations for native JS sources.
+    pub variables: Vec<crate::spec::SourceVariable>,
+    /// Implemented source action functions for native JS sources.
+    pub functions: Vec<String>,
 }
 
 pub struct SourceRuntime {
@@ -58,6 +62,7 @@ pub struct SourceRuntime {
     pub(crate) cache: SharedCacheStore,
     pub(crate) cancel: CancelToken,
     pub(crate) js: crate::js::JsConfig,
+    pub(crate) workers: std::sync::Arc<crate::async_runtime::WorkerPool>,
 }
 
 pub struct CompiledRssSource {
@@ -130,6 +135,7 @@ impl SourceRuntime {
             rss_article,
             cancel: self.cancel.clone(),
             js: self.js.clone(),
+            workers: self.workers.clone(),
         }
     }
 }
@@ -275,6 +281,8 @@ fn build_source_report(
         mode,
         capabilities: capabilities.into_iter().collect(),
         issues,
+        variables: Vec::new(),
+        functions: Vec::new(),
     }
 }
 
@@ -458,6 +466,75 @@ pub(crate) use impl_source_state_methods;
 impl_source_state_methods!(CompiledSource, BookSource);
 
 #[allow(clippy::too_many_arguments)]
+fn compile_native_source(
+    mut source: BookSource,
+    timeout: Duration,
+    proxy: Option<&str>,
+    host: HostBridge,
+    max_toc_pages: usize,
+    max_content_pages: usize,
+    thread_count: usize,
+    max_response_bytes: Option<usize>,
+    js: crate::js::JsConfig,
+) -> Result<CompiledSource> {
+    let original = source.native_js.clone().unwrap_or_default();
+    let prepared = crate::native_js::prepare_script(&original);
+    let description = crate::native_js::describe_script(&prepared)?;
+    source.native_js = Some(prepared);
+    let mut issues = Vec::new();
+    let capabilities: BTreeSet<Capability> =
+        crate::native_js::apply_description(&mut source, &description, &mut issues)?
+            .into_iter()
+            .collect();
+    let mut report = build_source_report(
+        source.book_source_name.clone(),
+        source.book_source_url.trim().to_string(),
+        capabilities,
+        issues,
+    );
+    report.variables = description.variables.clone();
+    report.functions = description.functions.clone();
+    let SourceRuntimeParts {
+        http,
+        variables,
+        cache,
+    } = build_runtime_parts(
+        &host,
+        &source.book_source_url,
+        source.header.as_deref(),
+        source.enabled_cookie_jar,
+        source.concurrent_rate.as_deref(),
+        timeout,
+        proxy,
+        max_response_bytes,
+    )?;
+    let source_base = resolve_source_base(source.base_url(), "bookSourceUrl", &mut report.issues);
+    Ok(CompiledSource {
+        source: std::sync::Arc::new(source),
+        runtime: SourceRuntime {
+            source_base,
+            http: std::sync::Arc::new(http),
+            host,
+            variables,
+            cache,
+            cancel: CancelToken::new(),
+            js,
+            workers: std::sync::Arc::new(crate::async_runtime::WorkerPool::new(thread_count)),
+        },
+        report,
+        search: None,
+        explore: None,
+        info: None,
+        toc: None,
+        content: None,
+        review: None,
+        max_toc_pages,
+        max_content_pages,
+        thread_count,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_source(
     source: BookSource,
     timeout: Duration,
@@ -469,6 +546,19 @@ pub(crate) fn compile_source(
     max_response_bytes: Option<usize>,
     js: crate::js::JsConfig,
 ) -> Result<CompiledSource> {
+    if source.native_js.is_some() {
+        return compile_native_source(
+            source,
+            timeout,
+            proxy,
+            host,
+            max_toc_pages,
+            max_content_pages,
+            thread_count,
+            max_response_bytes,
+            js,
+        );
+    }
     let source_url = source.book_source_url.trim().to_string();
     let mut issues = Vec::new();
     let mut capabilities = BTreeSet::new();
@@ -663,6 +753,7 @@ pub(crate) fn compile_source(
             cache,
             cancel: CancelToken::new(),
             js,
+            workers: std::sync::Arc::new(crate::async_runtime::WorkerPool::new(thread_count)),
         },
         report,
         search,
@@ -807,12 +898,14 @@ impl CompiledSource {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_rss_source(
     source: RssSource,
     timeout: Duration,
     proxy: Option<&str>,
     host: HostBridge,
     max_content_pages: usize,
+    thread_count: usize,
     max_response_bytes: Option<usize>,
     js: crate::js::JsConfig,
 ) -> Result<CompiledRssSource> {
@@ -960,6 +1053,7 @@ pub(crate) fn compile_rss_source(
             cache,
             cancel: CancelToken::new(),
             js,
+            workers: std::sync::Arc::new(crate::async_runtime::WorkerPool::new(thread_count)),
         },
         report,
         max_content_pages,

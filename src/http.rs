@@ -1,18 +1,22 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(feature = "http")]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "http")]
-use reqwest::blocking::Client;
 #[cfg(feature = "http")]
 use reqwest::cookie::{CookieStore, Jar};
 #[cfg(feature = "http")]
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 #[cfg(feature = "http")]
 use reqwest::redirect::Policy;
+#[cfg(feature = "http")]
+use reqwest::Client;
 
 use crate::error::{Error, Result};
 use crate::event::{EngineEvent, SharedEventSink};
+#[cfg(feature = "http")]
+use crate::host::HttpResponse;
 use crate::host::{HostBridge, HttpRequest, HttpTransport};
 #[cfg(feature = "http")]
 use crate::net_core::MAX_REDIRECTS;
@@ -31,14 +35,18 @@ use crate::store::{SharedCacheStore, SharedCookieStore};
 
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
 
+#[cfg(feature = "http")]
+#[derive(Clone)]
+struct ReqwestTransport {
+    client: Client,
+    no_redirect_client: Client,
+    jar: Option<Arc<Jar>>,
+}
+
 #[derive(Clone)]
 enum Backend {
     #[cfg(feature = "http")]
-    Reqwest {
-        client: Client,
-        no_redirect_client: Client,
-        jar: Option<Arc<Jar>>,
-    },
+    Reqwest(Arc<ReqwestTransport>),
     Host(Arc<dyn HttpTransport>),
     #[cfg(not(feature = "http"))]
     Unavailable,
@@ -235,11 +243,11 @@ impl HttpSession {
                 };
                 let client = build_client(headers.clone(), Policy::limited(MAX_REDIRECTS))?;
                 let no_redirect_client = build_client(headers, Policy::none())?;
-                Backend::Reqwest {
+                Backend::Reqwest(Arc::new(ReqwestTransport {
                     client,
                     no_redirect_client,
                     jar,
-                }
+                }))
             }
             #[cfg(not(feature = "http"))]
             {
@@ -484,148 +492,109 @@ impl HttpSession {
         follow_redirects: Option<bool>,
         timeout: Duration,
     ) -> std::result::Result<RawResponse, SendFailure> {
-        match &self.backend {
-            #[cfg(feature = "http")]
-            Backend::Reqwest {
-                client,
-                no_redirect_client,
-                ..
-            } => {
-                let method_parsed =
-                    reqwest::Method::from_bytes(method.as_bytes()).map_err(|error| {
-                        SendFailure::Fatal(Error::Http(format!(
-                            "invalid method `{method}`: {error}"
-                        )))
-                    })?;
-                let mut merged_headers = headers.clone();
-                let transparent =
-                    transparent_decoding_enabled(&self.default_headers, &merged_headers);
-                if transparent {
-                    merged_headers.insert(
-                        "Accept-Encoding".to_string(),
-                        "gzip, deflate, br".to_string(),
-                    );
-                }
-                let client = if follow_redirects == Some(false) {
-                    no_redirect_client
-                } else {
-                    client
-                };
-                let mut request = client.request(method_parsed, url).timeout(timeout);
-                for (name, value) in &merged_headers {
-                    let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
-                        SendFailure::Fatal(Error::Http(format!(
-                            "invalid request header name `{name}`: {error}"
-                        )))
-                    })?;
-                    let header_value = HeaderValue::from_str(value).map_err(|error| {
-                        SendFailure::Fatal(Error::Http(format!(
-                            "invalid request header value for `{name}`: {error}"
-                        )))
-                    })?;
-                    request = request.header(header_name, header_value);
-                }
-                if let Some(body) = body {
-                    request = request.body(body.to_string());
-                }
-                let response = match request.send() {
-                    Ok(response) => response,
-                    Err(error) => {
-                        crate::cancel::check().map_err(SendFailure::Fatal)?;
-                        return Err(SendFailure::Retry(error.to_string()));
-                    }
-                };
-                crate::cancel::check().map_err(SendFailure::Fatal)?;
-                let status = response.status();
-                let final_url = response.url().to_string();
-                let mut set_cookies = Vec::new();
-                for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
-                    if let Ok(cookie) = value.to_str() {
-                        set_cookies.push(cookie.to_string());
-                    }
-                }
-                let mut response_headers = HashMap::new();
-                for (name, value) in response.headers() {
-                    let Ok(value) = value.to_str() else {
-                        continue;
-                    };
-                    push_response_header(
-                        &mut response_headers,
-                        name.as_str().to_string(),
-                        value.to_string(),
-                    );
-                }
-                let action = compression_action(
-                    transparent,
-                    header_value(&response_headers, "content-encoding"),
-                );
-                let bytes = read_response_bytes(response, self.max_response_bytes, url)
-                    .map_err(SendFailure::Fatal)?;
-                let bytes = match action {
-                    CompressionAction::Decode(encodings) => {
-                        let decoded = decode_content_encoded_body_with_limit(
-                            &bytes,
-                            &encodings,
-                            self.max_response_bytes,
-                        )
-                        .map_err(SendFailure::Fatal)?;
-                        strip_content_encoding_headers(&mut response_headers);
-                        decoded
-                    }
-                    CompressionAction::Raw => bytes,
-                };
-                Ok(RawResponse {
-                    final_url,
-                    status: status.as_u16(),
-                    headers: response_headers,
-                    set_cookies,
-                    body: bytes,
-                })
-            }
-            Backend::Host(transport) => {
-                let request = HttpRequest {
-                    method: method.to_ascii_uppercase(),
-                    url: url.to_string(),
-                    headers: headers.clone(),
-                    body: body.map(|value| value.as_bytes().to_vec()),
-                    timeout: Some(timeout),
-                    follow_redirects: follow_redirects.unwrap_or(true),
-                    cancel: crate::cancel::current(),
-                };
-                let response = match transport.send(request) {
-                    Ok(response) => response,
-                    Err(error) => {
-                        crate::cancel::check().map_err(SendFailure::Fatal)?;
-                        return Err(SendFailure::Retry(error.to_string()));
-                    }
-                };
-                crate::cancel::check().map_err(SendFailure::Fatal)?;
-                let final_url = if response.final_url.trim().is_empty() {
-                    url.to_string()
-                } else {
-                    response.final_url
-                };
-                let mut set_cookies = Vec::new();
-                for (name, value) in &response.headers {
-                    if name.eq_ignore_ascii_case("set-cookie") {
-                        set_cookies.push(value.clone());
-                    }
-                }
-                Ok(RawResponse {
-                    final_url,
-                    status: response.status,
-                    headers: response.headers,
-                    set_cookies,
-                    body: response.body,
-                })
-            }
-            #[cfg(not(feature = "http"))]
-            Backend::Unavailable => Err(SendFailure::Fatal(Error::UnsupportedRule {
-                rule: "http".to_string(),
-                reason: "no host HttpTransport configured and the `http` feature is disabled"
-                    .to_string(),
-            })),
+        #[cfg(feature = "http")]
+        let is_reqwest = matches!(self.backend, Backend::Reqwest(_));
+        let mut request_headers = headers.clone();
+        #[cfg(feature = "http")]
+        let transparent =
+            is_reqwest && transparent_decoding_enabled(&self.default_headers, &request_headers);
+        #[cfg(not(feature = "http"))]
+        let transparent = false;
+        if transparent && !has_header(&request_headers, "accept-encoding") {
+            request_headers.insert(
+                "Accept-Encoding".to_string(),
+                "gzip, deflate, br".to_string(),
+            );
         }
+        let request = HttpRequest {
+            method: method.to_ascii_uppercase(),
+            url: url.to_string(),
+            headers: request_headers,
+            body: body.map(|value| value.as_bytes().to_vec()),
+            timeout: Some(timeout),
+            follow_redirects: follow_redirects.unwrap_or(true),
+            cancel: crate::cancel::current(),
+            max_response_bytes: self.max_response_bytes,
+        };
+        let backend = self.backend.clone();
+        let result =
+            crate::async_runtime::wait_for_completion(Some(timeout), "http request", move |done| {
+                match backend {
+                    Backend::Host(transport) => transport.send(request, done),
+                    #[cfg(feature = "http")]
+                    Backend::Reqwest(transport) => {
+                        tokio_runtime().spawn(async move {
+                            let result = reqwest_send(transport, request).await;
+                            done(result);
+                        });
+                    }
+                    #[cfg(not(feature = "http"))]
+                    Backend::Unavailable => done(Err(Error::UnsupportedRule {
+                        rule: "http".to_string(),
+                        reason:
+                            "no host HttpTransport configured and the `http` feature is disabled"
+                                .to_string(),
+                    })),
+                }
+            });
+        let response = match result {
+            Ok(response) => response,
+            Err(Error::Cancelled) => return Err(SendFailure::Fatal(Error::Cancelled)),
+            Err(error @ Error::Timeout { .. }) => return Err(SendFailure::Fatal(error)),
+            Err(error @ Error::UnsupportedRule { .. }) => return Err(SendFailure::Fatal(error)),
+            Err(error) => {
+                crate::cancel::check().map_err(SendFailure::Fatal)?;
+                let message = error.to_string();
+                if message.contains("exceeds limit")
+                    || message.contains("invalid method")
+                    || message.contains("invalid request header")
+                {
+                    return Err(SendFailure::Fatal(error));
+                }
+                return Err(SendFailure::Retry(message));
+            }
+        };
+        crate::cancel::check().map_err(SendFailure::Fatal)?;
+        let final_url = if response.final_url.trim().is_empty() {
+            url.to_string()
+        } else {
+            response.final_url
+        };
+        let mut set_cookies = Vec::new();
+        for (name, value) in &response.headers {
+            if name.eq_ignore_ascii_case("set-cookie") {
+                for line in value.split('\n') {
+                    let line = line.trim();
+                    if !line.is_empty() {
+                        set_cookies.push(line.to_string());
+                    }
+                }
+            }
+        }
+        #[cfg_attr(not(feature = "http"), allow(unused_mut))]
+        let mut raw = RawResponse {
+            final_url,
+            status: response.status,
+            headers: response.headers,
+            set_cookies,
+            body: response.body,
+        };
+        #[cfg(feature = "http")]
+        if is_reqwest {
+            let action =
+                compression_action(transparent, header_value(&raw.headers, "content-encoding"));
+            if let CompressionAction::Decode(encodings) = action {
+                let decoded = decode_content_encoded_body_with_limit(
+                    &raw.body,
+                    &encodings,
+                    self.max_response_bytes,
+                )
+                .map_err(SendFailure::Fatal)?;
+                strip_content_encoding_headers(&mut raw.headers);
+                raw.body = decoded;
+            }
+        }
+        Ok(raw)
     }
 
     pub(crate) fn acquire_rate_limit(&self) -> Result<()> {
@@ -655,8 +624,8 @@ impl HttpSession {
         }
         match &self.backend {
             #[cfg(feature = "http")]
-            Backend::Reqwest { jar, .. } => {
-                let Some(jar) = jar else {
+            Backend::Reqwest(transport) => {
+                let Some(jar) = &transport.jar else {
                     return String::new();
                 };
                 let Ok(url) = url::Url::parse(url) else {
@@ -679,7 +648,7 @@ impl HttpSession {
         }
         match &self.backend {
             #[cfg(feature = "http")]
-            Backend::Reqwest { .. } => false,
+            Backend::Reqwest(_) => false,
             Backend::Host(transport) => transport.clear_cookies(url),
             #[cfg(not(feature = "http"))]
             Backend::Unavailable => false,
@@ -693,8 +662,8 @@ impl HttpSession {
         }
         match &self.backend {
             #[cfg(feature = "http")]
-            Backend::Reqwest { jar, .. } => {
-                let Some(jar) = jar else {
+            Backend::Reqwest(transport) => {
+                let Some(jar) = &transport.jar else {
                     return false;
                 };
                 let Ok(url) = url::Url::parse(url) else {
@@ -754,44 +723,108 @@ fn is_login_header_site(source_key: &str, target_url: &str) -> bool {
 }
 
 #[cfg(feature = "http")]
-fn read_response_bytes(
-    mut response: reqwest::blocking::Response,
-    max_bytes: Option<usize>,
-    url: &str,
-) -> Result<Vec<u8>> {
-    use std::io::Read;
+#[cfg(feature = "http")]
+fn tokio_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("rule-rt-http")
+            .enable_all()
+            .build()
+            .expect("build reqwest tokio runtime")
+    })
+}
 
-    if let Some(limit) = max_bytes {
-        if response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
-        {
+#[cfg(feature = "http")]
+async fn reqwest_send(
+    transport: Arc<ReqwestTransport>,
+    request: HttpRequest,
+) -> Result<HttpResponse> {
+    let method = reqwest::Method::from_bytes(request.method.as_bytes())
+        .map_err(|error| Error::Http(format!("invalid method `{}`: {error}", request.method)))?;
+    let client = if request.follow_redirects {
+        &transport.client
+    } else {
+        &transport.no_redirect_client
+    };
+    let mut builder = client.request(method, &request.url);
+    if let Some(timeout) = request.timeout {
+        builder = builder.timeout(timeout);
+    }
+    for (name, value) in &request.headers {
+        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+            Error::Http(format!("invalid request header name `{name}`: {error}"))
+        })?;
+        let header_value = HeaderValue::from_str(value).map_err(|error| {
+            Error::Http(format!(
+                "invalid request header value for `{name}`: {error}"
+            ))
+        })?;
+        builder = builder.header(header_name, header_value);
+    }
+    if let Some(body) = &request.body {
+        builder = builder.body(body.clone());
+    }
+    crate::cancel::check()?;
+    let mut response = match builder.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            crate::cancel::check()?;
+            return Err(Error::Http(error.to_string()));
+        }
+    };
+    crate::cancel::check()?;
+    let status = response.status();
+    let final_url = response.url().to_string();
+    let mut headers = HashMap::new();
+    for (name, value) in response.headers() {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        push_response_header(&mut headers, name.as_str().to_string(), value.to_string());
+    }
+    if let (Some(limit), Some(length)) = (request.max_response_bytes, response.content_length()) {
+        if exceeds_body_limit(length.min(usize::MAX as u64) as usize, Some(limit)).is_some() {
             return Err(Error::Http(format!(
-                "read body from {url}: {}",
+                "read body from {}: {}",
+                request.url,
                 body_too_large_message(limit)
             )));
         }
     }
     let mut body = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
     loop {
         crate::cancel::check()?;
-        let read = response
-            .read(&mut chunk)
-            .map_err(|error| Error::Http(format!("read body from {url}: {error}")))?;
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) => {
+                return Err(Error::Http(format!(
+                    "read body from {}: {error}",
+                    request.url
+                )));
+            }
+        };
         crate::cancel::check()?;
-        if read == 0 {
-            break;
-        }
-        if let Some(limit) = exceeds_body_limit(body.len().saturating_add(read), max_bytes) {
+        if let Some(limit) = exceeds_body_limit(
+            body.len().saturating_add(chunk.len()),
+            request.max_response_bytes,
+        ) {
             return Err(Error::Http(format!(
-                "read body from {url}: {}",
+                "read body from {}: {}",
+                request.url,
                 body_too_large_message(limit)
             )));
         }
-        body.extend_from_slice(&chunk[..read]);
+        body.extend_from_slice(&chunk);
     }
-    Ok(body)
+    Ok(HttpResponse {
+        status: status.as_u16(),
+        final_url,
+        headers,
+        body,
+    })
 }
 
 fn header_value<'a>(headers: &'a HashMap<String, String>, needle: &str) -> Option<&'a str> {

@@ -582,39 +582,45 @@ fn engine() -> Result<Engine, String> {
 
 #[cfg(feature = "http")]
 fn fetch_remote_text(url: &str) -> Result<String, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(25))
-        .user_agent("rule-rt-web")
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
         .build()
-        .map_err(|error| format!("HTTP client: {error}"))?;
-    let response = client
-        .get(url)
-        .send()
-        .map_err(|error| format!("fetch {url}: {error}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("fetch {url}: HTTP {status}"));
-    }
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_BODY_BYTES as u64)
-    {
-        return Err(format!("fetch {url}: response too large"));
-    }
-    let mut bytes = Vec::new();
-    response
-        .take(MAX_BODY_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("read {url}: {error}"))?;
-    if bytes.len() > MAX_BODY_BYTES {
-        return Err(format!("fetch {url}: response too large"));
-    }
-    rule_rt::decode_bytes(&bytes, content_type.as_deref()).map_err(|error| error.to_string())
+        .map_err(|error| format!("HTTP runtime: {error}"))?;
+    runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(25))
+            .user_agent("rule-rt-web")
+            .build()
+            .map_err(|error| format!("HTTP client: {error}"))?;
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|error| format!("fetch {url}: {error}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("fetch {url}: HTTP {status}"));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_BODY_BYTES as u64)
+        {
+            return Err(format!("fetch {url}: response too large"));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| format!("read {url}: {error}"))?;
+        if bytes.len() > MAX_BODY_BYTES {
+            return Err(format!("fetch {url}: response too large"));
+        }
+        rule_rt::decode_bytes(&bytes, content_type.as_deref()).map_err(|error| error.to_string())
+    })
 }
 
 #[cfg(not(feature = "http"))]

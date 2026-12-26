@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rule_rt::{
-    BrowserBroker, BrowserHandshakeQueue, BrowserRequest, BrowserResponse, Config, CookieStore,
-    Engine, EngineEvent, Error, EventSink, HostBridge, HttpRequest, HttpResponse, HttpTransport,
-    MemoryCookieStore, MemoryVariableStore, Result,
+    BrowserCapability, BrowserCompletion, BrowserRequest, BrowserResponse, Config, CookieStore,
+    Engine, EngineEvent, Error, EventSink, HostBridge, HttpCompletion, HttpRequest, HttpResponse,
+    HttpTransport, MemoryCookieStore, MemoryVariableStore, VerificationCompletion,
 };
 use serde_json::json;
 
@@ -23,9 +23,10 @@ impl HtmlTransport {
 }
 
 impl HttpTransport for HtmlTransport {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
+    #[allow(clippy::redundant_closure_call)]
+    fn send(&self, request: HttpRequest, done: HttpCompletion) {
         self.requests.lock().unwrap().push(request.clone());
-        Ok(HttpResponse {
+        done(Ok(HttpResponse {
             status: 200,
             final_url: request.url,
             headers: HashMap::from([(
@@ -33,7 +34,7 @@ impl HttpTransport for HtmlTransport {
                 "text/html; charset=utf-8".to_string(),
             )]),
             body: br#"<html><body><div class="book"><a class="name" href="/book/1">Book</a></div></body></html>"#.to_vec(),
-        })
+        }));
     }
 }
 
@@ -62,35 +63,75 @@ fn webview_source() -> String {
     .to_string()
 }
 
+type PendingBrowser = Arc<Mutex<Option<(BrowserRequest, BrowserCompletion)>>>;
+
+struct AsyncBrowser {
+    pending: PendingBrowser,
+    verify_calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl AsyncBrowser {
+    fn new() -> (Self, PendingBrowser) {
+        let pending = Arc::new(Mutex::new(None));
+        (
+            Self {
+                pending: pending.clone(),
+                verify_calls: Arc::new(Mutex::new(Vec::new())),
+            },
+            pending,
+        )
+    }
+}
+
+impl BrowserCapability for AsyncBrowser {
+    #[allow(clippy::redundant_closure_call)]
+    fn render(&self, request: BrowserRequest, done: BrowserCompletion) {
+        *self.pending.lock().unwrap() = Some((request, done));
+    }
+    fn verification_code(&self, image_url: &str, done: VerificationCompletion) {
+        self.verify_calls
+            .lock()
+            .unwrap()
+            .push(image_url.to_string());
+        done(Ok("1234".to_string()));
+    }
+}
+
+fn wait_for_pending(pending: &PendingBrowser) -> (BrowserRequest, BrowserCompletion) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(entry) = pending.lock().unwrap().take() {
+            return entry;
+        }
+        assert!(Instant::now() < deadline, "browser request did not arrive");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
-fn queue_broker_completes_webview_asynchronously_with_request_id_and_cookies() {
-    let queue = Arc::new(BrowserHandshakeQueue::new());
+fn async_browser_capability_completes_webview_with_cookies_and_events() {
+    let (browser, pending) = AsyncBrowser::new();
     let cookies = Arc::new(MemoryCookieStore::new());
     let sink = RecordingSink::default();
     let host = HostBridge::new()
-        .with_browser_queue(queue.clone())
+        .with_browser(Arc::new(browser))
         .with_cookie_store(cookies.clone())
         .with_event_sink(Arc::new(sink.clone()));
     let engine = Engine::new(Config::default().with_host(host)).unwrap();
     let source = engine.compile_json(&webview_source()).unwrap();
 
     let search = std::thread::spawn(move || source.search("query", 1));
-    let pending = queue
-        .next_request_timeout(Duration::from_secs(1))
-        .expect("browser request should reach the host queue");
-    assert!(pending.request_id.starts_with("browser-"));
-    assert_eq!(pending.request.url, "http://async.example/webpage");
-    assert_eq!(pending.request.script.as_deref(), Some("document.title"));
-    assert!(!pending.request.wait_for_user);
-
-    let response = BrowserResponse {
+    let (request, done) = wait_for_pending(&pending);
+    assert_eq!(request.url, "http://async.example/webpage");
+    assert_eq!(request.script.as_deref(), Some("document.title"));
+    assert!(!request.wait_for_user);
+    done(Ok(BrowserResponse {
         final_url: "http://async.example/webpage?done=1".to_string(),
         html: r#"<html><body><div class="book"><a class="name" href="/book/1">Async Book</a></div></body></html>"#.to_string(),
         status: 200,
         headers: HashMap::from([("content-type".to_string(), "text/html".to_string())]),
         cookies: vec!["sid=async-cookie".to_string()],
-    };
-    assert!(queue.complete(&pending.request_id, Ok(response)));
+    }));
 
     let books = search.join().unwrap().unwrap();
     assert_eq!(books.len(), 1);
@@ -99,60 +140,31 @@ fn queue_broker_completes_webview_asynchronously_with_request_id_and_cookies() {
         cookies.cookie_header("http://async.example/"),
         "sid=async-cookie"
     );
-    assert!(!queue.is_active(&pending.request_id));
 
     let events = sink.events.lock().unwrap().clone();
-    let started_id = events.iter().find_map(|event| match event {
-        EngineEvent::BrowserStarted { request_id, .. } => request_id.clone(),
-        _ => None,
-    });
-    let finished_id = events.iter().find_map(|event| match event {
-        EngineEvent::BrowserFinished { request_id, .. } => request_id.clone(),
-        _ => None,
-    });
-    assert_eq!(started_id.as_deref(), Some(pending.request_id.as_str()));
-    assert_eq!(finished_id.as_deref(), Some(pending.request_id.as_str()));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, EngineEvent::BrowserStarted { url, .. } if url == "http://async.example/webpage")));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, EngineEvent::BrowserFinished { url, .. } if url == "http://async.example/webpage")));
 }
 
 #[test]
-fn queue_broker_cancellation_cancels_pending_request_promptly() {
-    let queue = Arc::new(BrowserHandshakeQueue::new());
-    let engine = Engine::new(
-        Config::default().with_host(HostBridge::new().with_browser_queue(queue.clone())),
-    )
-    .unwrap();
+fn async_browser_cancellation_returns_promptly_without_host_completion() {
+    let (browser, pending) = AsyncBrowser::new();
+    let engine =
+        Engine::new(Config::default().with_host(HostBridge::new().with_browser(Arc::new(browser))))
+            .unwrap();
     let source = engine.compile_json(&webview_source()).unwrap();
     let token = source.cancellation();
     let search = std::thread::spawn(move || source.search("query", 1));
-    let pending = queue
-        .next_request_timeout(Duration::from_secs(1))
-        .expect("browser request should reach queue");
+    let _pending_request = wait_for_pending(&pending);
     let started = Instant::now();
     token.cancel();
     let error = search.join().unwrap().unwrap_err();
     assert!(matches!(error, Error::Cancelled), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(!queue.is_active(&pending.request_id));
-}
-
-#[test]
-fn queue_broker_is_a_browser_broker_and_supports_verification_hook() {
-    fn assert_broker<T: BrowserBroker>() {}
-    assert_broker::<BrowserHandshakeQueue>();
-    let queue = BrowserHandshakeQueue::new();
-    let request = rule_rt::BrowserHandshakeRequest {
-        request_id: "custom-1".to_string(),
-        request: BrowserRequest {
-            url: "http://example.test".to_string(),
-            ..Default::default()
-        },
-    };
-    queue.submit(request).unwrap();
-    let popped = queue.next_request().unwrap();
-    assert_eq!(popped.request_id, "custom-1");
-    queue.complete("custom-1", Err(Error::Cancelled));
-    assert!(matches!(queue.poll("custom-1"), Err(Error::Cancelled)));
-    assert!(!queue.complete("custom-1", Ok(BrowserResponse::default())));
 }
 
 #[test]
@@ -245,24 +257,8 @@ fn rss_source_exposes_variables_and_cookies_publicly() {
 
 #[test]
 fn default_transport_browser_open_without_capability_still_fails_explicitly() {
-    // Regression guard: a configured broker must be required just like a sync browser.
     let engine = Engine::new(Config::default()).unwrap();
     let source = engine.compile_json(&webview_source()).unwrap();
     let error = source.search("query", 1).unwrap_err();
     assert!(matches!(error, Error::UnsupportedRule { .. }));
-}
-
-#[test]
-fn queue_reports_pending_and_cancel_cleans_pending_requests() {
-    let queue = BrowserHandshakeQueue::new();
-    queue
-        .submit(rule_rt::BrowserHandshakeRequest {
-            request_id: "cancel-me".to_string(),
-            request: BrowserRequest::default(),
-        })
-        .unwrap();
-    assert!(queue.is_active("cancel-me"));
-    assert!(queue.cancel("cancel-me"));
-    assert!(!queue.is_active("cancel-me"));
-    assert!(queue.next_request().is_none());
 }

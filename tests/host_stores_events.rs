@@ -37,14 +37,17 @@ impl StaticTransport {
 }
 
 impl HttpTransport for StaticTransport {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
-        self.requests.lock().unwrap().push(request.clone());
-        Ok(HttpResponse {
+    #[allow(clippy::redundant_closure_call)]
+    fn send(&self, request: HttpRequest, done: rule_rt::HttpCompletion) {
+        done((|| -> Result<HttpResponse> {
+            self.requests.lock().unwrap().push(request.clone());
+            Ok(HttpResponse {
             status: 200,
             final_url: request.url,
             headers: self.headers.clone(),
             body: br#"<html><body><div class="book"><a class="name" href="/book/1">Book</a></div></body></html>"#.to_vec(),
         })
+        })());
     }
 }
 
@@ -210,18 +213,21 @@ impl EventSink for RecordingSink {
 struct EventBrowser;
 
 impl BrowserCapability for EventBrowser {
-    fn render(&self, request: BrowserRequest) -> Result<BrowserResponse> {
-        Ok(BrowserResponse {
+    #[allow(clippy::redundant_closure_call)]
+    fn render(&self, request: BrowserRequest, done: rule_rt::BrowserCompletion) {
+        done((|| -> Result<BrowserResponse> {
+            Ok(BrowserResponse {
             final_url: request.url,
             html: r#"<html><body><div class="book"><a class="name" href="/book/1">Web Book</a></div></body></html>"#.to_string(),
             status: 200,
             headers: HashMap::from([("content-type".to_string(), "text/html".to_string())]),
             cookies: Vec::new(),
         })
+        })());
     }
-
-    fn verification_code(&self, _image_url: &str) -> Result<String> {
-        Ok("1234".to_string())
+    #[allow(clippy::redundant_closure_call)]
+    fn verification_code(&self, _image_url: &str, done: rule_rt::VerificationCompletion) {
+        done((|| -> Result<String> { Ok("1234".to_string()) })());
     }
 }
 

@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::browser::{BrowserBroker, BrowserHandshakeQueue};
 use crate::error::{Error, Result};
 use crate::event::{EventSink, SharedEventSink};
 use crate::store::{
@@ -34,6 +33,9 @@ pub struct HttpRequest {
     /// engine operation. Host transports may check it to abort promptly.
     #[serde(skip)]
     pub cancel: Option<crate::CancelToken>,
+    /// Optional per-response body limit hint for streaming transports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<usize>,
 }
 
 mod optional_duration_millis {
@@ -72,15 +74,24 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Replaceable HTTP transport.
+/// Completion callback for an asynchronous [`HttpTransport`] request.
+pub type HttpCompletion = Box<dyn FnOnce(Result<HttpResponse>) + Send + 'static>;
+
+/// Completion callback for an asynchronous [`BrowserCapability`] request.
+pub type BrowserCompletion = Box<dyn FnOnce(Result<BrowserResponse>) + Send + 'static>;
+
+/// Completion callback for a verification-code request.
+pub type VerificationCompletion = Box<dyn FnOnce(Result<String>) + Send + 'static>;
+
+/// Asynchronous HTTP transport.
 ///
-/// The default engine transport is `reqwest`; hosts can provide their own
-/// implementation for custom networking, signing, offline cache, or shared
-/// cookie/session management. Implementations should follow redirects when
-/// `request.follow_redirects` is true and return the final URL in
-/// [`HttpResponse::final_url`].
+/// `send` must enqueue/start the request and return immediately; the host
+/// completes it later through the callback from its async runtime or event
+/// loop. The default engine transport is async `reqwest`. Implementations
+/// should follow redirects when `request.follow_redirects` is true and return
+/// the final URL in [`HttpResponse::final_url`].
 pub trait HttpTransport: Send + Sync {
-    fn send(&self, request: HttpRequest) -> Result<HttpResponse>;
+    fn send(&self, request: HttpRequest, done: HttpCompletion);
 
     /// Cookie header used by `cookie.getCookie` / JS `cookie` helpers.
     fn cookie_header(&self, _url: &str) -> String {
@@ -134,26 +145,27 @@ pub struct BrowserResponse {
     pub cookies: Vec<String>,
 }
 
-/// Injectable browser/WebView capability.
+/// Injectable asynchronous browser/WebView capability.
 ///
 /// The engine never bundles a browser or WebView. Sources using `webView`,
 /// `java.webView`, `java.startBrowser*`, or verification codes call this
 /// capability when configured, and return an explicit error otherwise.
+/// Methods must return immediately and complete later through the callback.
 pub trait BrowserCapability: Send + Sync {
-    fn render(&self, request: BrowserRequest) -> Result<BrowserResponse>;
+    fn render(&self, request: BrowserRequest, done: BrowserCompletion);
 
-    /// Open a browser page that may require user interaction (login, anti-bot
-    /// verification, etc.) and return the resulting page.
-    fn open(&self, request: BrowserRequest) -> Result<BrowserResponse> {
-        self.render(request)
+    /// Open a browser page that may require user interaction (login,
+    /// anti-bot verification, etc) and complete through the callback.
+    fn open(&self, request: BrowserRequest, done: BrowserCompletion) {
+        self.render(request, done);
     }
 
     /// Ask the host for a verification code for an image URL or image data.
-    fn verification_code(&self, _image_url: &str) -> Result<String> {
-        Err(Error::UnsupportedRule {
+    fn verification_code(&self, _image_url: &str, done: VerificationCompletion) {
+        done(Err(Error::UnsupportedRule {
             rule: "getVerificationCode".to_string(),
             reason: "browser capability does not implement verification_code".to_string(),
-        })
+        }));
     }
 }
 
@@ -162,7 +174,6 @@ pub trait BrowserCapability: Send + Sync {
 pub struct HostBridge {
     transport: Option<Arc<dyn HttpTransport>>,
     browser: Option<Arc<dyn BrowserCapability>>,
-    browser_broker: Option<Arc<dyn BrowserBroker>>,
     variable_store: Option<SharedVariableStore>,
     cache_store: Option<SharedCacheStore>,
     cookie_store: Option<SharedCookieStore>,
@@ -174,7 +185,6 @@ impl fmt::Debug for HostBridge {
         f.debug_struct("HostBridge")
             .field("has_transport", &self.transport.is_some())
             .field("has_browser", &self.browser.is_some())
-            .field("has_browser_broker", &self.browser_broker.is_some())
             .field("has_variable_store", &self.variable_store.is_some())
             .field("has_cache_store", &self.cache_store.is_some())
             .field("has_cookie_store", &self.cookie_store.is_some())
@@ -195,18 +205,6 @@ impl HostBridge {
 
     pub fn with_browser(mut self, browser: Arc<dyn BrowserCapability>) -> Self {
         self.browser = Some(browser);
-        self
-    }
-
-    /// Supply an asynchronous browser/WebView broker.
-    pub fn with_browser_broker(mut self, broker: Arc<dyn BrowserBroker>) -> Self {
-        self.browser_broker = Some(broker);
-        self
-    }
-
-    /// Supply a ready-made async queue broker.
-    pub fn with_browser_queue(mut self, queue: Arc<BrowserHandshakeQueue>) -> Self {
-        self.browser_broker = Some(queue);
         self
     }
 
@@ -242,16 +240,12 @@ impl HostBridge {
         self.browser.clone()
     }
 
-    pub fn browser_broker(&self) -> Option<Arc<dyn BrowserBroker>> {
-        self.browser_broker.clone()
-    }
-
     pub fn has_transport(&self) -> bool {
         self.transport.is_some()
     }
 
     pub fn has_browser(&self) -> bool {
-        self.browser.is_some() || self.browser_broker.is_some()
+        self.browser.is_some()
     }
 
     pub(crate) fn variable_store(&self) -> Option<SharedVariableStore> {
